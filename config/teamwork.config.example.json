@@ -1,0 +1,54 @@
+{
+  "$comment": "agentTeamWork 名册示例（联邦模式）——复制到目标仓库根并改名 teamwork.config.json。每台机器一个结对小队（1 主脑 + N 执行者）；信箱按机器域分目录 agentTeamWork/<机器id>/，调度只管本机 agent，文件随 Git 同步形成全局进度视图。agent id（花名）全局唯一，一经启用不改名。",
+  "mailboxDir": "agentTeamWork",
+  "stateDir": "scripts/.run",
+  "machines": [
+    {
+      "id": "akira-pc",
+      "host": "AKIRA-PC",
+      "agents": [
+        { "id": "akira", "role": "coordinator", "title": "本机主脑（项目负责人结对）" },
+        { "id": "neko", "role": "executor", "worktree": "proj-neko" },
+        { "id": "helper-a", "role": "subagent" }
+      ]
+    },
+    {
+      "id": "tora-laptop",
+      "host": "TORA-LAPTOP",
+      "agents": [
+        { "id": "tora", "role": "coordinator", "title": "本机主脑（另一台机器的结对小队）" },
+        { "id": "puma", "role": "executor", "worktree": "proj-puma" }
+      ]
+    }
+  ],
+  "transport": {
+    "$comment": "自动收信：mode='fetch' = 内置轻量收信（fetch 只进对象库 + 比对 + 按需 ff-only，无变化不碰工作区）；mode='custom' 改用 pullCommand。仅各机主脑按 pullIntervalMs 节奏执行；执行者不 pull；失败降级为警告",
+    "mode": "fetch",
+    "pullCommand": null,
+    "watchPaths": ["delegations/", "agentTeamWork/"],
+    "pullIntervalMs": 300000
+  },
+  "roadmap": {
+    "$comment": "可选路线治理模块（docs/roadmap.md）：删除本块 = 不启用（任务坐标三行仍必录）。designDir = 设计文档文件夹（默认 ../design = 项目外平级 design；可绝对路径；designDir \".\" = 仓内布局）；file = 唯一活路线图（相对 designDir，只记待完成目标，状态由信箱推导）；milestonesDir = 任务图目录（相对 designDir，<initiative>/<milestone>.md）；open_questions 非空不得拆任务；验收全绿后同批归档证据并撤出活路线图",
+    "designDir": "../design",
+    "file": "开发路线图.md",
+    "milestonesDir": "milestones"
+  },
+  "dependencyHooks": [
+    {
+      "match": ["platform/pnpm-lock.yaml"],
+      "command": ["pnpm", "install", "--frozen-lockfile"],
+      "cwd": "platform"
+    },
+    {
+      "match": ["platform/python/agent_runtime/pyproject.toml", "**/requirements*.txt"],
+      "command": ["$venvPython", "-m", "pip", "install", "-e", "platform/python/agent_runtime[dev]"]
+    }
+  ],
+  "verifyLinks": [
+    {
+      "link": "platform/services/bff/node_modules/@acme/contracts",
+      "expected": "platform/packages/contracts"
+    }
+  ]
+}

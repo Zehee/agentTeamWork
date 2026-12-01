@@ -1,0 +1,68 @@
+# 多 Agent 协作闭环（agentTeamWork 段落模板 · 联邦口径）
+
+> 把本节并入项目 `AGENTS.md`，将 `<占位>` 替换为项目实际值后生效。
+> 协议正文见 scripts/agentTeamWork/docs/protocol.md；名册事实源 = `teamwork.config.json`
+> （联邦 `machines[]`；单机 flat `agents[]` 为兼容变体）。
+> 单机项目：把 `<mailboxDir>/<machineId>` 视为 `<mailboxDir>` 即可。
+
+## 角色
+
+- **<主脑花名> 是本机主脑**：本机全局决策、派单、集成与最终验收唯一角色，只能在
+  <负责人机器名> 上行动（机器域绑定，框架强制）。执行者不得扩面、跳验收或以
+  自述代替证据。每台机器 = 1 人类开发者 + 1 主脑 + N 执行者的结对小队。
+- 执行者：从主仓本机域信箱读 @自己 的当前任务，代码、测试和本地提交回本树，
+  报告写主仓本机域 `report/`。本地 subagent 使用 Agent 工具通知，不配置信箱监控。
+
+## 文件信箱（唯一承载任务/报告正文）
+
+- 主仓 `<mailboxDir>/<machineId>/{task,report}/` 各含 `archive/`——按机器域分目录，
+  各机只写自己子目录；文件随 Git 同步，全局可读进度。只有主脑写 task/；
+  执行者读主仓 task/ 中 @自己 的任务，报告写主仓 report/。执行树同路径副本
+  不作领取依据。
+- 命名：`task-<taskname>-<发送方>@<接收方>.md` / `report-<taskname>-<发送方>@<接收方>.md`；
+  `taskname` 只用小写字母、数字、连字符；返工追加 `R<n>` 轮次。
+- 机间委派：独立目录 `delegations/`（`delegation-<taskname>-<委派方机器id>@<承接方机器id>.md`），
+  交付走 Git PR，不走信箱。
+- 名册（花名）以 `teamwork.config.json` 为准，花名全局唯一。
+
+## 监控布防
+
+- 主脑与各执行者在首次启动和会话恢复时将
+  `node scripts/agentTeamWork/scripts/mailbox-watch.mjs` 作为受跟踪后台任务运行，同身份仅一份。
+  正常退出唤醒后先立即重新布防再处理；异常退出先修复再布防。
+- 每台机器首次参与：在各自工作树根执行
+  `node scripts/agentTeamWork/scripts/identity.mjs init --agent <花名>`。
+
+## 任务书与报告
+
+- 任务书必录：路线坐标（大事项/里程碑/路线图事项，独立行）、执行者、工作树、
+  基线 SHA、任务分支、先读与事实边界、目标、写入边界、实现约束、验收、交付与自审。
+- 报告必录：相同坐标三行、基线/HEAD SHA、实际改动（含越界披露）、真实命令与结果
+  逐项对照、未验证项/阻塞、自审。
+- 执行者本地提交并自审后报告、停写；返工用原分支及新 R 轮文件。主脑复审后
+  `git merge --no-ff` 合主树，全绿才推送、归档；打回不移旧文件。
+
+## 工作树与换基
+
+- 固定执行树一人一树，不按任务建树。空闲树 detached；任务建 `feat/<task>-<agent>`，
+  无改动不建空分支。主树仅主脑写入。
+- 任务前主脑运行 `node scripts/agentTeamWork/scripts/worktree-sync.mjs sync <花名> --to <稳定SHA>`
+  （`status` 查状态）；禁止裸 pull 和任务中换基。
+- 删树前四核：报告归档；`git cherry HEAD <branch>` 零未合入；脏树无独有内容；
+  跨树链接不指向待删树。
+
+## 路线治理（可选）
+
+- 名册配置 `roadmap` 块启用（模型与约定见 `scripts/agentTeamWork/docs/roadmap.md`，
+  工具契约见 `scripts/agentTeamWork/docs/roadmap-design.md`）：活路线图只记待完成目标，
+  任务坐标引用其中有效事项 ID；open_questions 非空不得拆任务。
+- 验收全绿后同批归档任务/报告并撤出活路线图；链归档 ≠ 事项完成。
+- 机检与查询：`node scripts/agentTeamWork/scripts/gate-lock.mjs run --
+  node scripts/agentTeamWork/scripts/check-roadmap.mjs`（门禁一步）；
+  `node scripts/agentTeamWork/scripts/roadmap-status.mjs`（双轴只读查询）。
+
+## 门禁互斥
+
+- 门禁/长管线与针对性测试经 `node scripts/agentTeamWork/scripts/gate-lock.mjs run -- <命令>` 互斥，
+  同机跨树共享一把锁；门禁期间禁止并发重负载。
+- 任务链状态只读查询：`node scripts/agentTeamWork/scripts/chain-status.mjs`。

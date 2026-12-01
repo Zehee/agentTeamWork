@@ -1,0 +1,9 @@
+# 本机 OS 产物
+.DS_Store
+Thumbs.db
+
+# 运行态日志
+*.log
+
+# 框架零依赖；防未来误装依赖入库
+node_modules/
