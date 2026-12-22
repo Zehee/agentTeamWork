@@ -105,6 +105,9 @@ function validateAgent(raw, where) {
   if (typeof raw.id !== 'string' || !AGENT_ID_RE.test(raw.id)) {
     throw new TeamworkConfigError(`${where}.id 必须匹配 ${AGENT_ID_RE}：${raw.id}`);
   }
+  if (/-notice\d*$/.test(raw.id)) {
+    throw new TeamworkConfigError(`${where}.id 不得以 -notice 或 -notice<N> 结尾（协调通知文件名保留后缀）：${raw.id}`);
+  }
   if (!ROLES.includes(raw.role)) {
     throw new TeamworkConfigError(`${where}.role 必须是 ${ROLES.join(' | ')}：${raw.role}`);
   }

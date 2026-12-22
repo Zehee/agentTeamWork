@@ -27,7 +27,7 @@ import { AGENT_ID_RE, MACHINE_ID_RE, hostKey, machineForHost, mailboxScopeDir, s
 import { resolveRoadmapPaths } from './lib/roadmap.mjs';
 
 export const FRAMEWORK_NAME = 'agentTeamWork';
-export const FRAMEWORK_VERSION = '0.2.1';
+export const FRAMEWORK_VERSION = '0.2.2';
 
 const scriptsSrc = path.dirname(fileURLToPath(import.meta.url));
 const frameworkRoot = path.resolve(scriptsSrc, '..');
@@ -275,23 +275,29 @@ function agentsSection(answers, scriptRel, scopeRel, machineId, roadmap) {
 - **${answers.coordinator} 是本机主脑**：本机全局决策、派单、集成与最终验收唯一角色，
   只能在 ${answers.host} 上行动（机器域绑定，框架强制）。执行者不得扩面、跳验收
   或以自述代替证据。
-- **文件信箱唯一承载任务/报告**：主仓 \`${scopePosix}/{task,report}/\`（含 archive/），
+- **文件信箱承载任务/报告与协调通知**：主仓 \`${scopePosix}/{task,report}/\`（含 archive/），
   按机器域分目录——本域调度只管本机 agent；各机信箱仍随 Git 同步，全局可读进度。
   只有主脑写 task/；执行者读主仓 task/ 中 @自己 的任务，报告写主仓 report/。
   命名 \`task|report-<taskname>[R<n>][-v<n>][-cancel]-<发送方>@<接收方>.md\`。
   R 为返工轮，v 为当前轮修订；更新生成完整新 v 并归档旧版，撤回追加 -cancel。
-  报告记录实际任务版本。执行树同路径副本不作领取依据。
+  报告记录实际任务版本。执行树同路径副本不作领取依据。task_appended 指追加新任务链，不是同链补话。
+  同链非合同协调由原任务完整主名追加 -notice/-noticeN（N≥2），仅主脑在 task/ 发给执行者；
+  不得修改、复用或据此放宽验收，冲突以最高 R/v 任务书为准。链终态后 notice 失效；收尾先归档
+  task/report，再按序号升序归档 notices。
 - **监控布防**：主脑与执行者首次启动和会话恢复时执行
   \`${run('mailbox-watch.mjs')} ensure\`，同身份仅一份且幂等；正常事件退出前自动创建继任者并写通知 outbox。
   Agent 将 \`${run('mailbox-watch.mjs')} wait --after-sequence <已处理序号>\` 作为受跟踪后台任务；
   新通知使 wait 输出并退出。收到通知后先 ensure，接住整批并保存计划/TODO，再执行
   \`${run('mailbox-watch.mjs')} ack --notification <id>\`，随后以本次序号重新 wait。
+  已确认返回 already_acknowledged；旧批次被取代返回 superseded/supersededBy 且不确认后继，
+  读取后继后仍须显式 ack；只有未知/伪造 id 才报 WATCH_ACK_MISMATCH。
 - **各机入场**：每个工作树根执行 \`${run('identity.mjs')} init --agent <花名>\`。
 - **任务书必录**：标题、任务版本（R/v）与修订字段（替代版本、修订原因、执行影响；取消时取消原因）、
   路线坐标、执行者、工作树、基线 SHA、任务分支、先读与事实边界、目标、写入边界、实现约束、验收、
   交付与自审（模板 scripts/agentTeamWork/templates/）。
 - **报告必录**：实际执行的任务版本（R/v）与执行批次、相同坐标、基线/HEAD SHA、实际改动（含越界披露）、
-  真实命令与结果逐项对照、未验证项/阻塞、自审。多任务先接收调度：同基线且兼容可组成执行批次，其余进入 TODO；
+  真实命令与结果逐项对照、未验证项/阻塞、自审。报告在 EV/工作目录审校定稿后一次 os.replace 进 report/，
+  临时文件不得放在信箱目录，落盘后禁止覆盖润色。多任务先接收调度：同基线且兼容可组成执行批次，其余进入 TODO；
   取消优先，停止新操作、保留现场并交取消回执。
 - **路线治理（可选）**：模型与约定见 \`${docsRel}/roadmap.md\`，工具契约见
   \`${docsRel}/roadmap-design.md\`。${roadmapState}
@@ -301,9 +307,11 @@ function agentsSection(answers, scriptRel, scopeRel, machineId, roadmap) {
   \`${run('roadmap-status.mjs')}\` 只读查询事项态。
 - **工作树**：固定执行树一人一树，空闲 detached，任务建 \`feat/<task>-<agent>\`；
   主树仅主脑写入；换基只走 \`${run('worktree-sync.mjs')} sync <花名> --to <SHA>\`，
-  禁止裸 pull 和任务中换基；删树前四核（报告归档/git cherry 零未合入/脏树无独有/链接不串树）。
+  顺序为上一链归档 → worktree-sync → 发布下一任务书。禁止裸 pull 和任务中换基；
+  删树前四核（报告归档/git cherry 零未合入/脏树无独有/链接不串树）。
 - **门禁互斥**：门禁与针对性测试经 \`${run('gate-lock.mjs')} run -- <命令>\`，
-  同机跨树一把锁，禁止并发重负载。
+  同机跨树一把锁，禁止并发重负载。生产数据长写窗口使用项目自身数据锁与窗口标志，不长占 gate-lock；
+  测试包装须等待数据窗口结束，不能只看门禁锁空闲。
 - **状态查询**：\`${run('chain-status.mjs')}\`${statusHint}。
 ${AGENTS_END}`;
 }

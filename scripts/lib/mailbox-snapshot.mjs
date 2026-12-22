@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 import { stripBom } from './teamwork-config.mjs';
+import { collectChains } from '../chain-status.mjs';
 import {
   baselinesEqual,
   compareTaskVersions,
@@ -10,12 +11,16 @@ import {
   mailboxRoleProblems,
   notificationIdFor,
   parseMailboxFilename,
+  parseNoticeFilename,
   readTaskMetadata,
   snapshotHash,
   taskVersionLabel,
+  validateNoticeSet,
 } from './task-protocol.mjs';
 
 const DEFAULT_ACK_RETRY_MS = 60_000;
+const NOTIFICATION_HISTORY_LIMIT = 100;
+const NOTICE_EXCERPT_LIMIT = 4000;
 
 async function listFiles(directory, optional = false) {
   try {
@@ -46,7 +51,24 @@ async function readStableFile(file) {
 }
 
 function emptySnapshot() {
-  return { chains: {} };
+  return { chains: {}, notices: {} };
+}
+
+function notificationHistory(value, statePath) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.some((entry) => !entry
+      || typeof entry.notificationId !== 'string' || typeof entry.supersededBy !== 'string')) {
+    throw new Error(`bad notification history schema: ${statePath}`);
+  }
+  return value;
+}
+
+function acknowledgedNotifications(value, statePath) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.some((id) => typeof id !== 'string')) {
+    throw new Error(`bad acknowledged notifications schema: ${statePath}`);
+  }
+  return value;
 }
 
 function validateState(parsed, statePath) {
@@ -72,16 +94,24 @@ function validateState(parsed, statePath) {
       throw new Error(`bad snapshot chain schema: ${statePath}`);
     }
   }
+  for (const [name, notice] of Object.entries(parsed.notifiedSnapshot.notices ?? {})) {
+    if (!name || !notice || typeof notice !== 'object' || !notice.active
+        || typeof notice.active.name !== 'string' || typeof notice.active.hash !== 'string') {
+      throw new Error(`bad snapshot notice schema: ${statePath}`);
+    }
+  }
   if (parsed.sequence !== undefined && (!Number.isInteger(parsed.sequence) || parsed.sequence < 0)) {
     throw new Error(`bad notification sequence: ${statePath}`);
   }
   return {
     version: 2,
     scope: parsed.scope,
-    notifiedSnapshot: parsed.notifiedSnapshot,
+    notifiedSnapshot: { ...parsed.notifiedSnapshot, notices: parsed.notifiedSnapshot.notices ?? {} },
     pendingNotification: parsed.pendingNotification ?? null,
     legacySeen: null,
     sequence: Number.isInteger(parsed.sequence) ? parsed.sequence : 0,
+    notificationHistory: notificationHistory(parsed.notificationHistory, statePath),
+    acknowledgedNotifications: acknowledgedNotifications(parsed.acknowledgedNotifications, statePath),
   };
 }
 
@@ -97,6 +127,8 @@ export async function readDeliveryState(statePath) {
       pendingNotification: null,
       legacySeen: null,
       sequence: await latestNotificationSequence(statePath),
+      notificationHistory: [],
+      acknowledgedNotifications: [],
     };
     throw error;
   }
@@ -109,6 +141,8 @@ export async function readDeliveryState(statePath) {
       pendingNotification: null,
       legacySeen: new Set(parsed.files),
       sequence: await latestNotificationSequence(statePath),
+      notificationHistory: [],
+      acknowledgedNotifications: [],
     };
   }
   const state = validateState(parsed, statePath);
@@ -128,6 +162,8 @@ export async function writeDeliveryState(statePath, state) {
         notifiedSnapshot: state.notifiedSnapshot,
         pendingNotification: state.pendingNotification ?? null,
         sequence: state.sequence ?? 0,
+        notificationHistory: state.notificationHistory ?? [],
+        acknowledgedNotifications: state.acknowledgedNotifications ?? [],
         updatedAt: new Date().toISOString(),
       }, null, 2)}\n`, 'utf8');
       await handle.sync();
@@ -258,6 +294,22 @@ export async function hasAcknowledgement(statePath, notificationId) {
     throw failure;
   }
   return true;
+}
+
+export async function historicalAcknowledgement(statePath, state, notificationId) {
+  const superseded = [...(state.notificationHistory ?? [])].reverse()
+    .find((entry) => entry.notificationId === notificationId);
+  if (superseded) {
+    return {
+      status: 'superseded', notificationId,
+      supersededBy: state.pendingNotification?.id ?? superseded.supersededBy,
+    };
+  }
+  if ((state.acknowledgedNotifications ?? []).includes(notificationId)
+      || await hasAcknowledgement(statePath, notificationId)) {
+    return { status: 'already_acknowledged', notificationId };
+  }
+  return null;
 }
 
 /**
@@ -399,6 +451,9 @@ export async function consumeAcknowledgements(statePath, state) {
   }
   state.pendingNotification = null;
   state.consumedAckFile = file;
+  state.acknowledgedNotifications = [...new Set([
+    ...(state.acknowledgedNotifications ?? []), pendingId,
+  ])].slice(-NOTIFICATION_HISTORY_LIMIT);
   // 已接住的通知无需再被 wait 读到：清理它在 outbox 的全部副本
   await removeNotificationsOf(statePath, pendingId);
   return state;
@@ -457,6 +512,49 @@ function cloneActive(record) {
   };
 }
 
+function cloneNotice(record, includeContent = false) {
+  return {
+    name: record.name,
+    base: record.base,
+    taskname: record.taskname,
+    sourceName: record.sourceName,
+    noticeKey: record.noticeKey,
+    sequence: record.sequence,
+    round: record.round,
+    revision: record.revision,
+    lifecycle: record.lifecycle,
+    from: record.from,
+    to: record.to,
+    file: record.file,
+    hash: record.hash,
+    expired: record.expired === true,
+    ...(includeContent ? { excerpt: record.excerpt, truncated: record.truncated } : {}),
+  };
+}
+
+async function readNoticeRecord(directory, area, entry) {
+  const file = path.join(directory, area === 'archived' ? 'archive' : '', entry.name);
+  let content;
+  try {
+    content = await readStableFile(file);
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      const retry = new Error(`扫描期间文件发生移动：${entry.name}`);
+      retry.code = 'WATCH_SNAPSHOT_RETRY';
+      throw retry;
+    }
+    throw error;
+  }
+  return {
+    ...entry,
+    area,
+    file,
+    hash: hashContent(content),
+    excerpt: content.slice(0, NOTICE_EXCERPT_LIMIT),
+    truncated: content.length > NOTICE_EXCERPT_LIMIT,
+  };
+}
+
 export async function buildMailboxSnapshot({
   mode, agent, mailboxRoot, config, machine = null, previousSnapshot = emptySnapshot(), legacySeen = null,
 }) {
@@ -466,37 +564,45 @@ export async function buildMailboxSnapshot({
   const problems = [];
   const activeByChain = new Map();
   const archiveByChain = new Map();
+  const notices = [];
+  const tasks = [];
 
-  for (const name of activeNames) {
-    let entry;
-    try {
-      entry = parseMailboxFilename(name, config, machine);
-    } catch (error) {
-      if (name.includes(`@${agent}`)) problems.push({ code: 'WATCH_NAME_INVALID', detail: `${name}: ${error.message}` });
-      continue;
-    }
-    if (!acceptsEntry(entry, mode, agent)) {
-      if (name.includes(`@${agent}`)) {
-        problems.push({ code: 'WATCH_UNPARSED_FILE', detail: `${mode}/${name} 不符合信箱类型或命名` });
+  for (const [area, names] of [['active', activeNames], ['archived', archivedNames]]) {
+    for (const name of names) {
+      if (mode === 'task') {
+        const notice = parseNoticeFilename(name, config, machine);
+        if (notice) {
+          notices.push({ ...notice, area });
+          continue;
+        }
       }
-      continue;
-    }
-    const roleProblems = mailboxRoleProblems(entry, config, machine);
-    if (roleProblems.length > 0) {
-      for (const detail of roleProblems) problems.push({ code: 'WATCH_ROLE_INVALID', detail: `${name}: ${detail}` });
-      continue;
-    }
-    if (!activeByChain.has(entry.base)) activeByChain.set(entry.base, []);
-    activeByChain.get(entry.base).push(entry);
-  }
-  for (const name of archivedNames) {
-    try {
-      const entry = parseMailboxFilename(name, config, machine);
-      if (acceptsEntry(entry, mode, agent)) {
-        if (!archiveByChain.has(entry.base)) archiveByChain.set(entry.base, []);
-        archiveByChain.get(entry.base).push(entry);
+      let entry;
+      try {
+        entry = parseMailboxFilename(name, config, machine);
+      } catch (error) {
+        if (area === 'active' && name.includes(`@${agent}`)) {
+          problems.push({ code: 'WATCH_NAME_INVALID', detail: `${name}: ${error.message}` });
+        }
+        continue;
       }
-    } catch { /* 历史非法文件由 chain-status 报告 */ }
+      if (!acceptsEntry(entry, mode, agent)) {
+        if (area === 'active' && name.includes(`@${agent}`)) {
+          problems.push({ code: 'WATCH_UNPARSED_FILE', detail: `${mode}/${name} 不符合信箱类型或命名` });
+        }
+        continue;
+      }
+      if (area === 'active') {
+        const roleProblems = mailboxRoleProblems(entry, config, machine);
+        if (roleProblems.length > 0) {
+          for (const detail of roleProblems) problems.push({ code: 'WATCH_ROLE_INVALID', detail: `${name}: ${detail}` });
+          continue;
+        }
+      }
+      const target = area === 'active' ? activeByChain : archiveByChain;
+      if (!target.has(entry.base)) target.set(entry.base, []);
+      target.get(entry.base).push(entry);
+      tasks.push({ ...entry, area });
+    }
   }
 
   const previousChains = previousSnapshot?.chains ?? {};
@@ -532,6 +638,65 @@ export async function buildMailboxSnapshot({
       archived: archiveRecords.map(cloneActive),
     };
     if (active) retained.chains[base] = { active: cloneActive(active) };
+  }
+
+  const previousNotices = previousSnapshot?.notices ?? {};
+  const validation = mode === 'task'
+    ? validateNoticeSet(notices, tasks, config, machine)
+    : { problems: [], valid: new Map() };
+  for (const problem of validation.problems) {
+    if (problem.entry.area === 'active' && problem.entry.to === agent) {
+      problems.push({ code: `WATCH_${problem.code}`, detail: `${problem.entry.name}: ${problem.detail}` });
+    }
+  }
+  const archivedHighWater = new Map();
+  for (const notice of validation.valid.values()) {
+    if (notice.area !== 'archived' || notice.to !== agent) continue;
+    archivedHighWater.set(notice.noticeKey, Math.max(archivedHighWater.get(notice.noticeKey) ?? 0, notice.sequence));
+  }
+  for (const notice of notices) {
+    const key = `active:${notice.name}`;
+    if (notice.to !== agent || !validation.valid.has(key) || previousNotices[notice.name]) continue;
+    const previousHighWater = Math.max(
+      archivedHighWater.get(notice.noticeKey) ?? 0,
+      ...Object.values(previousNotices)
+        .filter((item) => item.active?.noticeKey === notice.noticeKey)
+        .map((item) => item.active.sequence),
+    );
+    if (notice.sequence <= previousHighWater) {
+      validation.valid.delete(key);
+      problems.push({
+        code: 'WATCH_NOTICE_SEQUENCE_REGRESSED',
+        detail: `${notice.name} 序号 ${notice.sequence} 不大于已通知高水位 ${previousHighWater}`,
+      });
+    }
+  }
+
+  const terminalBases = new Set(mode === 'task' ? collectChains(mailboxRoot, config, machine).chains
+    .filter((chain) => ['归档完成', '已取消'].includes(chain.status)
+      && !chain.entries.some((entry) => entry.area === 'active'))
+    .map((chain) => chain.base) : []);
+  const activeNotices = new Map();
+  const archivedNotices = new Map();
+  for (const notice of validation.valid.values()) {
+    if (notice.to !== agent) continue;
+    const target = notice.area === 'active' ? activeNotices : archivedNotices;
+    const record = await readNoticeRecord(directory, notice.area, notice);
+    record.expired = terminalBases.has(record.base) || previousNotices[record.name]?.active?.expired === true;
+    target.set(notice.name, record);
+  }
+  const relevantNotices = new Set([
+    ...Object.keys(previousNotices), ...activeNotices.keys(), ...archivedNotices.keys(),
+  ]);
+  for (const name of [...relevantNotices].sort()) {
+    const active = activeNotices.get(name) ?? null;
+    const archived = archivedNotices.get(name) ?? null;
+    if (!active && !archived && !previousNotices[name]) continue;
+    current.notices[name] = {
+      active: active ? cloneNotice(active, true) : null,
+      archived: archived ? cloneNotice(archived, true) : null,
+    };
+    if (active) retained.notices[name] = { active: cloneNotice(active) };
   }
 
   if (legacySeen) {
@@ -612,6 +777,58 @@ function vanishedEvent(previous, mode) {
   };
 }
 
+function noticeEvent(action, record) {
+  return {
+    action,
+    kind: 'notice',
+    chain: record.base,
+    version: taskVersionLabel(record),
+    round: record.round,
+    revision: record.revision,
+    lifecycle: record.lifecycle,
+    sequence: record.sequence,
+    sourceName: record.sourceName,
+    name: record.name,
+    taskname: record.taskname,
+    file: record.file,
+    hash: record.hash,
+    from: record.from,
+    to: record.to,
+    excerpt: record.excerpt,
+    truncated: record.truncated,
+    advisory: true,
+    expired: record.expired === true,
+    abnormal: action === 'notice_mutated' || action === 'notice_vanished' ? true : undefined,
+  };
+}
+
+function diffNoticeSnapshots(previousSnapshot, current) {
+  const previousNotices = previousSnapshot?.notices ?? {};
+  const events = [];
+  const names = new Set([...Object.keys(previousNotices), ...Object.keys(current.notices)]);
+  for (const name of [...names].sort()) {
+    const previous = previousNotices[name]?.active ?? null;
+    const currentNotice = current.notices[name];
+    const active = currentNotice?.active ?? null;
+    const archived = currentNotice?.archived ?? null;
+    const record = active ?? archived;
+    if (!previous) {
+      if (active) events.push(noticeEvent(active.expired ? 'notice_expired' : 'notice_added', active));
+      continue;
+    }
+    if (!record) {
+      events.push(noticeEvent('notice_vanished', previous));
+      continue;
+    }
+    if (previous.hash !== record.hash) {
+      events.push(noticeEvent('notice_mutated', record));
+      continue;
+    }
+    if (!previous.expired && record.expired) events.push(noticeEvent('notice_expired', record));
+  }
+  return events;
+}
+
 export function diffMailboxSnapshots({ previousSnapshot, current, mode }) {
   const previousChains = previousSnapshot?.chains ?? {};
   const currentChains = current.chains;
@@ -666,11 +883,13 @@ export function diffMailboxSnapshots({ previousSnapshot, current, mode }) {
       events.push(eventForActive(action, base, record, previous, currentChain, previousChains, mode));
     }
   }
+  events.push(...diffNoticeSnapshots(previousSnapshot, current));
   return events;
 }
 
 function eventPriority(event) {
   if (event.abnormal) return 0;
+  if (event.action === 'notice_expired') return 5;
   if (event.action === 'cancel_requested') return 1;
   if (event.action.includes('updated') || event.action.includes('rework')) return 2;
   if (event.action.includes('appended') || event.action.includes('new_')) return 3;
@@ -679,13 +898,17 @@ function eventPriority(event) {
 
 function mergeEvents(pendingEvents, newEvents) {
   const result = new Map();
-  const keyFor = (event) => event.chain === '<mailbox>'
-    ? `${event.kind}:${event.chain}:${event.action}:${event.problem?.code ?? ''}:${event.problem?.detail ?? ''}`
-    : `${event.kind}:${event.chain}`;
+  const keyFor = (event) => event.kind === 'notice'
+    ? `${event.kind}:${event.name}`
+    : event.chain === '<mailbox>'
+      ? `${event.kind}:${event.chain}:${event.action}:${event.problem?.code ?? ''}:${event.problem?.detail ?? ''}`
+      : `${event.kind}:${event.chain}`;
   for (const event of pendingEvents) result.set(keyFor(event), event);
   for (const event of newEvents) result.set(keyFor(event), event);
   return [...result.values()].sort((left, right) => eventPriority(left) - eventPriority(right)
-    || left.chain.localeCompare(right.chain));
+    || left.chain.localeCompare(right.chain)
+    || (left.sequence ?? 0) - (right.sequence ?? 0)
+    || left.name.localeCompare(right.name));
 }
 
 function assignmentsFor(current) {
@@ -774,11 +997,26 @@ export function createDelivery({
       notifiedSnapshot: latest.notifiedSnapshot,
       pendingNotification: latest.pendingNotification,
       sequence: latest.sequence ?? 0,
+      notificationHistory: latest.notificationHistory ?? [],
+      acknowledgedNotifications: latest.acknowledgedNotifications ?? [],
     });
     const stateExisted = await fs.access(scan.statePath).then(() => true).catch(() => false);
     latest.scope = scan.scope;
     latest.notifiedSnapshot = scan.retained;
     latest.sequence = Math.max(latest.sequence ?? 0, sequence);
+    const consumedAckIds = new Set(state.acknowledgedNotifications ?? []);
+    latest.acknowledgedNotifications = [...new Set([
+      ...(latest.acknowledgedNotifications ?? []), ...consumedAckIds,
+    ])].slice(-NOTIFICATION_HISTORY_LIMIT);
+    latest.notificationHistory = (latest.notificationHistory ?? [])
+      .filter((entry) => !consumedAckIds.has(entry.notificationId));
+    if (requireAck && latest.pendingNotification && latest.pendingNotification.id !== id
+        && !consumedAckIds.has(latest.pendingNotification.id)) {
+      latest.notificationHistory = [
+        ...latest.notificationHistory.filter((entry) => entry.notificationId !== latest.pendingNotification.id),
+        { notificationId: latest.pendingNotification.id, supersededBy: id },
+      ].slice(-NOTIFICATION_HISTORY_LIMIT);
+    }
     latest.pendingNotification = requireAck ? {
       id,
       sequence,
@@ -809,7 +1047,7 @@ export function createDelivery({
       throw error;
     }
     // 提交成功后：需要 ack 时 outbox 只保留当前 pending 的通知；被取代与已 ack 的旧 id 一律清理，
-    // 否则 wait 会先交付必定 ack 失败的过期 notificationId（WATCH_ACK_MISMATCH）。
+    // 否则 wait 会先交付过期 notificationId 或被同一通知反复唤醒。
     if (requireAck) await pruneNotificationsExcept(scan.statePath, new Set([id]));
   };
   return { event, confirm };

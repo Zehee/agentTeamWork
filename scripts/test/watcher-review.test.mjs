@@ -134,7 +134,32 @@ test('pending 重投文本计数与事件一致', async (t) => {
   assert.match(output, /retry=true/);
 });
 
-test('CLI ack 拒绝错误 ID 和重复确认', async (t) => {
+test('notice 允许缺号但拒绝动态序号倒退，文本输出携带完整字段', async (t) => {
+  const { root, scan } = libraryFixture(t);
+  fs.writeFileSync(path.join(root, 'task', 'task-demo-boss@neko.md'), '# Demo');
+  let delivery = await scan();
+  await delivery.confirm();
+  fs.writeFileSync(path.join(root, 'task', 'task-demo-boss@neko-notice2.md'), 'pause pytest');
+  delivery = await scan();
+  assert.equal(delivery.event.events[0].action, 'notice_added');
+  assert.equal(delivery.event.events[0].sequence, 2);
+  const output = formatMailboxEvent(delivery.event);
+  assert.match(output, /notices=1/);
+  assert.match(output, /notice_file=.*-notice2\.md/);
+  assert.match(output, /notice_hash=[a-f0-9]{64}/);
+  assert.match(output, /notice_excerpt=.*pause pytest/);
+  await delivery.confirm();
+
+  fs.writeFileSync(path.join(root, 'task', 'task-demo-boss@neko-notice.md'), 'late');
+  delivery = await scan();
+  assert.ok(delivery.event.events.every((event) => event.action !== 'notice_added'));
+  assert.ok(delivery.event.problems.some((problem) => problem.code === 'WATCH_NOTICE_SEQUENCE_REGRESSED'));
+  fs.writeFileSync(path.join(root, 'task', 'task-demo-v0-boss@neko-notice.md'), 'malformed');
+  delivery = await scan();
+  assert.ok(delivery.event.problems.some((problem) => problem.code === 'WATCH_UNPARSED_FILE'));
+});
+
+test('CLI ack 拒绝未知 ID 并幂等重复确认', async (t) => {
   const { root, run } = cliFixture(t);
   fs.writeFileSync(path.join(root, 'agentTeamWork', 'task', 'task-demo-boss@neko.md'), '#');
   const first = run(['run', '--json', '--no-auto-rearm']);
@@ -143,12 +168,35 @@ test('CLI ack 拒绝错误 ID 和重复确认', async (t) => {
   assert.notEqual(wrong.status, 0);
   assert.match(wrong.stderr, /WATCH_ACK_MISMATCH/);
   assert.equal(run(['ack', '--notification', event.notificationId]).status, 0);
+  const pendingRepeat = run(['ack', '--notification', event.notificationId]);
+  assert.equal(pendingRepeat.status, 0);
+  assert.equal(JSON.parse(pendingRepeat.stdout).status, 'already_acknowledged');
   await scanMailboxOnce({
     mode: 'task', agent: 'neko', mailboxRoot: path.join(root, 'agentTeamWork'),
     stateDir: path.join(root, 'scripts', '.run', 'mailbox-watch'), config,
   });
   const repeated = run(['ack', '--notification', event.notificationId]);
-  assert.notEqual(repeated.status, 0);
+  assert.equal(repeated.status, 0);
+  assert.equal(JSON.parse(repeated.stdout).status, 'already_acknowledged');
+});
+
+test('CLI ack 被取代旧通知返回 superseded 且不确认后继', async (t) => {
+  const { root, run } = cliFixture(t);
+  const taskRoot = path.join(root, 'agentTeamWork', 'task');
+  fs.writeFileSync(path.join(taskRoot, 'task-one-boss@neko.md'), '# One');
+  const first = JSON.parse(run(['run', '--json', '--no-auto-rearm']).stdout);
+  fs.writeFileSync(path.join(taskRoot, 'task-two-boss@neko.md'), '# Two');
+  const second = JSON.parse(run(['run', '--json', '--no-auto-rearm']).stdout);
+  assert.equal(second.previousPending, first.notificationId);
+
+  const superseded = run(['ack', '--notification', first.notificationId]);
+  assert.equal(superseded.status, 0, superseded.stderr);
+  assert.deepEqual(JSON.parse(superseded.stdout), {
+    status: 'superseded', notificationId: first.notificationId, supersededBy: second.notificationId,
+  });
+  const state = await readDeliveryState(path.join(root, 'scripts', '.run', 'mailbox-watch', 'task-neko.json'));
+  assert.equal(state.pendingNotification.id, second.notificationId);
+  assert.equal(run(['ack', '--notification', second.notificationId]).status, 0);
 });
 
 test('自动继任的第二条通知通过 wait 真实输出，stop 后释放实例', { timeout: 30_000 }, async (t) => {
@@ -437,6 +485,23 @@ test('ack 消费后清理该通知的 outbox 文件，仅保留序号兜底文�
   }
 });
 
+test('ack 消费与新事件同轮保留 already_acknowledged 历史', async (t) => {
+  const { root, scan } = libraryFixture(t);
+  fs.writeFileSync(path.join(root, 'task', 'task-one-boss@neko.md'), 'one');
+  let delivery = await scan();
+  const firstId = delivery.event.notificationId;
+  await delivery.confirm({ requireAck: true });
+  const statePath = path.join(root, 'state', 'task-neko.json');
+  await writeAcknowledgement(statePath, firstId);
+
+  fs.writeFileSync(path.join(root, 'task', 'task-two-boss@neko.md'), 'two');
+  delivery = await scan();
+  await delivery.confirm({ requireAck: true });
+  const state = await readDeliveryState(statePath);
+  assert.ok(state.acknowledgedNotifications.includes(firstId));
+  assert.ok(!state.notificationHistory.some((entry) => entry.notificationId === firstId));
+});
+
 test('状态删除后 sequence 由 outbox 保留的最大序号文件接续', async (t) => {
   const { root, scan } = libraryFixture(t);
   const statePath = path.join(root, 'state', 'task-neko.json');
@@ -631,7 +696,7 @@ test('ack 文件损坏时 wait 显式报 WATCH_ACK_CORRUPT', async (t) => {
   fs.mkdirSync(ackDirectory, { recursive: true });
   fs.writeFileSync(path.join(ackDirectory, `${event.notificationId}.json`), '{corrupt', 'utf8');
 
-  // ack 遇到已存在的损坏 ack 文件也必须显式失败，不能报 unchanged 成功
+  // ack 遇到已存在的损坏 ack 文件也必须显式失败，不能报 already_acknowledged 成功
   const acked = run(['ack', '--notification', event.notificationId]);
   assert.notEqual(acked.status, 0, acked.stdout + acked.stderr);
   assert.match(acked.stderr, /WATCH_ACK_CORRUPT/);

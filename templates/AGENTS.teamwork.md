@@ -13,7 +13,7 @@
 - 执行者：从主仓本机域信箱读 @自己 的当前任务，代码、测试和本地提交回本树，
   报告写主仓本机域 `report/`。本地 subagent 使用 Agent 工具通知，不配置信箱监控。
 
-## 文件信箱（唯一承载任务/报告正文）
+## 文件信箱（任务/报告正文与协调通知）
 
 - 主仓 `<mailboxDir>/<machineId>/{task,report}/` 各含 `archive/`——按机器域分目录，
   各机只写自己子目录；文件随 Git 同步，全局可读进度。只有主脑写 task/；
@@ -21,7 +21,10 @@
   不作领取依据。
 - 命名：`task|report-<taskname>[R<n>][-v<n>][-cancel]-<发送方>@<接收方>.md`；
   R 为返工轮，v 为当前轮修订。更新任务书生成完整新 v 并归档旧版，撤回追加 -cancel；
-  报告记录实际任务版本。
+  报告记录实际任务版本。`task_appended` 指非空信箱追加新任务链，不是同链补充说明。
+- 非合同协调通知由原任务完整主名追加 `-notice` / `-noticeN`（N≥2），仅主脑在 task/ 发给执行者；
+  不得修改或复用文件，不得据此放宽验收，冲突以最高 R/v 任务书为准。任务链终态后 notice 失效；
+  收尾先归档 task/report，再按序号升序归档 notices。
 - 机间委派：独立目录 `delegations/`（`delegation-<taskname>-<委派方机器id>@<承接方机器id>.md`），
   交付走 Git PR，不走信箱。
 - 名册（花名）以 `teamwork.config.json` 为准，花名全局唯一。
@@ -42,9 +45,9 @@
   `--state-dir <主仓>/<config.stateDir>/mailbox-watch`（默认 `<主仓>/scripts/.run/mailbox-watch`）；
   **执行者**再传 `--agent <花名>`，**主脑不得传 `--agent`**（主脑身份只能由主树/身份文件解析）。
   同身份多实例按 `stop` → 核实无残留进程 → `ensure` → `pending`/`ack` → `wait` 收敛。
-- 收到 `WATCH_ACK_MISMATCH` 不要反复 ack 旧 id：查 `pending` 取当前 `id`/`sequence` 再 ack，或直接
-  `wait --after-sequence <sequence>`。`task_archived`/`report_archived` 是终态通知：无新任务时只需
-  ack + 重新 wait。
+- 定点 ack 幂等：`already_acknowledged` 表示已确认；`superseded` 表示旧批次被取代且未确认后继，
+  读取 `supersededBy` 对应批次后仍须显式 ack。只有未知/伪造 id 才报 `WATCH_ACK_MISMATCH`，不得盲目循环 ack。
+  `task_archived`/`report_archived` 是终态通知：无新任务时只需 ack + 重新 wait。
 
 ## 任务书与报告
 
@@ -53,7 +56,8 @@
   基线 SHA、任务分支、先读与事实边界、目标、写入边界、实现约束、验收、交付与自审。
 - 报告必录：实际执行的任务版本（R/v）与执行批次、相同坐标三行、基线/HEAD SHA、
   实际改动（含越界披露）、真实命令与结果逐项对照、未验证项/阻塞、自审。
-- 报告**一次性完整写入**（或先写临时文件再原子移动进 `report/`）；写后原地再改会触发
+- 报告在 EV/工作目录审校定稿后一次性完整写入，用同文件系统临时文件一次 `os.replace` 移入 `report/`；
+  临时文件不得放在任何信箱目录内，禁止先交草稿再覆盖润色。写后原地再改会触发
   `mutated_without_version_bump`。更正用新 R 轮或新 v 文件名，不覆盖活跃文件。
 - 执行者本地提交并自审后报告、停写；内容修订使用新 v，返工使用新 R。
   多任务叠加时先读取并调度：同基线且边界、依赖、验收兼容可组成执行批次，其余进入 TODO；
@@ -65,7 +69,7 @@
 - 固定执行树一人一树，不按任务建树。空闲树 detached；任务建 `feat/<task>-<agent>`，
   无改动不建空分支。主树仅主脑写入。
 - 任务前主脑运行 `node scripts/agentTeamWork/scripts/worktree-sync.mjs sync <花名> --to <稳定SHA>`
-  （`status` 查状态）；禁止裸 pull 和任务中换基。
+  （`status` 查状态）；禁止裸 pull 和任务中换基。顺序：上一链归档 → worktree-sync → 发布下一任务书。
 - 删树前四核：报告归档；`git cherry HEAD <branch>` 零未合入；脏树无独有内容；
   跨树链接不指向待删树。
 
@@ -82,5 +86,6 @@
 ## 门禁互斥
 
 - 门禁/长管线与针对性测试经 `node scripts/agentTeamWork/scripts/gate-lock.mjs run -- <命令>` 互斥，
-  同机跨树共享一把锁；门禁期间禁止并发重负载。
+  同机跨树共享一把锁；门禁期间禁止并发重负载。生产数据长写窗口使用项目自身数据锁与窗口标志，
+  不长占 gate-lock；测试包装须等待数据窗口结束，不能只看门禁锁空闲。
 - 任务链状态只读查询：`node scripts/agentTeamWork/scripts/chain-status.mjs`。

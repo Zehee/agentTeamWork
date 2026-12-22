@@ -132,6 +132,75 @@ test('pending 到期重投，ack 后清除且不产生新事件', async (t) => {
   assert.equal(state.pendingNotification, null);
 });
 
+test('notice 独立投递、ack 后不重投且不改变任务合同', async (t) => {
+  const { root, scan, task } = mailboxFixture(t);
+  task('task-demo-boss@neko.md', '# Demo\n');
+  let delivery = await scan();
+  await delivery.confirm();
+  const noticeName = 'task-demo-boss@neko-notice.md';
+  task(noticeName, '# 协调通知\n先不要跑 pytest。\n');
+  delivery = await scan();
+  const notice = delivery.event.events.find((event) => event.kind === 'notice');
+  assert.equal(notice.action, 'notice_added');
+  assert.equal(notice.version, 'R0v0');
+  assert.equal(notice.advisory, true);
+  assert.equal(notice.expired, false);
+  assert.match(notice.excerpt, /先不要跑 pytest/);
+  assert.equal(delivery.event.currentAssignments.length, 1);
+  assert.equal(delivery.event.currentAssignments[0].version, 'R0v0');
+  await delivery.confirm({ requireAck: true });
+  const statePath = path.join(root, 'state', 'task-neko.json');
+  await writeAcknowledgement(statePath, delivery.event.notificationId);
+  assert.equal(await scan(), null);
+  const state = await readDeliveryState(statePath);
+  assert.equal(state.notifiedSnapshot.chains.demo.active.name, 'task-demo-boss@neko.md');
+  assert.equal(state.notifiedSnapshot.notices[noticeName].active.excerpt, undefined);
+  assert.ok(fs.existsSync(path.join(root, 'task', noticeName)));
+});
+
+test('notice 在链终态失效且 reopen 后旧 notice 保持失效', async (t) => {
+  const { scan, task, archive } = mailboxFixture(t);
+  task('task-demo-boss@neko.md', '# Demo\n');
+  let delivery = await scan();
+  await delivery.confirm();
+  task('task-demo-boss@neko-notice.md', 'old notice');
+  delivery = await scan();
+  await delivery.confirm();
+  archive('task-demo-boss@neko.md');
+  delivery = await scan();
+  assert.ok(delivery.event.events.some((event) => event.action === 'task_archived'));
+  assert.ok(delivery.event.events.some((event) => event.action === 'notice_expired'));
+  await delivery.confirm();
+
+  task('task-demo-boss@neko.md', '# Reopened\n');
+  task('task-demo-boss@neko-notice2.md', 'new notice');
+  delivery = await scan();
+  assert.ok(delivery.event.events.some((event) => event.action === 'task_reopened'));
+  const notices = delivery.event.events.filter((event) => event.kind === 'notice');
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].action, 'notice_added');
+  assert.equal(notices[0].sequence, 2);
+});
+
+test('notice 改写后归档仍产生 mutation 异常', async (t) => {
+  const { scan, task, archive } = mailboxFixture(t);
+  task('task-demo-boss@neko.md', '# Demo\n');
+  let delivery = await scan();
+  await delivery.confirm();
+  const name = 'task-demo-boss@neko-notice.md';
+  task(name, 'before');
+  delivery = await scan();
+  await delivery.confirm();
+  task(name, 'after');
+  archive(name);
+  delivery = await scan();
+  const notice = delivery.event.events.find((event) => event.kind === 'notice');
+  assert.equal(notice.action, 'notice_mutated');
+  assert.equal(notice.abnormal, true);
+  assert.equal(notice.excerpt, 'after');
+  assert.match(notice.file, /archive/);
+});
+
 test('chain-status 推导版本落后、取消和取消回执', async (t) => {
   const { root, task, archive } = mailboxFixture(t);
   const report = (name) => fs.writeFileSync(path.join(root, 'report', name), '# Report\n');
@@ -163,6 +232,40 @@ test('chain-status 拒绝错误角色与忽略扩展名', (t) => {
   assert.ok(result.problems.some((problem) => problem.detail.includes('task-hidden-boss@neko.MD')));
 });
 
+test('chain-status 忽略合法 notice 并拒绝孤立、复用与非升序归档', (t) => {
+  const { root, task, archive } = mailboxFixture(t);
+  task('task-demo-boss@neko.md', '# Demo');
+  task('task-demo-boss@neko-notice2.md', 'two');
+  task('task-demo-boss@neko-notice4.md', 'four');
+  let result = collectChains(root, config);
+  assert.equal(result.problems.length, 0);
+  assert.equal(result.archiveWarnings.length, 0);
+  assert.equal(result.chains.length, 1);
+  assert.equal(result.chains[0].entries.length, 1);
+
+  archive('task-demo-boss@neko-notice2.md');
+  result = collectChains(root, config);
+  assert.equal(result.problems.length, 0, JSON.stringify(result.problems));
+  assert.equal(result.archiveWarnings.length, 0);
+
+  task('task-demo-boss@neko-notice.md', 'regressed');
+  result = collectChains(root, config);
+  assert.ok(result.problems.some((problem) => problem.code === 'CHAIN_NOTICE_INVALID'));
+  fs.rmSync(path.join(root, 'task', 'task-demo-boss@neko-notice.md'));
+
+  task('task-demo-boss@neko-notice2.md', 'duplicate');
+  result = collectChains(root, config);
+  assert.ok(result.problems.some((problem) => problem.code === 'CHAIN_NOTICE_INVALID'));
+  fs.rmSync(path.join(root, 'task', 'task-demo-boss@neko-notice2.md'));
+
+  task('task-missing-boss@neko-notice.md', 'orphan');
+  result = collectChains(root, config);
+  assert.ok(result.problems.some((problem) => problem.code === 'CHAIN_NOTICE_INVALID'));
+  task('task-demo-v0-boss@neko-notice.md', 'malformed');
+  result = collectChains(root, config);
+  assert.ok(result.problems.some((problem) => problem.code === 'CHAIN_UNPARSED_FILE'));
+});
+
 test('配置拒绝路径逃逸、未知字段和 Windows 大小写冲突', () => {
   const base = { agents: [{ id: 'boss', role: 'coordinator' }] };
   assert.throws(() => validateTeamworkConfig({ ...base, mailBoxDir: 'typo' }));
@@ -177,6 +280,9 @@ test('配置拒绝路径逃逸、未知字段和 Windows 大小写冲突', () =>
     ...base,
     verifyLinks: [{ link: 'x', expected: 'y', typo: true }],
   }));
+  assert.throws(() => validateTeamworkConfig({
+    agents: [base.agents[0], { id: 'neko-notice2', role: 'executor' }],
+  }), /协调通知文件名保留后缀/);
   if (process.platform === 'win32') {
     assert.throws(() => validateTeamworkConfig({
       agents: [

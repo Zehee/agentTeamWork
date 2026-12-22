@@ -61,6 +61,7 @@ import {
   createDelivery,
   finalizeAcknowledgement,
   hasAcknowledgement,
+  historicalAcknowledgement,
   readDeliveryState,
   readNotificationAfter,
   reconcileNotifications,
@@ -255,9 +256,11 @@ export function formatMailboxEvent(event) {
   const added = freshEvents.filter((item) => item.action === `new_${event.mode}` || item.action === `${event.mode}_appended`).length;
   const updated = freshEvents.filter((item) => item.action === `${event.mode}_updated` || item.action === `${event.mode}_rework`).length;
   const cancelled = freshEvents.filter((item) => item.action === 'cancel_requested').length;
+  const notices = freshEvents.filter((item) => item.action === 'notice_added').length;
+  const expiredNotices = freshEvents.filter((item) => item.action === 'notice_expired').length;
   const lines = [
     `notification=${event.notificationId ?? 'legacy'} sequence=${event.sequence ?? 0} agent=${event.agent} mode=${event.mode} retry=${event.isRetry === true}`,
-    `new_${event.mode}=${events.length === 0 ? event.fresh.length : added} total_${event.mode}=${event.total} updated_${event.mode}=${updated} cancelled=${cancelled} active=${event.currentAssignments?.length ?? event.total}`,
+    `new_${event.mode}=${events.length === 0 ? event.fresh.length : added} total_${event.mode}=${event.total} updated_${event.mode}=${updated} cancelled=${cancelled} active=${event.currentAssignments?.length ?? event.total} notices=${notices} expired_notices=${expiredNotices}`,
   ];
   for (const item of events) {
     const fields = [
@@ -271,10 +274,16 @@ export function formatMailboxEvent(event) {
       item.changeReason ? `change=${item.changeReason}` : null,
       item.impact ? `impact=${item.impact}` : null,
       item.cancelReason ? `reason=${item.cancelReason}` : null,
+      item.kind === 'notice' ? `notice_sequence=${item.sequence}` : null,
+      item.kind === 'notice' ? `expired=${item.expired === true}` : null,
     ].filter(Boolean);
     lines.push(fields.join(' '));
     lines.push(`taskname=${item.taskname ?? item.chain}`);
-    lines.push(`${event.mode}_file=${item.file}`);
+    lines.push(`${item.kind === 'notice' ? 'notice' : event.mode}_file=${item.file}`);
+    if (item.kind === 'notice') {
+      lines.push(`notice_hash=${item.hash}`);
+      lines.push(`notice_excerpt=${JSON.stringify(item.excerpt ?? '')}${item.truncated ? ' truncated=true' : ''}`);
+    }
   }
   if (events.length === 0) {
     for (const entry of event.fresh) {
@@ -774,6 +783,7 @@ async function main() {
       fail('WATCH_BAD_ARGS', 'ack 需要合法 --notification <id>');
     }
     let state;
+    let historical = null;
     for (let attempt = 0; attempt < 10; attempt += 1) {
       try {
         state = await readDeliveryState(statePath);
@@ -781,19 +791,30 @@ async function main() {
         fail('WATCH_STATE_CORRUPT', `${statePath}: ${error.message}`);
       }
       if (state.pendingNotification?.id === notificationId) break;
+      historical = await historicalAcknowledgement(statePath, state, notificationId);
+      if (historical) break;
       if (attempt < 9) await sleep(50);
     }
     if (state.pendingNotification?.id !== notificationId) {
-      fail('WATCH_ACK_MISMATCH', `通知 ${notificationId} 不是当前 pending；当前=${state.pendingNotification?.id ?? 'none'}`);
+      historical ??= await historicalAcknowledgement(statePath, state, notificationId);
+      if (!historical) {
+        fail('WATCH_ACK_MISMATCH', `通知 ${notificationId} 不是当前 pending；当前=${state.pendingNotification?.id ?? 'none'}`);
+      }
+      console.log(JSON.stringify(historical));
+      await removeNotificationsOf(statePath, notificationId);
+      return 0;
     }
-    try {
-      const file = await writeAcknowledgement(statePath, notificationId);
-      console.log(JSON.stringify({ status: 'acknowledged', notificationId, file }));
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-      // 已有 ack 文件：必须校验内容，避免把损坏/不匹配的 ack 报成 unchanged 成功
-      await hasAcknowledgement(statePath, notificationId);
-      console.log(JSON.stringify({ status: 'unchanged', notificationId }));
+    if (await hasAcknowledgement(statePath, notificationId)) {
+      console.log(JSON.stringify({ status: 'already_acknowledged', notificationId }));
+    } else {
+      try {
+        const file = await writeAcknowledgement(statePath, notificationId);
+        console.log(JSON.stringify({ status: 'acknowledged', notificationId, file }));
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        await hasAcknowledgement(statePath, notificationId);
+        console.log(JSON.stringify({ status: 'already_acknowledged', notificationId }));
+      }
     }
     // ack 即清该通知的 outbox：避免 worker 消费 ack 之前被 wait 重复交付同一 pending
     await removeNotificationsOf(statePath, notificationId);

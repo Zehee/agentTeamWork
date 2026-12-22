@@ -64,20 +64,86 @@ export function parseMailboxFilename(name, config, machine = null) {
   return { kind, name, from, to, ...parseTaskVersion(taskname) };
 }
 
+export function parseNoticeFilename(name, config, machine = null) {
+  const match = /-notice(?:([2-9]|[1-9]\d+))?\.md$/.exec(name);
+  if (!match) return null;
+  const sourceName = `${name.slice(0, match.index)}.md`;
+  let source;
+  try {
+    source = parseMailboxFilename(sourceName, config, machine);
+  } catch {
+    return null;
+  }
+  if (source?.kind !== 'task') return null;
+  return {
+    ...source,
+    kind: 'notice',
+    name,
+    sourceName,
+    noticeKey: sourceName.slice(0, -3),
+    sequence: match[1] ? Number(match[1]) : 1,
+  };
+}
+
 export function mailboxRoleProblems(entry, config, machine = null) {
   const scope = machine ?? { agents: config.agents };
   const coordinator = coordinatorOf(config, machine).id;
   const from = scope.agents.find((agent) => agent.id === entry.from);
   const to = scope.agents.find((agent) => agent.id === entry.to);
   const problems = [];
-  if (entry.kind === 'task') {
-    if (entry.from !== coordinator) problems.push(`任务书发送方 ${entry.from} 不是本域主脑 ${coordinator}`);
-    if (to?.role !== 'executor') problems.push(`任务书接收方 ${entry.to} 不是执行者`);
-  } else {
+  if (entry.kind === 'task' || entry.kind === 'notice') {
+    const label = entry.kind === 'notice' ? '协调通知' : '任务书';
+    if (entry.from !== coordinator) problems.push(`${label}发送方 ${entry.from} 不是本域主脑 ${coordinator}`);
+    if (to?.role !== 'executor') problems.push(`${label}接收方 ${entry.to} 不是执行者`);
+  } else if (entry.kind === 'report') {
     if (entry.to !== coordinator) problems.push(`报告接收方 ${entry.to} 不是本域主脑 ${coordinator}`);
     if (from?.role !== 'executor') problems.push(`报告发送方 ${entry.from} 不是执行者`);
   }
   return problems;
+}
+
+export function validateNoticeSet(notices, tasks, config, machine = null) {
+  const problems = [];
+  const valid = new Map();
+  const taskNames = new Set(tasks.map((entry) => entry.name));
+  const byName = new Map();
+  for (const entry of notices) {
+    const key = `${entry.area}:${entry.name}`;
+    const roleProblems = mailboxRoleProblems(entry, config, machine);
+    if (roleProblems.length > 0) problems.push({ entry, code: 'NOTICE_ROLE_INVALID', detail: roleProblems.join('；') });
+    if (!taskNames.has(entry.sourceName)) {
+      problems.push({ entry, code: 'NOTICE_ORPHAN', detail: `原任务 ${entry.sourceName} 在活跃区或归档区均不存在` });
+    }
+    if (!byName.has(entry.name)) byName.set(entry.name, []);
+    byName.get(entry.name).push(entry);
+    if (!problems.some((problem) => problem.entry === entry)) valid.set(key, entry);
+  }
+  for (const entries of byName.values()) {
+    if (entries.length < 2) continue;
+    for (const entry of entries) {
+      valid.delete(`${entry.area}:${entry.name}`);
+      problems.push({ entry, code: 'NOTICE_DUPLICATE', detail: `${entry.name} 在活跃区与归档区重复` });
+    }
+  }
+  const grouped = new Map();
+  for (const entry of notices) {
+    if (!grouped.has(entry.noticeKey)) grouped.set(entry.noticeKey, []);
+    grouped.get(entry.noticeKey).push(entry);
+  }
+  for (const entries of grouped.values()) {
+    const archivedHighWater = Math.max(0, ...entries
+      .filter((entry) => entry.area === 'archived' && valid.has(`archived:${entry.name}`))
+      .map((entry) => entry.sequence));
+    for (const entry of entries) {
+      if (entry.area !== 'active' || !valid.has(`active:${entry.name}`) || entry.sequence > archivedHighWater) continue;
+      valid.delete(`active:${entry.name}`);
+      problems.push({
+        entry, code: 'NOTICE_SEQUENCE_REGRESSED',
+        detail: `${entry.name} 序号 ${entry.sequence} 不大于归档高水位 ${archivedHighWater}`,
+      });
+    }
+  }
+  return { problems, valid };
 }
 
 export function hashContent(content) {

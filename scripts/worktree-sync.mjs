@@ -432,6 +432,7 @@ export async function syncWorktree(alias, target, options = {}) {
       outcome = blocked(alias, to, 'active-task-or-report', {
         activeTasks: tree.activeTasks,
         activeReports: tree.activeReports,
+        hint: '若因刚发布新任务书导致拦截，请先归档/撤回该任务书，换基完成后再派发；推荐顺序：上一链归档 → worktree-sync → 发布下一任务书',
       });
       return outcome;
     }

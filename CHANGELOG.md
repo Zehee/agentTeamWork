@@ -8,6 +8,18 @@
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-22
+
+### 新增
+
+- 同链非合同协调通知 `notice`：原任务完整主名追加 `-notice` / `-noticeN`，与原任务同处 `task/`，仅主脑发给执行者；独立快照与 `notice_added` / `notice_expired` 事件携带关联版本、正文摘录和 SHA-256，不进入任务版本比较或 `currentAssignments`。通知在任务链终态失效，reopen 不恢复旧通知；合法通知不阻断换基，孤立、复用、乱序、双挂与改写显式异常。ack 后由快照防重投，收尾先归档 task/report，再按序号升序归档 notices。
+- `ack` 幂等：已确认 id 返回 `already_acknowledged`，被后继批次取代返回 `superseded` / `supersededBy` 且不确认后继；确认与取代历史各有界保留最近 100 条，未知或伪造 id 仍 fail-closed。
+
+### 文档与模板
+
+- 任务书/报告模板明确 EV 内审校定稿、同文件系统一次 `os.replace` 投递、临时文件不得放在信箱目录、落盘禁止覆盖润色；新增 `notice-template.md`。
+- 协议与 AGENTS 明确 `task_appended` 是追加新任务链、长生产数据写窗口与 `gate-lock` 分层及数据窗口标志参考做法；换基提示和文档统一推荐“上一链归档 → worktree-sync → 发布下一任务书”。
+
 ## [0.2.1] - 2026-12-22
 
 ### 修复
@@ -53,7 +65,8 @@
   设计文档默认外置（`roadmap.designDir`，默认 `../design`）
 - `init` 开箱即用：名册/信箱骨架/框架随仓分发/AGENTS 注入/设计目录惰性模板
 
-[Unreleased]: https://github.com/Zehee/agentTeamWork/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/Zehee/agentTeamWork/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/Zehee/agentTeamWork/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/Zehee/agentTeamWork/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Zehee/agentTeamWork/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Zehee/agentTeamWork/releases/tag/v0.1.0

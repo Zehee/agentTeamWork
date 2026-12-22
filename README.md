@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/badge/license-MIT-6366F1.svg?style=flat)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%E2%89%A518-22D3EE.svg?style=flat&logo=nodedotjs&logoColor=white)](#quick-start)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-FBBF24.svg?style=flat)](#features)
-[![Tests](https://img.shields.io/badge/tests-315%20passed-22C55E.svg?style=flat)](#verification)
+[![Tests](https://img.shields.io/badge/tests-322%20passed-22C55E.svg?style=flat)](#verification)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-8E9BD0.svg?style=flat)](#)
 [![Tag](https://img.shields.io/github/v/tag/Zehee/agentTeamWork?label=tag&color=6366F1&style=flat)](https://github.com/Zehee/agentTeamWork/tags)
 
@@ -45,7 +45,7 @@ agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报
 
 **适合你，如果：** 你有多个 Agent 会话、多台机器要并行改同一个仓库；你要每一次派单、每一份报告、每一条命令证据都留在 Git 里可审计；你不接受「Agent 说它做完了」这种自述。
 
-> 从一个真实电商中台项目的多 Agent 协作实践中提炼而来。全部机制经 **315 项端到端测试**实测：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次、同名工作树，预期全部被显式拒绝。
+> 从一个真实电商中台项目的多 Agent 协作实践中提炼而来。全部机制经 **322 项端到端测试**实测：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次、同名工作树，预期全部被显式拒绝。
 
 <a id="features"></a>
 
@@ -54,7 +54,7 @@ agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报
 <table>
 <tr>
 <td>🧠 <b>主脑收敛</b><br>主树写入、派单、合入、推送、删树收敛于唯一主脑，且绑定物理机器；身份不明、锁损坏、轮次冲突一律显式红。</td>
-<td>📮 <b>版本化文件信箱</b><br>任务/报告就是信箱里的 Markdown 文件，Git 就是传输层；R 返工轮、v 内容修订、cancel 撤回，旧版归档可审计。</td>
+<td>📮 <b>版本化文件信箱</b><br>任务/报告就是信箱里的 Markdown 文件，Git 就是传输层；R 返工轮、v 内容修订、cancel 撤回；同链 notice 传递非合同协调信息，终态自动失效。</td>
 </tr>
 <tr>
 <td>👁️ <b>快照差分 watcher</b><br>不维护永久 seen；一次返回新增、追加、更新、取消、归档与当前任务总表，批次 ack + at-least-once 重投，事件退出自动继任。</td>
@@ -70,7 +70,7 @@ agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报
 </tr>
 <tr>
 <td>⚙️ <b>零依赖开箱即用</b><br>仅 Node ≥ 18 内置模块 + git；<code>init</code> 一条命令接入目标仓库，框架整体随仓分发、仓内自洽。</td>
-<td>🧪 <b>测试即契约</b><br>315 项端到端测试：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次，预期全部显式拒绝。</td>
+<td>🧪 <b>测试即契约</b><br>322 项端到端测试：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次，预期全部显式拒绝。</td>
 </tr>
 </table>
 
@@ -83,8 +83,8 @@ agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报
 一次任务的完整闭环：
 
 1. **主脑拆解** —— 把大任务写成任务书（含验收标准与路线坐标），投入本机信箱 `task/`。
-2. **watcher 综合投递** —— 快照差分识别新增、追加、更新与取消，通知写入有界 outbox；`wait` 作为受跟踪后台任务，在新通知落盘时输出并退出。
-3. **执行者接收调度** —— `ensure` 确认布防，被 `wait` 唤醒后接住整批并 `ack`，再以本次序号重新 `wait`；同基线且兼容的任务可组成执行批次，其余进入 TODO。
+2. **watcher 综合投递** —— 快照差分识别新增、追加、更新、取消与协调通知，通知写入有界 outbox；`wait` 作为受跟踪后台任务，在新通知落盘时输出并退出。
+3. **执行者接收调度** —— `ensure` 确认布防，被 `wait` 唤醒后接住整批并 `ack`，再以本次序号重新 `wait`；旧 id 幂等返回已确认或已被取代，不会误 ack 新通知。
 4. **执行者实施** —— 在自己的固定工作树上干活，交回报告 + **真实命令证据**（不以自述代替证据）。
 5. **主脑复审合入** —— 看实际差异复审；通过则在 gate-lock 互斥保护下换基、合入、推送。
 6. **进度随时可查** —— `chain-status` 从信箱文件推导全局任务链；异常显式红。
@@ -185,6 +185,11 @@ $ node scripts/agentTeamWork/scripts/mailbox-watch.mjs ack --mode task --agent n
 
 <sub>上为临时仓实跑输出：一条待实施、一条待复审、一条取消待确认的链同时在途。路径与通知 ID 已缩写；为简洁省略了 `--state-dir <主仓>/scripts/.run/mailbox-watch`（默认值即此）、脚本路径前缀 `<主仓>/scripts/agentTeamWork/scripts/`，以及 `run` 的 `--interval-ms` / `--no-auto-rearm` 等演示用参数——实际调用请按上面的规范显式传入。</sub>
 
+同链临时协调使用原任务完整主名加 `-notice` / `-noticeN`，例如
+`task-demo-boss@neko-notice.md`。notice 不改变验收合同，任务链终态后以 `notice_expired` 审计；
+`task_appended` 则只表示非空信箱追加了新任务链。定点 `ack` 已确认返回 `already_acknowledged`，
+旧批次被取代返回 `superseded` / `supersededBy`，不会顺带确认后继通知。
+
 机间委派：独立目录 **`delegations/`**（init 自动建，含 `archive/`），委派单命名
 `delegation-<taskname>-<委派方机器id>@<承接方机器id>.md`，模板见
 `templates/delegation-template.md`，交付走 Git PR（协议 §10）。
@@ -198,7 +203,7 @@ $ node scripts/agentTeamWork/scripts/mailbox-watch.mjs ack --mode task --agent n
 | 花名名册 | `lib/teamwork-config.mjs` | agent id 即花名，名册是唯一身份事实源 |
 | 主脑机器绑定 | 所有主脑入口 | 主脑只能是负责人机器上的那个 agent，强制核验 |
 | 本机身份 | `identity.mjs` | 跨机器布局用身份文件声明「这棵树是谁」 |
-| 版本化信箱 | `mailbox-watch.mjs` + `lib/task-protocol.mjs` | R/v/cancel 版本文法；快照差分 + 综合列表 + 批次 ack + 自动继任 |
+| 版本化信箱 | `mailbox-watch.mjs` + `lib/task-protocol.mjs` | R/v/cancel + 非合同 notice；快照差分 + 综合列表 + 幂等 ack + 自动继任 |
 | 换基 | `worktree-sync.mjs` | 只接受 SHA；活跃任务/脏树/未合入/缺失或同名树一律阻塞 |
 | 门禁互斥 | `gate-lock.mjs` | 同机跨树一把锁；活性通道 + token 握手，全平台统一（含 macOS 嵌套重入） |
 | 状态推导 | `chain-status.mjs` | 信箱即状态；异常显式红，不猜测 |
@@ -223,6 +228,9 @@ node scripts/gate-lock.mjs status               # 只读查看脱敏后的锁记
 前缀和旧代扫描共用该身份。每代通道按规范锁身份 + PID + token 独立派生。仓外执行
 `release/status` 必须显式设置 `TEAMWORK_GATE_LOCK_PATH`。错误和 `status` 输出脱敏；
 只有 `acquire` 在创建持有关系时输出一次释放所需 token。
+
+生产数据回填/激活等长业务窗口应使用项目自身的数据写锁与窗口标志，不长占 `gate-lock`；
+测试包装需同时等待数据写窗口结束，避免撞仓库根数据哈希金丝雀。
 
 </details>
 
@@ -276,14 +284,14 @@ node scripts/gate-lock.mjs status               # 只读查看脱敏后的锁记
 | 套件 | 数量 | 覆盖 |
 |---|---|---|
 | `smoke.mjs` | 248 | 身份 / 监控 / 锁 / 换基 / 链状态 / init / roadmap / fail-closed |
-| `lifecycle.test.mjs` | 13 | 版本更新 / 追加 / 取消 / 归档 / 快照 / ack / 自动继任 / 异步收信 |
-| `watcher-review.test.mjs` | 33 | 通知可见性 / 迁移 / ack 竞态 / 多异常 / 扫描竞态 / stop / outbox 清理与升级遗留 |
+| `lifecycle.test.mjs` | 17 | 版本更新 / notice 生命周期 / 取消 / 归档 / 快照 / ack / 自动继任 / 异步收信 |
+| `watcher-review.test.mjs` | 36 | 通知可见性 / notice 序号 / ack 幂等与竞态 / 多异常 / 扫描竞态 / stop / outbox 清理 |
 | `integration-review.test.mjs` | 21 | roadmap / init / chain / 换基 / 配置 / 文档集成回归 / 发布一致性 |
 
 ```bash
 node scripts/test/smoke.mjs              # 248 例端到端冒烟
-node --test scripts/test/lifecycle.test.mjs        # 13 例生命周期
-node --test scripts/test/watcher-review.test.mjs   # 33 例 watcher 审查回归
+node --test scripts/test/lifecycle.test.mjs        # 17 例生命周期
+node --test scripts/test/watcher-review.test.mjs   # 36 例 watcher 审查回归
 node --test scripts/test/integration-review.test.mjs   # 21 例集成审查回归
 ```
 
@@ -300,7 +308,7 @@ node --test scripts/test/integration-review.test.mjs   # 21 例集成审查回�
 | [`docs/roadmap.md`](docs/roadmap.md) | 可选路线治理模块（三层模型/活路线图/归档撤出） |
 | [`docs/roadmap-design.md`](docs/roadmap-design.md) | 路线治理工具契约（语法/接口/错误码/推导规则） |
 | [`config/teamwork.config.example.json`](config/teamwork.config.example.json) | 名册与机制配置示例（含可选 roadmap 块） |
-| [`templates/`](templates/) | AGENTS 段落 / 任务书 / 报告 / 路线图 / 委派单模板 |
+| [`templates/`](templates/) | AGENTS 段落 / 任务书 / 报告 / 协调通知 / 路线图 / 委派单模板 |
 | [`assets/`](assets/) | 品牌标记 `logo.svg`、首屏 `hero.svg`、协作闭环图 `architecture.svg` |
 
 <a id="license"></a>

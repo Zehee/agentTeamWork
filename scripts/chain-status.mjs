@@ -41,7 +41,9 @@ import {
   compareTaskVersions,
   mailboxRoleProblems,
   parseMailboxFilename,
+  parseNoticeFilename,
   taskVersionLabel,
+  validateNoticeSet,
 } from './lib/task-protocol.mjs';
 
 function fail(code, message) {
@@ -64,6 +66,8 @@ export function collectChains(mailboxRoot, config, machine = null) {
   const problems = [];
   const archiveWarnings = [];
   const chains = new Map();
+  const notices = [];
+  const tasks = [];
   if (!fs.existsSync(mailboxRoot)) {
     return {
       machine: machine?.id ?? null,
@@ -86,6 +90,13 @@ export function collectChains(mailboxRoot, config, machine = null) {
         archiveWarnings.push({ code: 'CHAIN_ARCHIVE_UNPARSED_FILE', base: null, detail: `${detail}（归档区，仅审计）` });
       }
     };
+    if (kind === 'task') {
+      const notice = parseNoticeFilename(name, config, machine);
+      if (notice) {
+        notices.push({ ...notice, area });
+        return;
+      }
+    }
     let entry;
     try {
       entry = parseMailboxFilename(name, config, machine);
@@ -98,14 +109,24 @@ export function collectChains(mailboxRoot, config, machine = null) {
       return;
     }
     if (!chains.has(entry.base)) chains.set(entry.base, { base: entry.base, entries: [] });
-    chains.get(entry.base).entries.push({
-      ...entry, kind, area, roleProblems: mailboxRoleProblems(entry, config, machine),
-    });
+    const record = { ...entry, kind, area, roleProblems: mailboxRoleProblems(entry, config, machine) };
+    chains.get(entry.base).entries.push(record);
+    if (kind === 'task') tasks.push(record);
   };
 
   for (const kind of ['task', 'report']) {
     for (const name of listFiles(path.join(mailboxRoot, kind), true)) ingest(kind, 'active', name);
     for (const name of listFiles(path.join(mailboxRoot, kind, 'archive'))) ingest(kind, 'archived', name);
+  }
+  const noticeValidation = validateNoticeSet(notices, tasks, config, machine);
+  for (const problem of noticeValidation.problems) {
+    const label = `task/${problem.entry.name}`;
+    const detail = `${label}: ${problem.detail}`;
+    if (problem.entry.area === 'active') {
+      problems.push({ code: 'CHAIN_NOTICE_INVALID', detail });
+    } else {
+      archiveWarnings.push({ code: 'CHAIN_ARCHIVE_NOTICE_INVALID', base: problem.entry.base, detail: `${detail}（归档区，仅审计）` });
+    }
   }
 
   const results = [];
