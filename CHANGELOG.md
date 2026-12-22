@@ -8,6 +8,11 @@
 
 ## [Unreleased]
 
+### 文档与品牌
+
+- README 品牌化重写：新增 `assets/logo.svg`、`assets/hero.svg`、`assets/architecture.svg`（自带深色底板，亮/暗主题通用），首屏、特性、原理、快速开始与验证各节重排。
+- `init` 复制清单新增 `assets`：装入目标仓的框架副本 README 图片不再断链（源目录缺失时跳过，向后兼容）。
+
 ## [0.2.0] - 2026-12-22
 
 ### 版本化信箱与可靠 watcher

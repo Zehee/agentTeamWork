@@ -1,91 +1,108 @@
 <div align="center">
 
-# agentTeamWork
+<img src="assets/hero.svg" alt="agentTeamWork —— 让多个 AI Agent 像一支真正的工程团队，在同一仓库上协作而不互相踩踏" width="100%">
 
-**让多个 AI Agent 像一支真正的工程团队，在同一仓库上协作而不互相踩踏**
+<br>
 
-主脑-执行者角色制 · 文件信箱派单 · 固定工作树换基 · 门禁互斥锁 · 任务链状态推导
+[![License](https://img.shields.io/badge/license-MIT-6366F1.svg?style=flat)](LICENSE)
+[![Node](https://img.shields.io/badge/node-%E2%89%A518-22D3EE.svg?style=flat&logo=nodedotjs&logoColor=white)](#quick-start)
+[![Dependencies](https://img.shields.io/badge/dependencies-0-FBBF24.svg?style=flat)](#features)
+[![Tests](https://img.shields.io/badge/tests-291%20passed-22C55E.svg?style=flat)](#verification)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-8E9BD0.svg?style=flat)](#)
+[![Tag](https://img.shields.io/github/v/tag/Zehee/agentTeamWork?label=tag&color=6366F1&style=flat)](https://github.com/Zehee/agentTeamWork/tags)
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Node](https://img.shields.io/badge/node-%E2%89%A518-brightgreen.svg)](#quick-start)
-[![Dependencies](https://img.shields.io/badge/dependencies-0-orange.svg)](#features)
-[![Smoke Tests](https://img.shields.io/badge/smoke_tests-248%2F248-brightgreen.svg)](#verification)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](#)
+<br>
 
-[快速开始](#quick-start) · [工作原理](#how-it-works) · [联邦多机](#federation) · [路线治理](#roadmap) · [设计红线](#principles)
+[**为什么需要它**](#why) · [**特性一览**](#features) · [**工作原理**](#how-it-works) · [**快速开始**](#quick-start) · [**核心机制**](#mechanisms) · [**联邦多机**](#federation) · [**路线治理**](#roadmap) · [**验证**](#verification)
 
-*Multi-agent collaboration framework on a single Git repository — file mailboxes, coordinator/executor roles, fixed worktrees, gate mutex, chain status derivation. Zero dependencies.*
+<br>
+
+<sub>Multi-agent collaboration on a single Git repository — file mailboxes, coordinator/executor roles, fixed worktrees, gate mutex, chain status derivation.</sub>
 
 </div>
 
 ---
 
 <a id="why"></a>
-## 为什么需要它
 
-多个 AI Agent 分布在多台机器、多个 Git 工作树上，如何改同一个仓库而不互相踩踏？
-这个框架用一组**可审计、可故障注入验证**的机制回答：
+## 🧭 为什么需要它
 
-| 问题 | 答案 |
+> 多个 Agent 同时改一个仓库，缺的不是一个调度器，而是一套**故障时敢显式失败**的纪律。
+
+agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报告是文件，状态是文件的函数。**
+没有数据库、没有消息队列、没有常驻服务——Git 既是传输层，也是唯一事实源。
+
+| 你会撞上的问题 | 框架给出的答案 |
 |---|---|
-| 谁有资格派单与合入？ | 每机一个主脑 + 机器域绑定，身份不明即拒绝 |
+| 谁有资格派单与合入？ | 每机恰好一个主脑，且绑定物理机器；身份不明即拒绝 |
 | 任务与报告怎么传递？ | 按机器域分目录的文件信箱；Git 就是传输层 |
-| 身份怎么识别？ | 花名名册（唯一事实源）+ 本机身份文件 |
-| 基线怎么统一？ | 换基工具 + 安全阻塞检查 |
-| 重负载怎么互斥？ | 门禁锁：token + 活性通道，全平台统一 |
-| 进度怎么查询？ | 信箱即状态，只读推导，无第二事实源 |
-| 机间怎么结对？ | 里程碑委派单 + Git PR |
-| 路线怎么治理？ | 可选三层模型 + 任务坐标 + 归档撤出（见 [路线治理](#roadmap)） |
+| 身份怎么识别？ | 花名名册（唯一事实源）+ 本机身份文件；核验只信 `os.hostname()`，环境变量不可伪造 |
+| 基线怎么统一？ | 换基工具 + 安全阻塞：活跃任务、脏树、未合入、缺失或同名树一律拒绝 |
+| 重负载怎么互斥？ | 门禁锁：token + 活性通道握手，不依赖进程启动时刻，跨平台语义统一 |
+| 进度怎么查询？ | 信箱即状态，只读推导，不写第二份状态 |
+| 多台机器怎么结对？ | 里程碑委派单 + Git PR；机内闭环，断网不阻塞 |
+| 路线怎么治理？ | 可选三层模型 + 任务坐标 + 归档撤出（见[路线治理](#roadmap)） |
 
-> 从一个真实电商中台项目的多 Agent 协作实践中提炼而来，全部机制经
-> **248 例端到端冒烟实测**（`scripts/test/smoke.mjs`，临时仓真跑 + 故障注入）。
+**适合你，如果：** 你有多个 Agent 会话、多台机器要并行改同一个仓库；你要每一次派单、每一份报告、每一条命令证据都留在 Git 里可审计；你不接受「Agent 说它做完了」这种自述。
+
+> 从一个真实电商中台项目的多 Agent 协作实践中提炼而来。全部机制经 **291 项端到端测试**实测：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次、同名工作树，预期全部被显式拒绝。
 
 <a id="features"></a>
+
 ## ✨ 特性一览
 
-- 🧠 **主脑收敛** —— 主树写入、任务派发、合入推送、删树收敛于唯一主脑，且主脑绑定物理机器；身份不明、锁损坏、轮次冲突一律显式红（fail-closed），不静默降级、不猜测。
-- 📮 **版本化文件信箱** —— 任务/报告就是信箱里的 Markdown 文件，Git 就是传输层；R 返工轮、v 内容修订、cancel 撤回，旧版归档可审计。
-- 👁️ **快照差分 watcher** —— 不维护永久 seen；一次返回新增、追加、更新、取消、归档及当前任务总表，批次 ack + at-least-once 重投，事件退出自动继任布防。
-- 🌳 **固定工作树换基** —— 执行者树固定不重建；换基前强制安全检查：活跃任务、脏树、未合入、缺失或与主树同名的树一律阻塞。
-- 🔒 **门禁互斥锁** —— 同机跨树一把锁；token + 活性通道握手，Windows / Linux / macOS 全平台统一（含 macOS 嵌套重入）。
-- 📊 **信箱即状态** —— `chain-status` 从信箱文件只读推导任务链，异常显式红；不写状态文件、不建第二事实源。
-- 🌍 **联邦多机结对** —— 每机一个小队：1 个人类开发者 + 1 个本机主脑 + N 个执行者；机内信箱闭环，机间委派单 + Git PR，任何机器可看全局进度。
-- 🗺️ **路线治理（可选）** —— 三层路线模型（大事项/里程碑/事项）+ 任务坐标三行 + 双轴事项态 + open_questions 闸；机检可直接挂上门禁。
-- ⚙️ **零依赖开箱即用** —— 仅 Node ≥ 18 内置模块 + git；`init` 一条命令接入目标仓库，框架整体随仓分发，仓内自洽。
+<table>
+<tr>
+<td>🧠 <b>主脑收敛</b><br>主树写入、派单、合入、推送、删树收敛于唯一主脑，且绑定物理机器；身份不明、锁损坏、轮次冲突一律显式红。</td>
+<td>📮 <b>版本化文件信箱</b><br>任务/报告就是信箱里的 Markdown 文件，Git 就是传输层；R 返工轮、v 内容修订、cancel 撤回，旧版归档可审计。</td>
+</tr>
+<tr>
+<td>👁️ <b>快照差分 watcher</b><br>不维护永久 seen；一次返回新增、追加、更新、取消、归档与当前任务总表，批次 ack + at-least-once 重投，事件退出自动继任。</td>
+<td>🌳 <b>固定工作树换基</b><br>执行树一人一棵、不按任务重建；换基前强制安全检查：活跃任务、脏树、未合入、缺失或与主树同名的树一律阻塞。</td>
+</tr>
+<tr>
+<td>🔒 <b>门禁互斥锁</b><br>同机跨树一把锁；token + 活性通道握手，不依赖任何 OS 进程启动时刻，Windows / Linux / macOS 语义统一（含 macOS 嵌套重入）。</td>
+<td>📊 <b>信箱即状态</b><br><code>chain-status</code> 从信箱文件只读推导任务链，异常显式红；不写状态文件、不建第二事实源。</td>
+</tr>
+<tr>
+<td>🌍 <b>联邦多机结对</b><br>每机一个小队：1 个人类开发者 + 1 个本机主脑 + N 个执行者；机内信箱闭环，机间委派单 + Git PR，任何机器可看全局进度。</td>
+<td>🗺️ <b>路线治理（可选）</b><br>三层路线模型（大事项/里程碑/事项）+ 任务坐标三行 + 双轴事项态 + open_questions 闸；机检可直接挂上门禁。</td>
+</tr>
+<tr>
+<td>⚙️ <b>零依赖开箱即用</b><br>仅 Node ≥ 18 内置模块 + git；<code>init</code> 一条命令接入目标仓库，框架整体随仓分发、仓内自洽。</td>
+<td>🧪 <b>测试即契约</b><br>291 项端到端测试：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次，预期全部显式拒绝。</td>
+</tr>
+</table>
 
 <a id="how-it-works"></a>
+
 ## ⚙️ 工作原理
 
-```
-   主脑（每机 1 名）                      执行者（N 名，各占一棵固定工作树）
-┌──────────────────┐   任务书    ┌──────────────────┐
-│  拆解 · 派单      │ ──────────▶ │  认领 · 实施       │
-│  复审 · 合入 · 推送│ ◀────────── │  交证据 · 报告     │
-└────────┬─────────┘    报告     └────────┬─────────┘
-         │            gate-lock 互斥        │
-         ▼                                 ▼
-   换基 worktree-sync ◀── 只接受 SHA；活跃任务/脏树/未合入一律阻塞
-
- 信箱：agentTeamWork/<机器id>/{task,report}/
- 文件即消息 · Git 即传输 · 信箱即状态
-```
+<img src="assets/architecture.svg" alt="协作闭环：主脑派单到文件信箱，watcher 唤醒执行者，执行者交报告与证据，主脑复审合入；三条护栏为门禁互斥锁、安全换基与状态推导" width="100%">
 
 一次任务的完整闭环：
 
 1. **主脑拆解** —— 把大任务写成任务书（含验收标准与路线坐标），投入本机信箱 `task/`。
 2. **watcher 综合投递** —— 快照差分识别新增、追加、更新与取消，通知写入有界 outbox；`wait` 作为受跟踪后台任务，在新通知落盘时输出并退出。
-3. **执行者接收调度** —— ensure 确认布防，被 wait 唤醒后接住整批并 ack，再以本次序号重新 wait；同基线且兼容的任务可组成执行批次，其余进入 TODO。
+3. **执行者接收调度** —— `ensure` 确认布防，被 `wait` 唤醒后接住整批并 `ack`，再以本次序号重新 `wait`；同基线且兼容的任务可组成执行批次，其余进入 TODO。
 4. **执行者实施** —— 在自己的固定工作树上干活，交回报告 + **真实命令证据**（不以自述代替证据）。
 5. **主脑复审合入** —— 看实际差异复审；通过则在 gate-lock 互斥保护下换基、合入、推送。
 6. **进度随时可查** —— `chain-status` 从信箱文件推导全局任务链；异常显式红。
 
-主脑如何不漏接消息？可选内置轻量收信（`transport.mode='fetch'`）：`git fetch` 只进对象库，
-比对 `HEAD..@{upstream}`，**无变化零动作不碰工作区**，有更新才 `merge --ff-only`（不可快进
-报告 diverged 不勉强），快进后按 `transport.watchPaths`（默认 `delegations/` 与
-`agentTeamWork/`）报告关注路径变更。仅各机主脑按 `transport.pullIntervalMs`（默认 5 分钟）
-执行，失败降级为警告不杀 watcher；`mode='custom'` 可换自定义 `pullCommand`。
+<details>
+<summary><b>主脑如何不漏接消息？</b>（内置轻量收信，可选）</summary>
+
+启用 `transport.mode='fetch'` 后，watcher 内置轻量收信：`git fetch` 只进对象库，比对 `HEAD..@{upstream}`——
+**无变化零动作不碰工作区**，有更新才 `merge --ff-only`（不可快进则报告 diverged，不勉强），
+快进后按 `transport.watchPaths`（默认 `delegations/` 与 `agentTeamWork/`）报告关注路径变更。
+
+仅各机主脑按 `transport.pullIntervalMs`（默认 5 分钟，与扫描节奏解耦）执行；
+失败降级为警告继续用本地快照扫描，不杀 watcher；`mode='custom'` 可换自定义 `pullCommand`。
+
+</details>
 
 <a id="quick-start"></a>
+
 ## 🚀 快速开始
 
 **前置条件**：[Node.js](https://nodejs.org) ≥ 18（仅内置模块，无需 `npm install`）+ [git](https://git-scm.com)。就这些。
@@ -124,54 +141,47 @@ node <框架路径>/scripts/init.mjs --yes \
 
 </details>
 
-之后：
+之后（每台参与机器在其工作树根）：
 
 ```bash
-git add -A && git commit -m "chore: 接入 agentTeamWork 协作框架"
 node scripts/agentTeamWork/scripts/mailbox-watch.mjs ensure   # 主脑/执行者各自幂等布防，事件退出自动继任
-node scripts/agentTeamWork/scripts/mailbox-watch.mjs wait --after-sequence 0   # 作为受跟踪后台任务；新通知落盘即退出
-# Agent 被 wait 唤醒并接住综合通知后：
-node scripts/agentTeamWork/scripts/mailbox-watch.mjs ack --notification <id>
-# 再以本次通知序号布防下一次唤醒：
-node scripts/agentTeamWork/scripts/mailbox-watch.mjs wait --after-sequence <sequence>
-# 每台参与机器在其工作树根：
-node scripts/agentTeamWork/scripts/identity.mjs init --agent <花名>
+node scripts/agentTeamWork/scripts/mailbox-watch.mjs wait --after-sequence 0   # 受跟踪后台任务：新通知落盘即退出
+node scripts/agentTeamWork/scripts/mailbox-watch.mjs ack --notification <id>   # 接住整批后确认（不表示实施完成）
+node scripts/agentTeamWork/scripts/identity.mjs init --agent <花名>   # 跨机器布局声明「这棵树是谁」
 ```
 
-机间委派：独立目录 **`delegations/`**（init 自动建，含 archive/），委派单命名
+### 真实终端长这样
+
+```text
+$ node scripts/agentTeamWork/scripts/chain-status.mjs
+待实施　 add-login（R0v0） → neko
+待复审　 fix-cache（R0v0） → neko
+取消待确认 old-api（R0v0-cancel） → neko
+
+$ node scripts/agentTeamWork/scripts/mailbox-watch.mjs run --mode task --agent neko
+notification=nf-70613be… sequence=1 agent=neko mode=task retry=false
+new_task=2 total_task=3 updated_task=0 cancelled=1 active=3
+action=cancel_requested chain=old-api version=R0v0-cancel reason=接口已由网关统一废弃
+action=new_task chain=add-login version=R0v0 disposition=triage
+action=new_task chain=fix-cache version=R0v0 disposition=triage
+current=add-login version=R0v0 baseline=unknown state=active
+current=fix-cache version=R0v0 baseline=unknown state=active
+current=old-api version=R0v0-cancel baseline=unknown state=cancel_requested
+next=读取当前任务列表并完成调度；接住整批后执行 mailbox-watch ack --notification nf-70613be…；随后 wait --after-sequence 1
+
+$ node scripts/agentTeamWork/scripts/mailbox-watch.mjs ack --mode task --agent neko --notification nf-70613be…
+{"status":"acknowledged","notificationId":"nf-70613be…","file":"…/task-neko.acks/nf-70613be….json"}
+```
+
+<sub>上为临时仓实跑输出：一条待实施、一条待复审、一条取消待确认的链同时在途。路径与通知 ID 已缩写，`run` 省略了 `--interval-ms` / `--no-auto-rearm` 等演示用参数。</sub>
+
+机间委派：独立目录 **`delegations/`**（init 自动建，含 `archive/`），委派单命名
 `delegation-<taskname>-<委派方机器id>@<承接方机器id>.md`，模板见
 `templates/delegation-template.md`，交付走 Git PR（协议 §10）。
 
-<a id="federation"></a>
-## 🌍 联邦模型（多机结对）
-
-名册 `teamwork.config.json` 的 `machines[]` 逐机登记（单机项目可用 flat `agents[]`）。
-
-- **机内**：主脑 → 执行者走信箱派单，闭环与单机完全一致
-- **信箱本机域**：`agentTeamWork/<机器id>/{task,report}/`——各机只写自己的子目录，
-  watcher 只扫本机域；文件照常入仓同步，任何机器 `chain-status` 可看全局进度
-- **机间**：大里程碑/模块委派走委派单 + Git PR（不走信箱），详见 `docs/protocol.md` §10
-- **他机加入**：在另一台机器的本仓克隆上运行
-  `node <框架路径>/scripts/init.mjs --coordinator <他机主脑花名>`，自动追加机器段
-  （保留既有段），提交推送名册即可
-
-<a id="roadmap"></a>
-## 🗺️ 路线治理（可选模块）
-
-启用配置中的 `roadmap` 块即开启，不启用则框架行为与从前完全一致：
-
-- **三层模型**：`大事项 → 里程碑 → 事项`，外加独立任务集；活路线图只记待完成目标
-- **任务坐标三行**：任务书/报告必录 `- 大事项：\`x\`` 等三行坐标，机检强制
-- **双轴事项态**：路线事实（开放）+ 拆任务资格（可拆任务/待澄清），执行推导不坍缩
-- **open_questions 闸**：待澄清事项禁止派活，机检显式红
-- **机检挂门禁**：`gate-lock run -- node check-roadmap.mjs`；`roadmap-status` 只读查询事项态
-- **完成 = 撤出**：验收全绿后归档证据并从活路线图撤出事项，工具只读、绝不写回
-- **设计文档外置**：设计文档默认落项目外平级 `design/` 文件夹（`roadmap.designDir` 可配）
-
-详见 `docs/roadmap.md`（模块正文）与 `docs/roadmap-design.md`（工具契约：语法/接口/错误码）。
-
 <a id="mechanisms"></a>
-## 🧩 核心机制一览
+
+## 🧩 核心机制
 
 | 机制 | 脚本 | 一句话 |
 |---|---|---|
@@ -182,7 +192,7 @@ node scripts/agentTeamWork/scripts/identity.mjs init --agent <花名>
 | 换基 | `worktree-sync.mjs` | 只接受 SHA；活跃任务/脏树/未合入/缺失或同名树一律阻塞 |
 | 门禁互斥 | `gate-lock.mjs` | 同机跨树一把锁；活性通道 + token 握手，全平台统一（含 macOS 嵌套重入） |
 | 状态推导 | `chain-status.mjs` | 信箱即状态；异常显式红，不猜测 |
-| 路线治理（可选） | `roadmap` 配置 + `roadmap-status.mjs` / `check-roadmap.mjs` | 三层坐标、双轴事项态、open_questions 闸与坐标机检；设计文档默认外置（designDir 可配）；只读不写回 |
+| 路线治理（可选） | `roadmap` 配置 + `roadmap-status.mjs` / `check-roadmap.mjs` | 三层坐标、双轴事项态、open_questions 闸与坐标机检；只读不写回 |
 
 <details>
 <summary><b>gate-lock 命令参考</b>（点击展开）</summary>
@@ -206,28 +216,72 @@ node scripts/gate-lock.mjs status               # 只读查看脱敏后的锁记
 
 </details>
 
-<a id="principles"></a>
-## 🧭 设计红线（提炼自源项目）
+<a id="federation"></a>
 
-- **单一事实源** —— 名册在配置、状态在信箱、锁在 stateDir，脚本不藏第二份词表。
-- **fail-closed** —— 身份不明、锁损坏、轮次冲突一律显式红，不静默降级、不猜测。
-- **证据闭环** —— 执行者交证据（真实命令与结果），主脑看实际差异复审，不以自述代替证据。
-- **主脑收敛** —— 主树写入、任务派发、合入推送、删树都收敛于主脑，且主脑绑定机器。
+## 🌍 联邦多机结对
+
+名册 `teamwork.config.json` 的 `machines[]` 逐机登记（单机项目可用 flat `agents[]`）。
+
+- **机内**：主脑 → 执行者走信箱派单，闭环与单机完全一致
+- **信箱本机域**：`agentTeamWork/<机器id>/{task,report}/`——各机只写自己的子目录，
+  watcher 只扫本机域；文件照常入仓同步，任何机器 `chain-status` 可看全局进度
+- **机间**：大里程碑/模块委派走委派单 + Git PR（不走信箱），详见 `docs/protocol.md` §10
+- **他机加入**：在另一台机器的本仓克隆上运行
+  `node <框架路径>/scripts/init.mjs --coordinator <他机主脑花名>`，自动追加机器段
+  （保留既有段），提交推送名册即可
+
+<a id="roadmap"></a>
+
+## 🗺️ 路线治理（可选模块）
+
+启用配置中的 `roadmap` 块即开启，不启用则框架行为与从前完全一致：
+
+- **三层模型**：`大事项 → 里程碑 → 事项`，外加独立任务集；活路线图只记待完成目标
+- **任务坐标三行**：任务书/报告必录 `- 大事项：\`x\`` 等三行坐标，机检强制
+- **双轴事项态**：路线事实（开放）+ 拆任务资格（可拆任务/待澄清），执行推导不坍缩
+- **open_questions 闸**：待澄清事项禁止派活，机检显式红
+- **机检挂门禁**：`gate-lock run -- node check-roadmap.mjs`；`roadmap-status` 只读查询事项态
+- **完成 = 撤出**：验收全绿后归档证据并从活路线图撤出事项，工具只读、绝不写回
+- **设计文档外置**：设计文档默认落项目外平级 `design/` 文件夹（`roadmap.designDir` 可配）
+
+详见 `docs/roadmap.md`（模块正文）与 `docs/roadmap-design.md`（工具契约：语法/接口/错误码）。
+
+<a id="principles"></a>
+
+## 🧭 设计红线
+
+| 维度 | 框架的选择 | 换来什么 |
+|---|---|---|
+| 事实源 | 名册在配置、状态在信箱、锁在 stateDir | 脚本不藏第二份词表，状态不会漂移 |
+| 失败姿态 | fail-closed：身份不明、锁损坏、轮次冲突一律显式红 | 宁可停下让人看，不静默降级、不猜测 |
+| 证据 | 报告必须附真实命令与真实结果 | 主脑看实际差异复审，不以自述代替证据 |
+| 写入权 | 主树只有主脑能写，执行者只写自己的树 | 并行不踩踏，合入路径唯一 |
+| 状态 | 只读推导，绝不写回 | 状态永远不会和信箱不一致 |
+| 依赖 | Node ≥ 18 内置模块 + git | 复制即用，不引入新的运维面 |
 
 <a id="verification"></a>
+
 ## ✅ 验证
 
+| 套件 | 数量 | 覆盖 |
+|---|---|---|
+| `smoke.mjs` | 248 | 身份 / 监控 / 锁 / 换基 / 链状态 / init / roadmap / fail-closed |
+| `lifecycle.test.mjs` | 13 | 版本更新 / 追加 / 取消 / 归档 / 快照 / ack / 自动继任 / 异步收信 |
+| `watcher-review.test.mjs` | 18 | 通知可见性 / 迁移 / ack 竞态 / 多异常 / 扫描竞态 / stop |
+| `integration-review.test.mjs` | 12 | roadmap / init / chain / 换基 / 配置 / 文档集成回归 |
+
 ```bash
-node scripts/test/smoke.mjs              # 248 例端到端冒烟：身份/监控/锁/换基/链状态/init/roadmap/fail-closed
-node --test scripts/test/lifecycle.test.mjs        # 版本更新/追加/取消/归档/快照/ack/自动继任/异步收信
-node --test scripts/test/watcher-review.test.mjs   # 通知可见性/迁移/ack 竞态/多异常/扫描竞态/stop
-node --test scripts/test/integration-review.test.mjs   # roadmap/init/chain/换基/配置/文档集成回归
+node scripts/test/smoke.mjs              # 248 例端到端冒烟
+node --test scripts/test/lifecycle.test.mjs        # 13 例生命周期
+node --test scripts/test/watcher-review.test.mjs   # 18 例 watcher 审查回归
+node --test scripts/test/integration-review.test.mjs   # 12 例集成审查回归
 ```
 
 临时仓真跑（不是 mock），含故障注入：破坏身份、删锁文件、伪造轮次、同名工作树等，
 预期全部被显式拒绝。
 
 <a id="docs"></a>
+
 ## 📚 文档
 
 | 文档 | 内容 |
@@ -237,8 +291,10 @@ node --test scripts/test/integration-review.test.mjs   # roadmap/init/chain/换�
 | [`docs/roadmap-design.md`](docs/roadmap-design.md) | 路线治理工具契约（语法/接口/错误码/推导规则） |
 | [`config/teamwork.config.example.json`](config/teamwork.config.example.json) | 名册与机制配置示例（含可选 roadmap 块） |
 | [`templates/`](templates/) | AGENTS 段落 / 任务书 / 报告 / 路线图 / 委派单模板 |
+| [`assets/`](assets/) | 品牌标记 `logo.svg`、首屏 `hero.svg`、协作闭环图 `architecture.svg` |
 
 <a id="license"></a>
+
 ## 📄 许可证
 
 [MIT](LICENSE) © 2026 Zehee

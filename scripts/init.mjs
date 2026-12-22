@@ -147,6 +147,7 @@ const FRAMEWORK_COPY_SOURCES = Object.freeze([
   'docs',
   'templates',
   'config',
+  'assets',
   'README.md',
   'LICENSE',
   'CHANGELOG.md',
