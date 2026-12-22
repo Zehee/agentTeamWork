@@ -8,8 +8,16 @@
 
 ## [Unreleased]
 
-### 文档与品牌
+## [0.2.1] - 2026-12-22
 
+### 修复
+
+- 任务链状态按「是否涉及活跃条目」分级：只有涉及活跃条目的不一致才判异常（阻断换基与门禁）；纯归档来源的历史不一致（归档缺号、归档内同版本重复、归档配对与角色问题、归档孤儿报告）降级为 `archiveNotes`，以 `CHAIN_ARCHIVE_INCONSISTENT` 审计提示透出，归档区无法解析的文件以 `CHAIN_ARCHIVE_UNPARSED_FILE` 透出。修复 v0.1 归档在 v0.2 解析器下永久异常、阻断 `worktree-sync` 换基与 `check-roadmap` 门禁的问题；旧链续做（归档 R1 + 活跃 R2）不再被历史卡住，活跃侧缺号与活跃/归档双挂仍然 fail-closed。归档审计提示不计入 `--strict`。
+- outbox 只保留可投递的通知：pending 存在时只保留当前 pending，pending 为空时只保留无需 ack 的通知；取代旧 pending、`ack`、worker 消费 ack 与每次扫描都会清理被取代/已 ack/升级遗留的旧 `notificationId` 文件，序号最大的一个文件保留作序号兜底（状态文件被删后序号仍从 outbox 接续；状态与 outbox 同时清空即重置为 1，持旧游标的 `wait` 显式报 `WATCH_AFTER_SEQUENCE_AHEAD`，不静默跳过新通知）。`wait` 只交付当前 pending（且其 ack 尚未写出）、跳过陈旧文件、输出前复核一次，ack 损坏或不匹配时显式报 `WATCH_ACK_CORRUPT` / `WATCH_ACK_MISMATCH`（`ack` 遇到已存在的 ack 文件同样校验内容）；worker 换代先写交接标记、再拉起继任者、最后释放锁；`ensure`/`wait` 见新鲜标记时最长等约 3 秒（否则约 1 秒）继任者落锁，`ensure` 输出补 `spawned`，落锁者不是自己拉起的进程时如实报 `already_running`（交接空窗约 0.2–1 秒，锁仲裁保证不会永久双持）；锁文件半写按瞬态重试；`status` 顶层补 `sequence`。
+
+### 文档
+
+- 协议 §4/§5/§8 与 AGENTS、报告模板补充运维要点：报告一次性完整写入（避免 `mutated_without_version_bump`）、`wait` 必须为宿主会话的受跟踪后台任务、参数契约（执行者显式 `--agent`，主脑不得传 `--agent`；`--state-dir` 指向 `<主仓>/<config.stateDir>/mailbox-watch`）、`wait` 错误写 stderr 且 stop 以 exit 0 返回 stopped、同身份多实例收敛步骤、`WATCH_ACK_MISMATCH` 与 `*_archived` 终态通知的处置；路线工具契约表补两个归档审计码。
 - README 品牌化重写：新增 `assets/logo.svg`、`assets/hero.svg`、`assets/architecture.svg`（自带深色底板，亮/暗主题通用），首屏、特性、原理、快速开始与验证各节重排。
 - `init` 复制清单新增 `assets`：装入目标仓的框架副本 README 图片不再断链（源目录缺失时跳过，向后兼容）。
 
@@ -45,6 +53,7 @@
   设计文档默认外置（`roadmap.designDir`，默认 `../design`）
 - `init` 开箱即用：名册/信箱骨架/框架随仓分发/AGENTS 注入/设计目录惰性模板
 
-[Unreleased]: https://github.com/Zehee/agentTeamWork/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Zehee/agentTeamWork/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/Zehee/agentTeamWork/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Zehee/agentTeamWork/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Zehee/agentTeamWork/releases/tag/v0.1.0

@@ -129,10 +129,13 @@ node check-roadmap.mjs [--config <path>] [--mailbox-root <dir>] [--machine <id>]
 | 12 | 链级异常（报告无任务书/轮次缺号等，含未映射链） | `CHAIN_ABNORMAL` | error |
 | 13 | 任务书不可读（无法核对坐标） | `ROADMAP_TASKBOOK_UNREADABLE` | error |
 | 14 | 事项执行异常（含取消与报告竞争） | `ROADMAP_EXECUTION_ABNORMAL` | error |
+| 15 | 纯归档历史不一致（归档缺号/重复/配对/角色/孤儿报告） | `CHAIN_ARCHIVE_INCONSISTENT` | 审计提示（不计入 `--strict`） |
+| 16 | 归档区无法解析的文件 | `CHAIN_ARCHIVE_UNPARSED_FILE` | 审计提示（不计入 `--strict`） |
 | — | 信箱层问题（chain-status 同源） | `CHAIN_*` | 原级别透传 |
 
 退出码：0 = 无 error（warning 允许）；1 = 存在 error（或 `--strict` 下存在 warning）。
-`--json`：`{ enabled, designDir, file, ok, strict, itemCount, problems, warnings }`
+归档审计提示（`CHAIN_ARCHIVE_*`）只透出供审计，任何情况下都不影响退出码。
+`--json`：`{ enabled, designDir, file, ok, strict, itemCount, problems, warnings, archiveWarnings }`
 （`file` 相对 `designDir`；`itemCount` 为数字；事项明细以 `roadmap-status --json`
 的 `items` 数组为准）。
 
@@ -143,10 +146,11 @@ node roadmap-status.mjs [--config <path>] [--mailbox-root <dir>] [--machine <id>
 ```
 
 - 文本：每个事项一行 `<执行推导>　<item-id>（开放 · <拆任务资格>） → <assignee>`，
-  其下缩进输出关联链（基名 + chain-status 状态）；末尾输出 problems（`!`）与 warnings（`~`）。
+  其下缩进输出关联链（基名 + chain-status 状态）；末尾输出 problems（`!`）、warnings（`~`）
+  与归档审计提示 `CHAIN_ARCHIVE_*`（`~`，不计入退出码）。
 - `--json`：`{ enabled, designDir, file, milestonesDir, items: [{id, title, initiative,
   milestone, standalone, routeFact, dispatchEligibility, execution, openQuestions,
-  chains:[{machine, base, status, assignee, active}]}], problems, warnings }`
+  chains:[{machine, base, status, assignee, active}]}], problems, warnings, archiveWarnings }`
   （`file`/`milestonesDir` 相对 `designDir`）。
 - `--item <id>` 过滤；未知 id → `ROADMAP_ITEM_NOT_FOUND`（exit 1）。
 - `--machine <id>` 过滤机器域；未知 id → `ROADMAP_MACHINE_NOT_FOUND`（exit 1）。

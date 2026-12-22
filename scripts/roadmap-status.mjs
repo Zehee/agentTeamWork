@@ -91,6 +91,7 @@ async function main() {
   const roadmap = parseRoadmap(stripBom(text));
   const problems = [...roadmap.problems];
   const warnings = [];
+  const archiveWarnings = [];
   const localMachine = machineForHost(config);
   const resolved = resolveMailboxScopes(config, {
     mainRoot,
@@ -109,6 +110,7 @@ async function main() {
       }
     }
     warnings.push(...(collected.warnings ?? []));
+    archiveWarnings.push(...(collected.archiveWarnings ?? []));
     for (const chain of collected.chains) {
       if (chain.status === '异常') {
         problems.push({
@@ -140,11 +142,13 @@ async function main() {
       items,
       problems,
       warnings,
+      archiveWarnings,
     }, null, 2));
   } else {
     for (const item of items) console.log(formatItem(item));
     for (const problem of problems) console.log(`! ${problem.code}: ${problem.detail}`);
     for (const warning of warnings) console.log(`~ ${warning.code}: ${warning.detail}`);
+    for (const warning of archiveWarnings) console.log(`~ ${warning.code}: ${warning.detail}`);
     if (items.length === 0) console.log('（活路线图为空）');
   }
   return failed ? 1 : 0;

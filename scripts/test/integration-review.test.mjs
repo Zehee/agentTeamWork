@@ -654,3 +654,290 @@ test('gate-lock：teamwork.config.json 损坏映射 GATE_LOCK_UNAVAILABLE', (t) 
   assert.match(result.stderr, /GATE_LOCK_UNAVAILABLE/);
   assert.match(result.stderr, /config-invalid/);
 });
+
+
+test('chain-status：纯归档链的历史不一致降级为 archiveNotes，不再判异常', (t) => {
+  const root = tempDir(t, 'atw-review-archive-only-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  writeJson(path.join(repo, 'teamwork.config.json'), {
+    agents: [
+      { id: 'boss', role: 'coordinator', host: HERE },
+      { id: 'neko', role: 'executor', host: HERE },
+      { id: 'puma', role: 'executor', host: HERE },
+    ],
+  });
+  ensureMailbox(repo);
+  // v0.1 归档历史：R1 缺 R0、同版本双收件人、报告与任务执行者不符
+  writeMailboxFile(repo, 'task', 'task-archR1-boss@neko.md', '# t\n', true);
+  writeMailboxFile(repo, 'task', 'task-archR1-boss@puma.md', '# t\n', true);
+  writeMailboxFile(repo, 'report', 'report-archR1-neko@boss.md', '# r\n', true);
+
+  const result = runCli('chain-status.mjs', ['--json'], { cwd: repo });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const json = parseJson(result);
+  const chain = json.scopes[0].chains.find((entry) => entry.base === 'arch');
+  assert.equal(chain.status, '归档完成');
+  assert.equal(chain.errors, undefined);
+  assert.ok((chain.archiveNotes ?? []).length >= 2, JSON.stringify(chain));
+  assert.ok(json.scopes[0].archiveWarnings.some((warning) => warning.code === 'CHAIN_ARCHIVE_INCONSISTENT'));
+
+  const text = runCli('chain-status.mjs', [], { cwd: repo });
+  assert.equal(text.status, 0, text.stdout + text.stderr);
+  assert.match(text.stdout, /归档完成/);
+  assert.match(text.stdout, /CHAIN_ARCHIVE_INCONSISTENT/);
+});
+
+test('worktree-sync：纯归档历史不一致不阻断换基，活跃异常仍 fail-closed', (t) => {
+  const root = tempDir(t, 'atw-review-sync-archive-');
+  const repo = path.join(root, 'repo');
+  initGitRepo(repo);
+  writeJson(path.join(repo, 'teamwork.config.json'), {
+    agents: [
+      { id: 'boss', role: 'coordinator', host: HERE },
+      { id: 'neko', role: 'executor', worktree: 'repo-neko', host: HERE },
+      { id: 'puma', role: 'executor', host: HERE },
+    ],
+  });
+  ensureMailbox(repo);
+  fs.writeFileSync(path.join(repo, 'README.md'), '# review\n', 'utf8');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  git(repo, ['worktree', 'add', '--detach', '../repo-neko']);
+  const tree = path.join(root, 'repo-neko');
+  const head = git(repo, ['rev-parse', 'HEAD']);
+
+  writeMailboxFile(repo, 'task', 'task-archR1-boss@neko.md', '# t\n', true);
+  writeMailboxFile(repo, 'task', 'task-archR1-boss@puma.md', '# t\n', true);
+  writeMailboxFile(repo, 'report', 'report-archR1-neko@boss.md', '# r\n', true);
+  writeMailboxFile(repo, 'report', 'report-arch-orphan-puma@boss.md', '# orphan\n', true);
+
+  const archivedStatus = runCli('worktree-sync.mjs', ['status'], { cwd: repo });
+  assert.equal(archivedStatus.status, 0, archivedStatus.stderr);
+  const archivedJson = parseJson(archivedStatus);
+  assert.equal(archivedJson.localMailbox.abnormal, false);
+  assert.deepEqual(archivedJson.localMailbox.abnormalChains, []);
+  assert.ok(archivedJson.localMailbox.archiveWarnings.length > 0, '归档审计提示应透出到 status');
+  assert.equal(archivedJson.worktrees.find((row) => row.alias === 'neko').syncEligible, true);
+
+  const archivedSync = runCli('worktree-sync.mjs', ['sync', 'neko', '--to', head], { cwd: repo });
+  assert.equal(archivedSync.status, 0, archivedSync.stdout + archivedSync.stderr);
+  assert.equal(git(tree, ['rev-parse', 'HEAD']), head);
+
+  writeMailboxFile(repo, 'report', 'report-live-orphan-neko@boss.md', '# live orphan\n');
+  const liveStatus = runCli('worktree-sync.mjs', ['status'], { cwd: repo });
+  const liveJson = parseJson(liveStatus);
+  assert.equal(liveJson.localMailbox.abnormal, true);
+  assert.ok(liveJson.localMailbox.abnormalChains.some((chain) => chain.base === 'live-orphan'));
+  const liveSync = runCli('worktree-sync.mjs', ['sync', 'neko', '--to', head], { cwd: repo });
+  assert.notEqual(liveSync.status, 0, liveSync.stdout + liveSync.stderr);
+  assert.equal(parseJson(liveSync).reason, 'mailbox-abnormal');
+});
+
+test('check-roadmap/roadmap-status：纯归档历史不一致不再使事项判红，--strict 也不因此失败', (t) => {
+  const { repo } = setupRoadmapRepo(t, 'atw-review-roadmap-archive-only-');
+  // 归档历史：无坐标任务书（R2 缺 R0）+ 孤儿报告——不映射任何事项，避免 ROADMAP_ARCHIVED_BUT_OPEN 干扰
+  writeMailboxFile(repo, 'task', 'task-archR2-boss@neko.md', '# t\n', true);
+  writeMailboxFile(repo, 'report', 'report-arch-orphan-neko@boss.md', '# r\n', true);
+
+  const checked = runCli('check-roadmap.mjs', ['--json'], { cwd: repo });
+  assert.equal(checked.status, 0, checked.stdout + checked.stderr);
+  const checkedJson = parseJson(checked);
+  assert.equal(checkedJson.ok, true);
+  assert.ok(checkedJson.archiveWarnings.some((warning) => warning.code === 'CHAIN_ARCHIVE_INCONSISTENT'));
+
+  // 归档历史只作审计提示：--strict 也不因此判红
+  const strict = runCli('check-roadmap.mjs', ['--json', '--strict'], { cwd: repo });
+  assert.equal(strict.status, 0, strict.stdout + strict.stderr);
+  assert.equal(parseJson(strict).ok, true);
+
+  const status = runCli('roadmap-status.mjs', ['--json'], { cwd: repo });
+  assert.equal(status.status, 0, status.stdout + status.stderr);
+  const statusJson = parseJson(status);
+  assert.notEqual(statusJson.items.find((item) => item.id === 'item-a')?.execution, '异常');
+});
+
+
+test('chain-status：旧链续做（归档 R1 + 活跃 R2）不再被归档历史阻断；活跃侧缺号仍致命', (t) => {
+  const root = tempDir(t, 'atw-review-legacy-continue-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  writeJson(path.join(repo, 'teamwork.config.json'), {
+    agents: [
+      { id: 'boss', role: 'coordinator', host: HERE },
+      { id: 'neko', role: 'executor', host: HERE },
+      { id: 'puma', role: 'executor', host: HERE },
+    ],
+  });
+  ensureMailbox(repo);
+  // v0.1 归档历史：R1 缺 R0，且同版本双收件人
+  writeMailboxFile(repo, 'task', 'task-fooR1-boss@neko.md', '# t\n', true);
+  writeMailboxFile(repo, 'task', 'task-fooR1-boss@puma.md', '# t\n', true);
+  writeMailboxFile(repo, 'report', 'report-fooR1-neko@boss.md', '# r\n', true);
+  // v0.2 在同一任务名上续做返工轮
+  writeMailboxFile(repo, 'task', 'task-fooR2-boss@neko.md', '# t2\n');
+
+  const result = runCli('chain-status.mjs', ['--json'], { cwd: repo });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const chain = parseJson(result).scopes[0].chains.find((entry) => entry.base === 'foo');
+  assert.equal(chain.status, '返工中');
+  assert.equal(chain.errors, undefined);
+  assert.ok((chain.archiveNotes ?? []).length >= 1, JSON.stringify(chain));
+
+  const syncStatus = runCli('worktree-sync.mjs', ['status'], { cwd: repo });
+  assert.equal(parseJson(syncStatus).localMailbox.abnormal, false, syncStatus.stdout);
+
+  // 活跃侧缺号（活跃 R1 + 活跃 R3，缺 R2）仍然致命；历史缺口不得掩盖它
+  writeMailboxFile(repo, 'task', 'task-barR1-boss@neko.md', '# b1\n');
+  writeMailboxFile(repo, 'task', 'task-barR3-boss@neko.md', '# b3\n');
+  const gap = runCli('chain-status.mjs', ['--json'], { cwd: repo });
+  assert.notEqual(gap.status, 0, gap.stdout + gap.stderr);
+  const gapChain = parseJson(gap).scopes[0].chains.find((entry) => entry.base === 'bar');
+  assert.equal(gapChain.status, '异常');
+  assert.match(gapChain.errors.join('；'), /轮次缺号：缺第 2 轮/);
+});
+
+test('chain-status：归档区无法解析的文件以 CHAIN_ARCHIVE_UNPARSED_FILE 审计提示透出，不阻断', (t) => {
+  const root = tempDir(t, 'atw-review-archive-unparsed-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  writeJson(path.join(repo, 'teamwork.config.json'), {
+    agents: [
+      { id: 'boss', role: 'coordinator', host: HERE },
+      { id: 'neko', role: 'executor', host: HERE },
+    ],
+  });
+  ensureMailbox(repo);
+  writeMailboxFile(repo, 'task', 'task-noaddress.md', '# stray\n', true);
+
+  const result = runCli('chain-status.mjs', ['--json'], { cwd: repo });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const scope = parseJson(result).scopes[0];
+  assert.ok(scope.archiveWarnings.some((warning) => warning.code === 'CHAIN_ARCHIVE_UNPARSED_FILE'));
+  assert.equal(scope.problems.length, 0);
+
+  writeMailboxFile(repo, 'task', 'task-live-noaddress.md', '# live\n');
+  const live = runCli('chain-status.mjs', ['--json'], { cwd: repo });
+  assert.notEqual(live.status, 0, live.stdout + live.stderr);
+  assert.ok(parseJson(live).scopes[0].problems.some((problem) => problem.code === 'CHAIN_UNPARSED_FILE'));
+});
+
+test('chain-status：--chain 只显示该链的归档告警；仅归档孤儿报告链显示「无任务书」', (t) => {
+  const root = tempDir(t, 'atw-review-chain-filter-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  writeJson(path.join(repo, 'teamwork.config.json'), {
+    agents: [
+      { id: 'boss', role: 'coordinator', host: HERE },
+      { id: 'neko', role: 'executor', host: HERE },
+    ],
+  });
+  ensureMailbox(repo);
+  writeMailboxFile(repo, 'task', 'task-archR1-boss@neko.md', '# a\n', true);
+  writeMailboxFile(repo, 'task', 'task-betaR1-boss@neko.md', '# b\n', true);
+  writeMailboxFile(repo, 'report', 'report-orphanR1-neko@boss.md', '# orphan\n', true);
+
+  const filtered = runCli('chain-status.mjs', ['--json', '--chain', 'arch'], { cwd: repo });
+  assert.equal(filtered.status, 0, filtered.stdout + filtered.stderr);
+  const scope = parseJson(filtered).scopes[0];
+  assert.deepEqual(scope.chains.map((chain) => chain.base), ['arch']);
+  assert.ok(scope.archiveWarnings.length > 0);
+  assert.ok(scope.archiveWarnings.every((warning) => warning.base === 'arch'));
+
+  const text = runCli('chain-status.mjs', [], { cwd: repo });
+  assert.equal(text.status, 0, text.stdout + text.stderr);
+  assert.match(text.stdout, /无任务书/);
+  assert.doesNotMatch(text.stdout, /Rnull/);
+});
+
+test('mailbox-watch：主脑身份不得由 CLI 指定；执行者显式参数与 state-dir 层级契约', (t) => {
+  const root = tempDir(t, 'atw-review-identity-contract-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  writeJson(path.join(repo, 'teamwork.config.json'), {
+    agents: [
+      { id: 'boss', role: 'coordinator', host: HERE },
+      { id: 'neko', role: 'executor', host: HERE },
+    ],
+  });
+  ensureMailbox(repo);
+
+  const coordinator = runCli('mailbox-watch.mjs', ['status', '--mode', 'report'], { cwd: repo });
+  assert.equal(coordinator.status, 0, coordinator.stdout + coordinator.stderr);
+  assert.equal(parseJson(coordinator).agent, 'boss');
+
+  const coordinatorByFlag = runCli('mailbox-watch.mjs', ['status', '--mode', 'report', '--agent', 'boss'], { cwd: repo });
+  assert.notEqual(coordinatorByFlag.status, 0, coordinatorByFlag.stdout + coordinatorByFlag.stderr);
+  assert.match(coordinatorByFlag.stderr, /WATCH_BAD_ARGS/);
+
+  const stateDir = path.join(repo, 'scripts', '.run', 'mailbox-watch');
+  const executor = runCli('mailbox-watch.mjs', [
+    'status', '--mode', 'task', '--agent', 'neko', '--state-dir', stateDir,
+  ], { cwd: repo });
+  assert.equal(executor.status, 0, executor.stdout + executor.stderr);
+  const executorJson = parseJson(executor);
+  assert.equal(executorJson.agent, 'neko');
+  assert.equal(executorJson.stateDir, stateDir);
+  assert.equal(typeof executorJson.sequence, 'number');
+});
+
+test('发布一致性：FRAMEWORK_VERSION、CHANGELOG 首个版本与 README 测试计数自洽', () => {
+  const init = fs.readFileSync(path.join(repoRoot, 'scripts', 'init.mjs'), 'utf8');
+  const version = /FRAMEWORK_VERSION = '([^']+)'/.exec(init)?.[1];
+  const changelog = fs.readFileSync(path.join(repoRoot, 'CHANGELOG.md'), 'utf8');
+  const firstVersion = /^## \[(\d+\.\d+\.\d+)\]/m.exec(changelog)?.[1];
+  assert.ok(version, '未找到 FRAMEWORK_VERSION');
+  assert.equal(firstVersion, version, 'CHANGELOG 首个版本条目必须等于 FRAMEWORK_VERSION');
+
+  const readme = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
+  const badge = Number(/tests-(\d+)%20passed/.exec(readme)?.[1]);
+  assert.ok(badge > 0, 'README 徽章未找到测试总数');
+  const verification = readme.slice(readme.indexOf('<a id="verification"></a>'));
+  const table = new Map([...verification.matchAll(/\| `([a-z-]+\.(?:mjs|test\.mjs))` \| (\d+) \|/g)]
+    .map((match) => [match[1], Number(match[2])]));
+  assert.equal(table.size, 4, `验证表应列出四套件，实际 ${table.size}`);
+  // 三个 node:test 套件：README 数字必须等于源码里顶层 test( 的真实数量
+  for (const name of ['lifecycle.test.mjs', 'watcher-review.test.mjs', 'integration-review.test.mjs']) {
+    const source = fs.readFileSync(path.join(repoRoot, 'scripts', 'test', name), 'utf8');
+    const actual = source.split(/\r?\n/).filter((line) => line.startsWith('test(')).length;
+    assert.equal(table.get(name), actual, `${name} 的 README 数字与真实用例数不一致`);
+  }
+  // 命令行注释里的数字必须与验证表一致（smoke 无法静态计数，靠表格与注释互相校验）
+  for (const [, name, count] of verification.matchAll(
+    /node (?:--test )?scripts\/test\/([a-z-]+\.(?:mjs|test\.mjs))[^\n]*# (\d+) 例/g,
+  )) {
+    assert.equal(Number(count), table.get(name), `${name} 的命令行注释与验证表不一致`);
+  }
+  assert.equal([...table.values()].reduce((sum, value) => sum + value, 0), badge,
+    '徽章总数必须等于验证表四套件之和');
+  for (const [, stated] of readme.matchAll(/(\d+) 项端到端测试/g)) {
+    assert.equal(Number(stated), badge, '正文中的测试总数必须与徽章一致');
+  }
+});
+
+
+test('chain-status：纯活跃链的轮次缺号仍然致命；归档与活跃之间的编号跳跃也致命', (t) => {
+  const root = tempDir(t, 'atw-review-round-gap-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  writeJson(path.join(repo, 'teamwork.config.json'), {
+    agents: [
+      { id: 'boss', role: 'coordinator', host: HERE },
+      { id: 'neko', role: 'executor', host: HERE },
+    ],
+  });
+  ensureMailbox(repo);
+
+  // 纯活跃链首轮误写成 R1（链内没有任何归档文件）→ 缺第 0 轮必须致命
+  writeMailboxFile(repo, 'task', 'task-onlyR1-boss@neko.md', '# t\n');
+  const only = runCli('chain-status.mjs', ['--json', '--chain', 'only'], { cwd: repo });
+  assert.notEqual(only.status, 0, only.stdout + only.stderr);
+  const onlyChain = parseJson(only).scopes[0].chains.find((entry) => entry.base === 'only');
+  assert.equal(onlyChain.status, '异常');
+  assert.match(onlyChain.errors.join('；'), /轮次缺号：缺第 0 轮/);
+  fs.rmSync(path.join(repo, 'agentTeamWork', 'task', 'task-onlyR1-boss@neko.md'));
+
+  // 归档 R1 + 活跃 R3（缺 R2）→ R2 缺口致命；R0 历史前置缺口仅审计
+  writeMailboxFile(repo, 'task', 'task-skipR1-boss@neko.md', '# t\n', true);
+  writeMailboxFile(repo, 'task', 'task-skipR3-boss@neko.md', '# t3\n');
+  const skip = runCli('chain-status.mjs', ['--json', '--chain', 'skip'], { cwd: repo });
+  assert.notEqual(skip.status, 0, skip.stdout + skip.stderr);
+  const skipChain = parseJson(skip).scopes[0].chains.find((entry) => entry.base === 'skip');
+  assert.equal(skipChain.status, '异常');
+  assert.match(skipChain.errors.join('；'), /轮次缺号：缺第 2 轮/);
+  assert.ok((skipChain.archiveNotes ?? []).some((note) => /缺第 0 轮/.test(note)), JSON.stringify(skipChain));
+});

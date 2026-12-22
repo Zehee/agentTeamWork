@@ -7,3 +7,6 @@ Thumbs.db
 
 # 框架零依赖；防未来误装依赖入库
 node_modules/
+
+# 外部项目反馈原件：仅本地保留，不入仓
+feedback/

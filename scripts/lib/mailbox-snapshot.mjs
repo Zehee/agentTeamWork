@@ -167,6 +167,129 @@ export async function latestNotificationSequence(statePath) {
   }, 0);
 }
 
+function notificationIdOfFile(name) {
+  const match = /^[0-9]{20}-(.+)\.json$/.exec(name);
+  return match ? match[1] : null;
+}
+
+function sequenceOfFile(name) {
+  const sequence = Number(name.slice(0, 20));
+  return Number.isInteger(sequence) && sequence >= 0 ? sequence : null;
+}
+
+function maxSequenceName(names) {
+  let maxName = null;
+  let maxSequence = -1;
+  for (const name of names) {
+    const sequence = sequenceOfFile(name);
+    if (sequence !== null && sequence > maxSequence) {
+      maxSequence = sequence;
+      maxName = name;
+    }
+  }
+  return maxName;
+}
+
+async function notificationNames(statePath) {
+  const directory = notificationDirectoryFor(statePath);
+  return (await listFiles(directory, true)).filter((name) => notificationIdOfFile(name));
+}
+
+/**
+ * outbox 清理口径：永远保留序号最大的那一个通知文件作为序号兜底（状态文件被删后
+ * readDeliveryState 仍能从 outbox 接续序号），其余按调用方给定的保留集合删除。尽力而为。
+ */
+async function pruneNotificationsExcept(statePath, keepIds) {
+  try {
+    const names = await notificationNames(statePath);
+    if (names.length === 0) return;
+    const keepMax = maxSequenceName(names);
+    const directory = notificationDirectoryFor(statePath);
+    for (const name of names) {
+      if (name === keepMax) continue;
+      const id = notificationIdOfFile(name);
+      if (id && keepIds.has(id)) continue;
+      await fs.rm(path.join(directory, name), { force: true }).catch(() => {});
+    }
+  } catch {
+    // 清理失败不影响已提交的投递：陈旧文件由 wait 的 pending/ack 校验兜底跳过
+  }
+}
+
+/** ack 后删除该通知的 outbox 文件（保留序号最大的那一个作序号兜底）。尽力而为。 */
+export async function removeNotificationsOf(statePath, notificationId) {
+  try {
+    const names = await notificationNames(statePath);
+    if (names.length === 0) return;
+    const keepMax = maxSequenceName(names);
+    const directory = notificationDirectoryFor(statePath);
+    for (const name of names) {
+      if (name === keepMax) continue;
+      if (notificationIdOfFile(name) !== notificationId) continue;
+      await fs.rm(path.join(directory, name), { force: true }).catch(() => {});
+    }
+  } catch {
+    // 同上：清理失败由 wait 兜底
+  }
+}
+
+export async function hasAcknowledgement(statePath, notificationId) {
+  const file = path.join(ackDirectoryFor(statePath), `${notificationId}.json`);
+  let raw;
+  try {
+    raw = await fs.readFile(file, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    const failure = new Error(`ack 文件不可读（${file}）：${error.message}`);
+    failure.code = 'WATCH_ACK_CORRUPT';
+    throw failure;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(stripBom(raw));
+  } catch (error) {
+    const failure = new Error(`ack 文件损坏（${file}）：${error.message}`);
+    failure.code = 'WATCH_ACK_CORRUPT';
+    throw failure;
+  }
+  if (parsed?.notificationId !== notificationId) {
+    const failure = new Error(`ack 内容与文件名不匹配：${file}`);
+    failure.code = 'WATCH_ACK_MISMATCH';
+    throw failure;
+  }
+  return true;
+}
+
+/**
+ * 扫描期对账 outbox（升级遗留清理）：pending 存在时只保留 pending 的文件；pending 为空时
+ * 只保留无需 ack 的通知文件（ackRequired === false）。序号最大的文件始终保留。尽力而为。
+ */
+export async function reconcileNotifications(statePath, state) {
+  try {
+    const names = await notificationNames(statePath);
+    if (names.length === 0) return;
+    const pendingId = state.pendingNotification?.id ?? null;
+    const keepIds = new Set();
+    if (pendingId) {
+      keepIds.add(pendingId);
+    } else {
+      const directory = notificationDirectoryFor(statePath);
+      for (const name of names) {
+        const id = notificationIdOfFile(name);
+        try {
+          const event = JSON.parse(await fs.readFile(path.join(directory, name), 'utf8'));
+          if (event?.ackRequired === false) keepIds.add(id);
+        } catch {
+          keepIds.add(id); // 读不到就不删，交给 wait 的 pending/ack 校验兜底
+        }
+      }
+    }
+    await pruneNotificationsExcept(statePath, keepIds);
+  } catch {
+    // 对账失败不影响扫描与投递
+  }
+}
+
 async function stageNotification(statePath, event) {
   const directory = notificationDirectoryFor(statePath);
   try {
@@ -219,6 +342,7 @@ export async function readNotificationAfter(statePath, afterSequence = 0) {
     try {
       event = JSON.parse(await fs.readFile(path.join(directory, name), 'utf8'));
     } catch (error) {
+      if (error.code === 'ENOENT') continue; // 并发清理：文件已不在 outbox，继续找下一个
       const failure = new Error(`通知 outbox 损坏（${name}）：${error.message}`);
       failure.code = 'WATCH_NOTIFICATION_CORRUPT';
       throw failure;
@@ -275,6 +399,8 @@ export async function consumeAcknowledgements(statePath, state) {
   }
   state.pendingNotification = null;
   state.consumedAckFile = file;
+  // 已接住的通知无需再被 wait 读到：清理它在 outbox 的全部副本
+  await removeNotificationsOf(statePath, pendingId);
   return state;
 }
 
@@ -664,7 +790,7 @@ export function createDelivery({
         ? new Date(now).toISOString()
         : pending.firstNotifiedAt,
     } : null;
-    const staged = await stageNotification(scan.statePath, event);
+    const staged = await stageNotification(scan.statePath, { ...event, ackRequired: Boolean(requireAck) });
     let stateCommitted = false;
     try {
       await writeDeliveryState(scan.statePath, latest);
@@ -682,6 +808,9 @@ export function createDelivery({
       }
       throw error;
     }
+    // 提交成功后：需要 ack 时 outbox 只保留当前 pending 的通知；被取代与已 ack 的旧 id 一律清理，
+    // 否则 wait 会先交付必定 ack 失败的过期 notificationId（WATCH_ACK_MISMATCH）。
+    if (requireAck) await pruneNotificationsExcept(scan.statePath, new Set([id]));
   };
   return { event, confirm };
 }

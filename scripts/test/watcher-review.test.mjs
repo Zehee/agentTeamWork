@@ -370,3 +370,329 @@ test('outbox commit 失败会回滚已提交状态', async (t) => {
   );
   assert.equal(fs.existsSync(statePath), false);
 });
+
+
+async function stopAndWait(run) {
+  run(['stop']);
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    let running = true;
+    try { running = JSON.parse(run(['status']).stdout).running; } catch { running = false; }
+    if (!running) return;
+    await new Promise((resolve) => { setTimeout(resolve, 100); });
+  }
+}
+
+test('取代旧 pending 时清理旧 id 的 outbox 文件，只保留当前 pending', async (t) => {
+  const { root, scan } = libraryFixture(t);
+  const statePath = path.join(root, 'state', 'task-neko.json');
+  fs.writeFileSync(path.join(root, 'task', 'task-t1-boss@neko.md'), 't1');
+  let delivery = await scan({ now: 1000, ackRetryMs: 50 });
+  await delivery.confirm({ requireAck: true });
+  const firstId = delivery.event.notificationId;
+  for (const now of [1100, 1160, 1220]) {
+    delivery = await scan({ now, ackRetryMs: 50 });
+    assert.equal(delivery.event.notificationId, firstId, '重投保留 notificationId');
+    await delivery.confirm({ requireAck: true });
+  }
+  fs.writeFileSync(path.join(root, 'task', 'task-t2-boss@neko.md'), 't2');
+  delivery = await scan({ now: 1300, ackRetryMs: 50 });
+  await delivery.confirm({ requireAck: true });
+  const secondId = delivery.event.notificationId;
+  assert.notEqual(secondId, firstId, '合并新事件必须分配新 id');
+
+  const state = await readDeliveryState(statePath);
+  assert.equal(state.pendingNotification.id, secondId);
+  const directory = path.join(root, 'state', 'task-neko.notifications');
+  const files = fs.readdirSync(directory).filter((name) => name.endsWith('.json')).sort();
+  assert.deepEqual(files, [`${String(delivery.event.sequence).padStart(20, '0')}-${secondId}.json`]);
+
+  const { readNotificationAfter } = await import('../lib/mailbox-snapshot.mjs');
+  const next = await readNotificationAfter(statePath, 0);
+  assert.equal(next.event.notificationId, secondId, 'wait 口径拿到的必须是当前 pending');
+  assert.equal(next.event.ackRequired, true);
+});
+
+test('ack 消费后清理该通知的 outbox 文件，仅保留序号兜底文件', async (t) => {
+  const { root, scan } = libraryFixture(t);
+  const statePath = path.join(root, 'state', 'task-neko.json');
+  fs.writeFileSync(path.join(root, 'task', 'task-demo-boss@neko.md'), 'v0');
+  const delivery = await scan({ now: 1000, ackRetryMs: 50 });
+  const id = delivery.event.notificationId;
+  await delivery.confirm({ requireAck: true });
+  await writeAcknowledgement(statePath, id);
+  await scan({ now: 1100, ackRetryMs: 50 });
+
+  const state = await readDeliveryState(statePath);
+  assert.equal(state.pendingNotification, null);
+  const directory = path.join(root, 'state', 'task-neko.notifications');
+  const files = fs.existsSync(directory)
+    ? fs.readdirSync(directory).filter((name) => name.endsWith('.json')).sort()
+    : [];
+  assert.ok(files.length <= 1, `outbox 只保留序号兜底文件，实际：${files}`);
+  const { readNotificationAfter } = await import('../lib/mailbox-snapshot.mjs');
+  const leftover = await readNotificationAfter(statePath, 0);
+  if (leftover) {
+    assert.equal(leftover.event.notificationId, id);
+    assert.equal(leftover.event.ackRequired, true, '兜底文件仍标记需要 ack，wait 会跳过它');
+  }
+});
+
+test('状态删除后 sequence 由 outbox 保留的最大序号文件接续', async (t) => {
+  const { root, scan } = libraryFixture(t);
+  const statePath = path.join(root, 'state', 'task-neko.json');
+  fs.writeFileSync(path.join(root, 'task', 'task-first-boss@neko.md'), '#');
+  let delivery = await scan();
+  assert.equal(delivery.event.sequence, 1);
+  await delivery.confirm({ requireAck: true });
+  await writeAcknowledgement(statePath, delivery.event.notificationId);
+  await scan(); // 消费 ack：outbox 只剩序号兜底文件
+
+  fs.rmSync(statePath, { force: true });
+  fs.writeFileSync(path.join(root, 'task', 'task-second-boss@neko.md'), '#');
+  delivery = await scan();
+  assert.equal(delivery.event.sequence, 2, '序号必须由 outbox 兜底文件接续');
+});
+
+test('状态与 outbox 同时清空视为重置：序号从 1 重新开始', async (t) => {
+  const { root, scan } = libraryFixture(t);
+  const statePath = path.join(root, 'state', 'task-neko.json');
+  fs.writeFileSync(path.join(root, 'task', 'task-first-boss@neko.md'), '#');
+  let delivery = await scan();
+  await delivery.confirm({ requireAck: true });
+  fs.rmSync(statePath, { force: true });
+  fs.rmSync(path.join(root, 'state', 'task-neko.notifications'), { recursive: true, force: true });
+  fs.writeFileSync(path.join(root, 'task', 'task-second-boss@neko.md'), '#');
+  delivery = await scan();
+  assert.equal(delivery.event.sequence, 1, '不保留任何隐式兜底文件：整体清空即重置');
+});
+
+test('wait 跳过已被取代的旧 outbox 通知，只交付当前 pending', async (t) => {
+  const { root, run } = cliFixture(t);
+  fs.writeFileSync(path.join(root, 'agentTeamWork', 'task', 'task-demo-boss@neko.md'), '#');
+  const first = run(['run', '--json', '--no-auto-rearm']);
+  assert.equal(first.status, 0, first.stderr);
+  const statePath = path.join(root, 'scripts', '.run', 'mailbox-watch', 'task-neko.json');
+  const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  const staleId = state.pendingNotification.id;
+  const currentId = 'nf-a1b2c3d4e5f60718293a';
+  state.sequence = 2;
+  state.pendingNotification = { ...state.pendingNotification, id: currentId, sequence: 2 };
+  fs.writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+
+  const directory = path.join(root, 'scripts', '.run', 'mailbox-watch', 'task-neko.notifications');
+  const staleFile = path.join(directory, `${String(1).padStart(20, '0')}-${staleId}.json`);
+  const currentFile = path.join(directory, `${String(2).padStart(20, '0')}-${currentId}.json`);
+  const stale = JSON.parse(fs.readFileSync(staleFile, 'utf8'));
+  delete stale.ackRequired; // 模拟 v0.2.0 遗留文件：按需要 ack 处理
+  fs.writeFileSync(staleFile, `${JSON.stringify(stale, null, 2)}\n`, 'utf8');
+  fs.writeFileSync(currentFile, `${JSON.stringify({
+    ...stale, notificationId: currentId, sequence: 2, ackRequired: true,
+  }, null, 2)}\n`, 'utf8');
+
+  const waited = run(['wait', '--after-sequence', '0', '--json', '--no-auto-rearm']);
+  assert.equal(waited.status, 0, waited.stdout + waited.stderr);
+  assert.equal(JSON.parse(waited.stdout).notificationId, currentId, '不得交付已被取代的旧 id');
+  await stopAndWait(run);
+});
+
+test('wait 仍交付无需 ack 的通知（ackRequired=false）', async (t) => {
+  const { root, run } = cliFixture(t);
+  fs.writeFileSync(path.join(root, 'agentTeamWork', 'task', 'task-demo-boss@neko.md'), '#');
+  assert.equal(run(['run', '--json', '--no-auto-rearm']).status, 0);
+  const statePath = path.join(root, 'scripts', '.run', 'mailbox-watch', 'task-neko.json');
+  const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  const id = state.pendingNotification.id;
+  state.pendingNotification = null;
+  fs.writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+  const directory = path.join(root, 'scripts', '.run', 'mailbox-watch', 'task-neko.notifications');
+  const file = path.join(directory, `${String(1).padStart(20, '0')}-${id}.json`);
+  const event = JSON.parse(fs.readFileSync(file, 'utf8'));
+  event.ackRequired = false;
+  fs.writeFileSync(file, `${JSON.stringify(event, null, 2)}\n`, 'utf8');
+
+  const waited = run(['wait', '--after-sequence', '0', '--json', '--no-auto-rearm']);
+  assert.equal(waited.status, 0, waited.stdout + waited.stderr);
+  assert.equal(JSON.parse(waited.stdout).notificationId, id);
+  await stopAndWait(run);
+});
+
+
+test('v0.2.0 遗留 outbox（无 ackRequired 字段）：旧 id 被跳过，交付当前 pending', async (t) => {
+  const { root, run } = cliFixture(t);
+  fs.writeFileSync(path.join(root, 'agentTeamWork', 'task', 'task-demo-boss@neko.md'), '#');
+  assert.equal(run(['run', '--json', '--no-auto-rearm']).status, 0);
+  const statePath = path.join(root, 'scripts', '.run', 'mailbox-watch', 'task-neko.json');
+  const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  const staleId = state.pendingNotification.id;
+  const currentId = 'nf-b1c2d3e4f5a60718293b';
+  state.sequence = 5;
+  state.pendingNotification = { ...state.pendingNotification, id: currentId, sequence: 5 };
+  fs.writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+
+  const directory = path.join(root, 'scripts', '.run', 'mailbox-watch', 'task-neko.notifications');
+  const staleFile = path.join(directory, `${String(1).padStart(20, '0')}-${staleId}.json`);
+  const stale = JSON.parse(fs.readFileSync(staleFile, 'utf8'));
+  delete stale.ackRequired;
+  fs.writeFileSync(staleFile, `${JSON.stringify(stale, null, 2)}\n`, 'utf8');
+  for (const sequence of [2, 3, 4]) {
+    fs.writeFileSync(
+      path.join(directory, `${String(sequence).padStart(20, '0')}-${staleId}.json`),
+      `${JSON.stringify({ ...stale, sequence }, null, 2)}\n`, 'utf8',
+    );
+  }
+  fs.writeFileSync(
+    path.join(directory, `${String(5).padStart(20, '0')}-${currentId}.json`),
+    `${JSON.stringify({ ...stale, notificationId: currentId, sequence: 5 }, null, 2)}\n`, 'utf8',
+  );
+
+  const waited = run(['wait', '--after-sequence', '0', '--json', '--no-auto-rearm']);
+  assert.equal(waited.status, 0, waited.stdout + waited.stderr);
+  const delivered = JSON.parse(waited.stdout);
+  assert.equal(delivered.notificationId, currentId, '无 ackRequired 字段的旧 id 不得交付');
+  assert.equal(delivered.sequence, 5);
+  await stopAndWait(run);
+});
+
+test('ack 已写出而 worker 尚未消费时，wait 不重复交付同一 pending', { timeout: 20_000 }, async (t) => {
+  const { root, run } = cliFixture(t);
+  fs.writeFileSync(path.join(root, 'agentTeamWork', 'task', 'task-demo-boss@neko.md'), '#');
+  const first = run(['run', '--json', '--no-auto-rearm']);
+  assert.equal(first.status, 0, first.stderr);
+  const event = JSON.parse(first.stdout);
+  const acked = run(['ack', '--notification', event.notificationId]);
+  assert.equal(acked.status, 0, acked.stderr);
+
+  // 模拟清理失败或遗留：ack 之后 outbox 里又出现同 id 的重试副本
+  const directory = path.join(root, 'scripts', '.run', 'mailbox-watch', 'task-neko.notifications');
+  fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(
+    path.join(directory, `${String(2).padStart(20, '0')}-${event.notificationId}.json`),
+    `${JSON.stringify({ ...event, sequence: 2, isRetry: true }, null, 2)}\n`, 'utf8',
+  );
+
+  const child = spawn(process.execPath, [
+    watchScript, 'wait', '--after-sequence', '1', '--json',
+    '--agent', 'neko', '--interval-ms', '100', '--no-auto-rearm',
+  ], { cwd: root, env: { ...process.env, TEAMWORK_WATCH_NO_REARM: '0' }, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stdout = '';
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
+  await new Promise((resolve) => { setTimeout(resolve, 2500); });
+  child.kill();
+  assert.equal(stdout.includes(event.notificationId), false, '已 ack 的通知不得被再次交付');
+  await stopAndWait(run);
+});
+
+
+test('扫描期对账清理升级遗留的旧 id 文件', async (t) => {
+  const { root, scan } = libraryFixture(t);
+  const statePath = path.join(root, 'state', 'task-neko.json');
+  fs.writeFileSync(path.join(root, 'task', 'task-t1-boss@neko.md'), 't1');
+  let delivery = await scan({ now: 1000, ackRetryMs: 50 });
+  await delivery.confirm({ requireAck: true });
+  fs.writeFileSync(path.join(root, 'task', 'task-t2-boss@neko.md'), 't2');
+  delivery = await scan({ now: 1300, ackRetryMs: 50 });
+  await delivery.confirm({ requireAck: true });
+  const pendingId = (await readDeliveryState(statePath)).pendingNotification.id;
+
+  const directory = path.join(root, 'state', 'task-neko.notifications');
+  const legacyId = 'nf-0000000000000000dead';
+  fs.writeFileSync(
+    path.join(directory, `${String(1).padStart(20, '0')}-${legacyId}.json`),
+    `${JSON.stringify({ notificationId: legacyId, sequence: 1 }, null, 2)}\n`, 'utf8',
+  );
+  await scan({ now: 1400, ackRetryMs: 50 }); // 扫描即对账，无需新投递
+
+  const files = fs.readdirSync(directory).filter((name) => name.endsWith('.json'));
+  assert.ok(files.length > 0);
+  assert.ok(files.every((name) => name.includes(pendingId)), `对账后只应保留当前 pending：${files}`);
+});
+
+test('状态与 outbox 整体清空后，持旧游标的 wait 显式失败', async (t) => {
+  const { root, run } = cliFixture(t);
+  fs.writeFileSync(path.join(root, 'agentTeamWork', 'task', 'task-demo-boss@neko.md'), '#');
+  assert.equal(run(['run', '--json', '--no-auto-rearm']).status, 0);
+  const statePath = path.join(root, 'scripts', '.run', 'mailbox-watch', 'task-neko.json');
+  const directory = path.join(root, 'scripts', '.run', 'mailbox-watch', 'task-neko.notifications');
+  fs.rmSync(statePath, { force: true });
+  fs.rmSync(directory, { recursive: true, force: true });
+
+  const ahead = run(['wait', '--after-sequence', '7', '--json', '--no-auto-rearm']);
+  assert.notEqual(ahead.status, 0, ahead.stdout + ahead.stderr);
+  assert.match(ahead.stderr, /WATCH_AFTER_SEQUENCE_AHEAD/);
+});
+
+test('ack 文件损坏时 wait 显式报 WATCH_ACK_CORRUPT', async (t) => {
+  const { root, run } = cliFixture(t);
+  fs.writeFileSync(path.join(root, 'agentTeamWork', 'task', 'task-demo-boss@neko.md'), '#');
+  const first = run(['run', '--json', '--no-auto-rearm']);
+  assert.equal(first.status, 0, first.stderr);
+  const event = JSON.parse(first.stdout);
+  const ackDirectory = path.join(root, 'scripts', '.run', 'mailbox-watch', 'task-neko.acks');
+  fs.mkdirSync(ackDirectory, { recursive: true });
+  fs.writeFileSync(path.join(ackDirectory, `${event.notificationId}.json`), '{corrupt', 'utf8');
+
+  // ack 遇到已存在的损坏 ack 文件也必须显式失败，不能报 unchanged 成功
+  const acked = run(['ack', '--notification', event.notificationId]);
+  assert.notEqual(acked.status, 0, acked.stdout + acked.stderr);
+  assert.match(acked.stderr, /WATCH_ACK_CORRUPT/);
+
+  const waited = run(['wait', '--after-sequence', '0', '--json', '--no-auto-rearm']);
+  assert.notEqual(waited.status, 0, waited.stdout + waited.stderr);
+  assert.match(waited.stderr, /WATCH_ACK_CORRUPT/);
+  await stopAndWait(run);
+});
+
+test('ensure 在自动继任交接窗口不另起第二条链', { timeout: 40_000 }, async (t) => {
+  const { root, run } = cliFixture(t);
+  fs.writeFileSync(path.join(root, 'agentTeamWork', 'task', 'task-demo-boss@neko.md'), '#');
+  assert.equal(run(['ensure', '--ack-retry-ms', '300']).status, 0);
+  // 不 ack：pending 每 300ms 重投一次，触发 worker 事件退出与换代交接
+  const regressions = [];
+  for (let round = 0; round < 12; round += 1) {
+    await new Promise((resolve) => { setTimeout(resolve, 250); });
+    const ensured = run(['ensure', '--ack-retry-ms', '300']);
+    const result = JSON.parse(ensured.stdout);
+    // spawned=true 意味着 ensure 另起了候选 watcher（无论最终状态是 started 还是 delivered）
+    if (result.spawned !== false) regressions.push(`${round}:${result.status}`);
+  }
+  assert.deepEqual(regressions, [], '交接窗口内 ensure 不得另起候选 watcher');
+  await stopAndWait(run);
+});
+
+test('ensure 在 stop 等待期间遇到稳定损坏的锁文件报 WATCH_LOCK_CORRUPT', async (t) => {
+  const { root, run } = cliFixture(t);
+  const stateDir = path.join(root, 'scripts', '.run', 'mailbox-watch');
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(path.join(stateDir, 'task-neko.stop'), `${new Date().toISOString()}\n`, 'utf8');
+  fs.writeFileSync(path.join(stateDir, 'task-neko.lock'), '{half', 'utf8');
+
+  const ensured = run(['ensure', '--no-auto-rearm']);
+  assert.notEqual(ensured.status, 0, ensured.stdout + ensured.stderr);
+  assert.match(ensured.stderr, /WATCH_LOCK_CORRUPT/);
+});
+
+
+test('stop 会清理交接标记，避免后续 ensure 白等宽限窗口', async (t) => {
+  const { root, run } = cliFixture(t);
+  const stateDir = path.join(root, 'scripts', '.run', 'mailbox-watch');
+  fs.mkdirSync(stateDir, { recursive: true });
+  const marker = path.join(stateDir, 'task-neko.handover');
+  fs.writeFileSync(marker, `${JSON.stringify({ pid: process.pid, at: Date.now() })}\n`, 'utf8');
+
+  const stopped = run(['stop']);
+  assert.equal(stopped.status, 0, stopped.stderr);
+  assert.equal(fs.existsSync(marker), false, 'stop 应清理交接标记');
+});
+
+test('交接标记路径异常不影响 worker 启动与持锁', async (t) => {
+  const { root, run } = cliFixture(t);
+  const stateDir = path.join(root, 'scripts', '.run', 'mailbox-watch');
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(path.join(stateDir, 'task-neko.handover')); // 标记路径被建成目录：清理必然失败
+
+  const ensured = run(['ensure', '--no-auto-rearm']);
+  assert.equal(ensured.status, 0, ensured.stdout + ensured.stderr);
+  const status = JSON.parse(run(['status']).stdout);
+  assert.equal(status.running, true, '标记清理失败不得中断已获锁的 worker');
+  await stopAndWait(run);
+});

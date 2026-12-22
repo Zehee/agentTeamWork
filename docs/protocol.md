@@ -95,6 +95,10 @@
 5. 未验证项 / 阻塞 / 剩余问题
 6. 自审：对照任务书逐项自审目标、边界、语义线与收尾检查
 
+报告**一次性完整写入**（或先写临时文件再原子移动进 `report/`）：同一活跃报告文件写后再改
+会触发 `mutated_without_version_bump` 异常事件。交报告后如需更正，用新 R 返工轮或新 v 修订
+文件名，不要原地覆盖活跃文件。
+
 执行者交报告后停写、进入等待复审；**不以自述代替证据**，主脑逐树审查实际差异
 与独立复验后才决定通过或返工。返工用原分支 + 新 R 轮文件。
 
@@ -115,6 +119,39 @@
   新序号通知落盘时 wait 输出并退出，从而唤醒 Agent。收到唤醒后先 `ensure`，处理并 ack，
   再以本次序号重新运行 wait。收到 `stop` 后 watcher 与 wait 均退出。
   配置、身份、锁或状态损坏不自动重启；瞬时信箱错误有限退避重试。
+- outbox 只保留**可投递**的通知：pending 存在时只保留当前 pending 的文件，pending 为空时只保留
+  无需 ack 的通知；合并新事件取代旧 pending、`ack`（CLI 写入即清）、worker 消费 ack、以及每次扫描
+  都会对账清理被取代/已 ack/升级遗留的旧 `notificationId` 文件。序号最大的那一个文件永远保留，
+  作为序号兜底（状态文件被删后 sequence 仍从 outbox 接续）。`wait` 只交付**当前 pending（且其 ack
+  尚未写出）**，pending 为空时只交付无需 ack 的通知；消费者不会再拿到必定 ack 失败的过期 id，也不会
+  被同一通知反复唤醒。ack 文件损坏或与文件名不匹配时 `wait` 显式报 `WATCH_ACK_CORRUPT` /
+  `WATCH_ACK_MISMATCH`，不会把 pending 当作已 ack 而永久跳过。
+- **整体清空即重置**：状态文件与 outbox 同时被清空后序号从 1 重新开始（无其它隐式兜底）。持旧游标
+  的 `wait --after-sequence <N>`（N 大于当前序号）会显式失败 `WATCH_AFTER_SEQUENCE_AHEAD`，不会
+  静默跳过新通知；恢复流程应先 `status` 取 `sequence`（或用 `--after-sequence 0`）再重新起 `wait`。
+- `wait` 必须作为**宿主 Agent 会话的受跟踪后台任务**运行：游离/脱管的 node 进程即使收到通知
+  退出也不会唤醒会话。自检：确认 `wait` 由当前会话的后台任务工具启动、且在任务列表中可见。
+- `wait` 可能以非零退出并把 `watch_error=...` 写到 **stderr**（如 `WATCH_WORKER_DEAD`、
+  `WATCH_STATE_CORRUPT`）；收到 `stop` 时以 exit 0 输出 `{"status":"stopped"}`。两者都不是通知：
+  消费者必须先检查退出码与 stdout 是否为通知格式再处理。
+- 脚本路径与参数：始终用**主仓绝对路径**脚本，并显式传 `--mode` 与
+  `--state-dir <主仓>/<config.stateDir>/mailbox-watch`（默认 `<主仓>/scripts/.run/mailbox-watch`，
+  注意是状态目录下的 `mailbox-watch` 子目录，不是 `config.stateDir` 本身）；**执行者**再显式传
+  `--agent <花名>`，**主脑不得传 `--agent`**（主脑身份只能由主树/身份文件解析，CLI 指定会被
+  `WATCH_BAD_ARGS` 拒绝）。从执行树调用与从主仓调用解析到的身份与默认参数可能不同，混用会形成
+  同身份两条 worker 链互踢。
+- 发现同身份多实例时的标准收敛：`stop`（显式 `--state-dir`）→ 核实无同身份残留 node 进程 →
+  `ensure` → `pending`/`ack` → `wait --after-sequence <最新 sequence>`。worker 换代时先写交接标记
+  （`<mode>-<agent>.handover`，继任者落锁即清除）、再拉起继任者、最后释放锁；继任者落锁前仍有约
+  0.2–1 秒无锁窗口，`ensure` 与 `wait` 见新鲜标记（或锁文件/状态文件）会短轮询（标记在场时最长约
+  3 秒，否则约 1 秒）等继任者落锁再决定是否拉起。`ensure` 输出带 `spawned` 字段：未拉起候选时为
+  false；拉起后若落锁者不是自己拉起的进程，如实报 `already_running`（`spawned: true`）。锁仲裁保证
+  不会永久双持；锁文件半写按瞬态重试，稳定损坏才 `WATCH_LOCK_CORRUPT`。
+- 收到 `WATCH_ACK_MISMATCH` 时不要反复 ack 旧 id：改查 `pending` 取当前 pending 的 `id`/`sequence`
+  再 ack，或直接 `wait --after-sequence <sequence>`（`status` 顶层也带 `sequence`；无 pending 时用
+  最近一次 `event.sequence` 或 `--after-sequence 0`）。
+- `task_archived` / `report_archived` 属终态生命周期通知：若 `currentAssignments` 为空且无新任务，
+  只需 ack 并以本次 `event.sequence` 重新 `wait`，无需再做实现工作。
 - 执行者身份解析链：CLI 参数 > `TEAMWORK_AGENT` 环境变量 > 树内 `.teamwork-identity.json`
   > 执行树目录名映射。主脑只能由身份文件或主树（强制 host 核验）解析，CLI/环境变量
   不得指定主脑。跨机器布局一律用 `identity.mjs init --agent <花名>` 写身份文件，不靠目录名猜。
@@ -181,6 +218,16 @@
   - 取消链不等于事项完成；取消后事项仍开放，除非另有验收完成链。
   - 报告无对应版本任务书、R/v 缺号、同版本重复、当前版本活跃/归档双挂、报告版本高于
     任务书版本、执行者或角色地址不符 = 异常，显式非零退出，不得猜测。
+  - **只有涉及活跃条目的不一致才致命**：活跃孤儿报告、活跃/归档双挂同版本、活跃取消缺基础版本、
+    活跃角色与命名问题 = 异常，显式非零退出，阻断换基与门禁。轮次缺号按「缺口是否低于链内最小
+    轮次」分级：链内确有归档任务书且缺口低于最小轮次（v0.1 从 R1 起步的历史前置缺口）仅审计；
+    其余缺口（纯活跃链的任意缺口、归档与活跃之间的编号跳跃）致命。修订缺号按「该轮是否有活跃
+    任务书」分级。
+  - **纯归档来源的历史不一致不判异常**：归档区缺号、归档内同版本重复、归档配对与角色问题、归档孤儿
+    报告等一律降级为 `archiveNotes`，以 `CHAIN_ARCHIVE_INCONSISTENT` 审计提示透出；归档区无法解析
+    的文件以 `CHAIN_ARCHIVE_UNPARSED_FILE` 审计提示透出；纯归档链（活跃区无任何文件）的任何不一致
+    都仅审计。两者都**不阻断换基与门禁（含 `check-roadmap --strict`）**，仅供审计；旧链续做
+    （归档 R1 + 活跃 R2）因此不再被历史卡住。
 - 事项完成只以出口验收并撤出活路线图为准。路线治理的三层模型、活路线图约定与
   归档撤出见可选模块 `docs/roadmap.md`（配置 `roadmap` 块启用）；不启用该模块的
   项目路线图治理自择，任务书/报告的路线坐标三行仍为必录。

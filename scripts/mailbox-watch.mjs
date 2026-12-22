@@ -60,8 +60,11 @@ import {
   consumeAcknowledgements,
   createDelivery,
   finalizeAcknowledgement,
+  hasAcknowledgement,
   readDeliveryState,
   readNotificationAfter,
+  reconcileNotifications,
+  removeNotificationsOf,
   writeAcknowledgement,
   writeDeliveryState,
 } from './lib/mailbox-snapshot.mjs';
@@ -212,6 +215,8 @@ export async function scanMailboxOnce({
   }
   const pendingBefore = state.pendingNotification?.id ?? null;
   state = await consumeAcknowledgements(statePath, state);
+  // 扫描期对账 outbox：清理升级遗留与已不可投递的陈旧通知（保留当前 pending / 无需 ack 的通知）
+  await reconcileNotifications(statePath, state);
   const ackConsumed = pendingBefore !== null && state.pendingNotification === null;
   const migrated = Boolean(state.legacySeen);
   scan.statePath = statePath;
@@ -281,7 +286,9 @@ export function formatMailboxEvent(event) {
     lines.push(`current=${assignment.chain} version=${assignment.version} baseline=${assignment.baseline ?? 'unknown'} state=${assignment.state}`);
   }
   for (const problem of event.problems ?? []) lines.push(`warning=${problem.code}:${problem.detail}`);
-  lines.push(`next=读取当前任务列表并完成调度；接住整批后执行 mailbox-watch ack --notification ${event.notificationId}；随后 wait --after-sequence ${event.sequence ?? 0}`);
+  lines.push(event.ackRequired === false
+    ? `next=读取当前任务列表并完成调度（该通知无需 ack）；随后 wait --after-sequence ${event.sequence ?? 0}`
+    : `next=读取当前任务列表并完成调度；接住整批后执行 mailbox-watch ack --notification ${event.notificationId}；随后 wait --after-sequence ${event.sequence ?? 0}`);
   return lines.join('\n');
 }
 
@@ -571,6 +578,35 @@ function stopPathFor(stateDir, mode, agent) {
   return path.join(stateDir, `${mode}-${agent}.stop`);
 }
 
+function handoverPathFor(stateDir, mode, agent) {
+  return path.join(stateDir, `${mode}-${agent}.handover`);
+}
+
+/** 换代交接标记：旧 worker 拉起继任者前写入，继任者落锁即清除；供 ensure/wait 识别交接空窗。 */
+function readHandoverMarker(stateDir, mode, agent) {
+  try {
+    const parsed = JSON.parse(fsSync.readFileSync(handoverPathFor(stateDir, mode, agent), 'utf8'));
+    const at = parsed?.at;
+    // 未来时间戳（时钟回拨或异常）不视为新鲜，避免 ensure/wait 每次白等宽限窗口
+    if (!Number.isInteger(at) || at > Date.now() + 2000) return null;
+    return at;
+  } catch {
+    return null;
+  }
+}
+
+async function writeHandoverMarker(stateDir, mode, agent) {
+  try {
+    await fs.mkdir(stateDir, { recursive: true });
+    await fs.writeFile(
+      handoverPathFor(stateDir, mode, agent),
+      `${JSON.stringify({ pid: process.pid, at: Date.now() })}\n`, 'utf8',
+    );
+  } catch {
+    // 标记只是提示：写不进去不阻断换代，退回锁文件/状态文件迹象 + 1s 轮询
+  }
+}
+
 async function stopRequested(stateDir, mode, agent) {
   try {
     await fs.access(stopPathFor(stateDir, mode, agent));
@@ -631,6 +667,39 @@ function readWorkerLock(stateDir, mode, agent) {
     if (error.code === 'ENOENT') return { file, record: null, running: false };
     throw error;
   }
+}
+
+/** 锁文件可能处于半写瞬间（open/write 间隙）：瞬态重试 3 次，稳定损坏才 fail-closed。 */
+async function readWorkerLockWithRetry(stateDir, mode, agent) {
+  let failures = 0;
+  for (;;) {
+    try {
+      return readWorkerLock(stateDir, mode, agent);
+    } catch (error) {
+      failures += 1;
+      if (failures >= 3) fail('WATCH_LOCK_CORRUPT', error.message);
+      await sleep(50);
+    }
+  }
+}
+
+/**
+ * 换代空窗：旧 worker 释放锁后、继任者落锁前会有约 0.2–1s 无锁窗口。
+ * 有换代迹象（新鲜交接标记 / 锁文件 / 状态文件存在）时短轮询等继任者，避免 ensure/wait 另起
+ * 候选 watcher；冷启动（无标记、无锁、无状态）不轮询，直接返回。
+ */
+async function waitForSuccessor(stateDir, mode, agent, statePath) {
+  let lock = await readWorkerLockWithRetry(stateDir, mode, agent);
+  if (lock.running) return lock;
+  const markerAt = readHandoverMarker(stateDir, mode, agent);
+  const handover = markerAt !== null && Date.now() - markerAt < 5000;
+  if (!handover && lock.record === null && !fsSync.existsSync(statePath)) return lock;
+  const attempts = handover ? 30 : 10;
+  for (let attempt = 0; !lock.running && attempt < attempts; attempt += 1) {
+    await sleep(100);
+    lock = await readWorkerLockWithRetry(stateDir, mode, agent);
+  }
+  return lock;
 }
 
 const KNOWN_FLAGS = new Set([
@@ -722,8 +791,12 @@ async function main() {
       console.log(JSON.stringify({ status: 'acknowledged', notificationId, file }));
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
+      // 已有 ack 文件：必须校验内容，避免把损坏/不匹配的 ack 报成 unchanged 成功
+      await hasAcknowledgement(statePath, notificationId);
       console.log(JSON.stringify({ status: 'unchanged', notificationId }));
     }
+    // ack 即清该通知的 outbox：避免 worker 消费 ack 之前被 wait 重复交付同一 pending
+    await removeNotificationsOf(statePath, notificationId);
     return 0;
   }
   if (command === 'pending' || command === 'status') {
@@ -734,11 +807,7 @@ async function main() {
     } catch (error) {
       fail('WATCH_STATE_CORRUPT', `${statePath}: ${error.message}`);
     }
-    try {
-      lock = readWorkerLock(stateDir, mode, agent);
-    } catch (error) {
-      fail('WATCH_LOCK_CORRUPT', error.message);
-    }
+    lock = await readWorkerLockWithRetry(stateDir, mode, agent);
     const result = command === 'pending' ? state.pendingNotification : {
       agent,
       mode,
@@ -748,6 +817,7 @@ async function main() {
       running: lock.running,
       pid: lock.record?.pid ?? null,
       stopRequested: await stopRequested(stateDir, mode, agent),
+      sequence: state.sequence ?? 0,
       activeChains: Object.keys(state.notifiedSnapshot.chains).length,
       pending: state.pendingNotification,
     };
@@ -765,32 +835,77 @@ async function main() {
     if (!Number.isInteger(afterSequence) || afterSequence < 0) {
       fail('WATCH_BAD_ARGS', '--after-sequence 必须是非负整数');
     }
+    let initialState;
     try {
-      await readDeliveryState(statePath);
+      initialState = await readDeliveryState(statePath);
     } catch (error) {
       fail('WATCH_STATE_CORRUPT', `${statePath}: ${error.message}`);
+    }
+    if (afterSequence > (initialState.sequence ?? 0)) {
+      // 状态与 outbox 被整体清空后序号会重置；游标越界必须显式失败，否则新通知会被静默跳过
+      fail('WATCH_AFTER_SEQUENCE_AHEAD',
+        `游标 ${afterSequence} 超过当前序号 ${initialState.sequence ?? 0}（状态与 outbox 可能被整体清空重置）；`
+        + '请用 status 的 sequence 或 --after-sequence 0 重新起 wait');
     }
     if (await stopRequested(stateDir, mode, agent)) {
       console.log(JSON.stringify({ status: 'stopped', agent, mode }));
       return 0;
     }
-    let initialLock;
-    try {
-      initialLock = readWorkerLock(stateDir, mode, agent);
-    } catch (error) {
-      fail('WATCH_LOCK_CORRUPT', error.message);
-    }
+    const initialLock = await waitForSuccessor(stateDir, mode, agent, statePath);
     if (!initialLock.running) spawnWatcher(args);
     const startedAt = Date.now();
     let sawRunning = false;
     let missingSince = null;
     let lastStateCheck = 0;
+    let cursor = afterSequence;
+    // 可交付判定：有 pending 时只交付 pending 本身且其 ack 文件尚未写出；无 pending 时只交付
+    // 无需 ack 的通知（ackRequired === false）。需要 ack 的陈旧文件（含 v0.2.0 遗留无字段文件）
+    // 一律跳过，否则消费者会拿到必定 ack 失败的过期 id，或被已 ack 的同一通知反复唤醒。
+    const isDeliverable = async (event) => {
+      let current;
+      try {
+        current = await readDeliveryState(statePath);
+      } catch (error) {
+        fail('WATCH_STATE_CORRUPT', `${statePath}: ${error.message}`);
+      }
+      const pendingId = current.pendingNotification?.id ?? null;
+      if (pendingId) {
+        if (event.notificationId !== pendingId) return false;
+        let acked;
+        try {
+          acked = await hasAcknowledgement(statePath, pendingId);
+        } catch (error) {
+          // 损坏或不匹配的 ack 必须显式暴露，不能当成「已 ack」而让 pending 永远不可投递
+          fail(error.code ?? 'WATCH_ACK_CORRUPT', error.message);
+        }
+        return !acked;
+      }
+      return event.ackRequired === false;
+    };
     while (true) {
-      const notification = await readNotificationAfter(statePath, afterSequence);
+      const notification = await readNotificationAfter(statePath, cursor);
       if (notification) {
+        const event = notification.event;
+        const advance = () => {
+          // 文件名序号即 readNotificationAfter 的过滤口径，必然是大于 cursor 的整数
+          const sequence = Number(path.basename(notification.file).slice(0, 20));
+          if (!Number.isInteger(sequence) || sequence <= cursor) {
+            fail('WATCH_NOTIFICATION_CORRUPT', `通知文件名无法解析序号：${path.basename(notification.file)}`);
+          }
+          cursor = sequence;
+        };
+        if (!(await isDeliverable(event))) {
+          advance();
+          continue;
+        }
         const output = wantJson
-          ? JSON.stringify(notification.event, null, 2)
-          : formatMailboxEvent(notification.event);
+          ? JSON.stringify(event, null, 2)
+          : formatMailboxEvent(event);
+        // 输出前再核一次：读文件与写输出之间 pending 可能已被取代或已被 ack
+        if (!(await isDeliverable(event))) {
+          advance();
+          continue;
+        }
         await writeOutput(output);
         return 0;
       }
@@ -806,12 +921,7 @@ async function main() {
           fail('WATCH_STATE_CORRUPT', `${statePath}: ${error.message}`);
         }
       }
-      let worker;
-      try {
-        worker = readWorkerLock(stateDir, mode, agent);
-      } catch (error) {
-        fail('WATCH_LOCK_CORRUPT', error.message);
-      }
+      const worker = await readWorkerLockWithRetry(stateDir, mode, agent);
       if (worker.running) {
         sawRunning = true;
         missingSince = null;
@@ -830,17 +940,24 @@ async function main() {
   if (command === 'stop') {
     await fs.mkdir(stateDir, { recursive: true });
     await fs.writeFile(stopPath, `${new Date().toISOString()}\n`, 'utf8');
+    // 停机即作废交接标记：避免后续 ensure 因残留的新鲜标记白等宽限窗口
+    await fs.rm(handoverPathFor(stateDir, mode, agent), { force: true }).catch(() => {});
     console.log(JSON.stringify({ status: 'stop_requested', agent, mode }));
     return 0;
   }
   if (command === 'ensure') {
     if (await stopRequested(stateDir, mode, agent)) {
       const deadline = Date.now() + intervalMs + 2000;
-      while (readWorkerLock(stateDir, mode, agent).running && Date.now() < deadline) await sleep(100);
-      if (readWorkerLock(stateDir, mode, agent).running) {
+      for (;;) {
+        const lock = await readWorkerLockWithRetry(stateDir, mode, agent);
+        if (!lock.running || Date.now() >= deadline) break;
+        await sleep(100);
+      }
+      if ((await readWorkerLockWithRetry(stateDir, mode, agent)).running) {
         fail('WATCH_STOP_TIMEOUT', '旧 watcher 尚未响应 stop，不能撤销停止请求');
       }
       await fs.rm(stopPath, { force: true });
+      await fs.rm(handoverPathFor(stateDir, mode, agent), { force: true }).catch(() => {});
     }
     let baselineState;
     try {
@@ -849,39 +966,45 @@ async function main() {
       fail('WATCH_STATE_CORRUPT', `${statePath}: ${error.message}`);
     }
     const baselineSequence = baselineState.sequence ?? 0;
-    let before;
-    try {
-      before = readWorkerLock(stateDir, mode, agent);
-    } catch (error) {
-      fail('WATCH_LOCK_CORRUPT', error.message);
-    }
+    const before = await waitForSuccessor(stateDir, mode, agent, statePath);
     if (before.running) {
-      console.log(JSON.stringify({ status: 'already_running', pid: before.record.pid, agent, mode }));
+      console.log(JSON.stringify({ status: 'already_running', pid: before.record.pid, agent, mode, spawned: false }));
       return 0;
     }
-    spawnWatcher(args);
+    const child = spawnWatcher(args);
+    const ownPid = child?.pid ?? null;
     for (let attempt = 0; attempt < 50; attempt += 1) {
       await sleep(100);
-      const current = readWorkerLock(stateDir, mode, agent);
+      const current = await readWorkerLockWithRetry(stateDir, mode, agent);
       if (current.running) {
-        console.log(JSON.stringify({ status: 'started', pid: current.record.pid, agent, mode }));
+        // 落锁者不是自己拉起的进程（如换代中的继任者抢到锁）：如实报 already_running，不谎称 started
+        const mine = ownPid !== null && current.record?.pid === ownPid;
+        console.log(JSON.stringify({
+          status: mine ? 'started' : 'already_running',
+          pid: current.record.pid, agent, mode, spawned: true,
+        }));
         return 0;
       }
       const delivered = await readNotificationAfter(statePath, baselineSequence);
       if (delivered) {
-        console.log(JSON.stringify({ status: 'delivered', notificationId: delivered.event.notificationId }));
+        console.log(JSON.stringify({
+          status: 'delivered', notificationId: delivered.event.notificationId, agent, mode, spawned: true,
+        }));
         return 0;
       }
     }
     fail('WATCH_ENSURE_FAILED', 'watcher 未能完成布防；请检查配置、身份、信箱与锁状态');
   }
   if (await stopRequested(stateDir, mode, agent)) {
+    await fs.rm(handoverPathFor(stateDir, mode, agent), { force: true }).catch(() => {});
     console.log(JSON.stringify({ status: 'stopped', agent, mode }));
     return 0;
   }
 
   let pullTask = null;
   const lock = await acquireForWorker(stateDir, mode, agent);
+  // 标记清理是尽力而为：失败（路径被占用/损坏）不能中断已获锁的 worker，否则会遗留陈旧锁
+  await fs.rm(handoverPathFor(stateDir, mode, agent), { force: true }).catch(() => {});
   const releaseOnSignal = () => {
     lock.release();
     process.exit(0);
@@ -943,8 +1066,16 @@ async function main() {
         await task.catch(() => {});
       }
     }
-    lock.release();
-    if (rearmAfterRelease && !(await stopRequested(stateDir, mode, agent))) spawnWatcher(args);
+    // 先写交接标记、再拉起继任者、最后释放锁：继任者落锁前仍有约 0.2–1s 无锁窗口，
+    // 由标记 + ensure/wait 的宽限轮询覆盖（锁仲裁保证不会永久双持）
+    try {
+      if (rearmAfterRelease && !(await stopRequested(stateDir, mode, agent))) {
+        await writeHandoverMarker(stateDir, mode, agent);
+        spawnWatcher(args);
+      }
+    } finally {
+      lock.release();
+    }
   }
 }
 

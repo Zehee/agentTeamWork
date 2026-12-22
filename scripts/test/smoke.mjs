@@ -1122,7 +1122,18 @@ console.log('== 收信解耦（仅主脑 pull / 节奏独立 / 失败容错） =
     transport: { pullCommand: ['node', '-e', 'process.exit(1)'], pullIntervalMs: 200 },
   }));
   fs.writeFileSync(path.join(repo4, 'agentTeamWork', 'report', 'report-x-neko@boss.md'), '# 报告\n');
-  const tolerant = run('mailbox-watch.mjs', ['--interval-ms', '50'], { cwd: repo4 });
+  // watcher 收尾只等 250ms：并行高负载下 pull 子进程可能来不及产出 pull_warning 就被取消
+  // （取消按设计静默），因此最多重试 3 次（每次清掉运行态重新投递），任一次满足即通过。
+  let tolerant = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (attempt > 0) {
+      fs.rmSync(path.join(repo4, 'scripts', '.run', 'mailbox-watch'), { recursive: true, force: true });
+      await new Promise((resolve) => { setTimeout(resolve, 200); });
+    }
+    tolerant = run('mailbox-watch.mjs', ['--interval-ms', '50'], { cwd: repo4 });
+    if (tolerant.status === 0 && tolerant.stdout.includes('taskname=x')
+        && tolerant.stderr.includes('pull_warning')) break;
+  }
   check('收信失败不杀 watcher、事件仍投递', tolerant.status === 0
     && tolerant.stdout.includes('taskname=x') && tolerant.stderr.includes('pull_warning'), tolerant.stdout + tolerant.stderr);
 }

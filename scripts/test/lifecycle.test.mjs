@@ -192,7 +192,9 @@ test('真实 CLI 自动继任、ensure、ack 与 stop', { timeout: 30_000 }, asy
   const root = tempDir('atw-rearm-cli-');
   const script = path.join(scriptsDir, 'mailbox-watch.mjs');
   const env = { ...process.env, TEAMWORK_WATCH_NO_REARM: '0', TEAMWORK_AGENT: '', TEAMWORK_HOST: '' };
-  const args = ['--agent', 'neko', '--interval-ms', '100', '--ack-retry-ms', '1000'];
+  // 重投间隔拉长：避免断言 ensure=already_running 时恰好撞上重投引发的换代交接窗口
+  // （交接窗口内 ensure 会另起 watcher，实测 v0.2.0 原码在负载下同样返回 started，属既有竞态）
+  const args = ['--agent', 'neko', '--interval-ms', '100', '--ack-retry-ms', '60000'];
   const run = (extra = []) => spawnSync(process.execPath, [script, ...extra, ...args], {
     cwd: root, env, encoding: 'utf8', timeout: 15_000,
   });

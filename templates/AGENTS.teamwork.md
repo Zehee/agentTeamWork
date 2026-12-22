@@ -35,6 +35,16 @@
   输出并退出。收到通知后先 ensure，接住整批并保存计划/TODO，再 ack，随后以本次序号重新 wait。
 - 每台机器首次参与：在各自工作树根执行
   `node scripts/agentTeamWork/scripts/identity.mjs init --agent <花名>`。
+- `wait` 必须是**当前会话的受跟踪后台任务**（游离 node 进程不会唤醒会话）；`wait` 以非零退出并把
+  `watch_error=...` 写到 stderr、收到 stop 时以 exit 0 返回 `{"status":"stopped"}`——那都不是通知，
+  先看退出码与 stdout 是否为通知格式。
+- 统一用**主仓绝对路径**脚本，并显式传 `--mode` 与
+  `--state-dir <主仓>/<config.stateDir>/mailbox-watch`（默认 `<主仓>/scripts/.run/mailbox-watch`）；
+  **执行者**再传 `--agent <花名>`，**主脑不得传 `--agent`**（主脑身份只能由主树/身份文件解析）。
+  同身份多实例按 `stop` → 核实无残留进程 → `ensure` → `pending`/`ack` → `wait` 收敛。
+- 收到 `WATCH_ACK_MISMATCH` 不要反复 ack 旧 id：查 `pending` 取当前 `id`/`sequence` 再 ack，或直接
+  `wait --after-sequence <sequence>`。`task_archived`/`report_archived` 是终态通知：无新任务时只需
+  ack + 重新 wait。
 
 ## 任务书与报告
 
@@ -43,6 +53,8 @@
   基线 SHA、任务分支、先读与事实边界、目标、写入边界、实现约束、验收、交付与自审。
 - 报告必录：实际执行的任务版本（R/v）与执行批次、相同坐标三行、基线/HEAD SHA、
   实际改动（含越界披露）、真实命令与结果逐项对照、未验证项/阻塞、自审。
+- 报告**一次性完整写入**（或先写临时文件再原子移动进 `report/`）；写后原地再改会触发
+  `mutated_without_version_bump`。更正用新 R 轮或新 v 文件名，不覆盖活跃文件。
 - 执行者本地提交并自审后报告、停写；内容修订使用新 v，返工使用新 R。
   多任务叠加时先读取并调度：同基线且边界、依赖、验收兼容可组成执行批次，其余进入 TODO；
   不同基线不得自行换基。取消通知优先，停止新操作、保留现场并交取消回执。

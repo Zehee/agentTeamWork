@@ -237,7 +237,7 @@ export function aggregateRoadmap({ roadmap, scopes }) {
     const machineLabel = scope.machine?.id ?? null;
     for (const chain of scope.chains) {
       const entry = taskEntryOf(chain);
-      if (!entry) continue; // 只有报告的链：chain-status 已判异常，无需重复
+      if (!entry) continue; // 只有报告的链：活跃链已由 chain-status 判异常；纯归档的孤儿报告链不参与聚合
       const file = entryPath(scope, entry);
       const text = readFileText(file);
       if (text === null) {

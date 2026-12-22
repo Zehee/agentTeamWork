@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/badge/license-MIT-6366F1.svg?style=flat)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%E2%89%A518-22D3EE.svg?style=flat&logo=nodedotjs&logoColor=white)](#quick-start)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-FBBF24.svg?style=flat)](#features)
-[![Tests](https://img.shields.io/badge/tests-291%20passed-22C55E.svg?style=flat)](#verification)
+[![Tests](https://img.shields.io/badge/tests-315%20passed-22C55E.svg?style=flat)](#verification)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-8E9BD0.svg?style=flat)](#)
 [![Tag](https://img.shields.io/github/v/tag/Zehee/agentTeamWork?label=tag&color=6366F1&style=flat)](https://github.com/Zehee/agentTeamWork/tags)
 
@@ -45,7 +45,7 @@ agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报
 
 **适合你，如果：** 你有多个 Agent 会话、多台机器要并行改同一个仓库；你要每一次派单、每一份报告、每一条命令证据都留在 Git 里可审计；你不接受「Agent 说它做完了」这种自述。
 
-> 从一个真实电商中台项目的多 Agent 协作实践中提炼而来。全部机制经 **291 项端到端测试**实测：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次、同名工作树，预期全部被显式拒绝。
+> 从一个真实电商中台项目的多 Agent 协作实践中提炼而来。全部机制经 **315 项端到端测试**实测：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次、同名工作树，预期全部被显式拒绝。
 
 <a id="features"></a>
 
@@ -70,7 +70,7 @@ agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报
 </tr>
 <tr>
 <td>⚙️ <b>零依赖开箱即用</b><br>仅 Node ≥ 18 内置模块 + git；<code>init</code> 一条命令接入目标仓库，框架整体随仓分发、仓内自洽。</td>
-<td>🧪 <b>测试即契约</b><br>291 项端到端测试：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次，预期全部显式拒绝。</td>
+<td>🧪 <b>测试即契约</b><br>315 项端到端测试：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次，预期全部显式拒绝。</td>
 </tr>
 </table>
 
@@ -141,14 +141,24 @@ node <框架路径>/scripts/init.mjs --yes \
 
 </details>
 
-之后（每台参与机器在其工作树根）：
+之后（**在主仓根**执行；脚本一律用主仓绝对路径，避免跑成执行树里的副本）：
 
 ```bash
-node scripts/agentTeamWork/scripts/mailbox-watch.mjs ensure   # 主脑/执行者各自幂等布防，事件退出自动继任
-node scripts/agentTeamWork/scripts/mailbox-watch.mjs wait --after-sequence 0   # 受跟踪后台任务：新通知落盘即退出
-node scripts/agentTeamWork/scripts/mailbox-watch.mjs ack --notification <id>   # 接住整批后确认（不表示实施完成）
-node scripts/agentTeamWork/scripts/identity.mjs init --agent <花名>   # 跨机器布局声明「这棵树是谁」
+# 执行者：显式身份与状态目录（<主仓>/<config.stateDir>/mailbox-watch，默认 scripts/.run/mailbox-watch）
+node <主仓>/scripts/agentTeamWork/scripts/mailbox-watch.mjs ensure --mode task --agent <花名> --state-dir <主仓>/scripts/.run/mailbox-watch
+node <主仓>/scripts/agentTeamWork/scripts/mailbox-watch.mjs wait --mode task --agent <花名> --state-dir <主仓>/scripts/.run/mailbox-watch --after-sequence 0
+node <主仓>/scripts/agentTeamWork/scripts/mailbox-watch.mjs ack --mode task --agent <花名> --state-dir <主仓>/scripts/.run/mailbox-watch --notification <id>
+# 主脑：身份只能由主树/身份文件解析，不传 --agent
+node <主仓>/scripts/agentTeamWork/scripts/mailbox-watch.mjs ensure --mode report --state-dir <主仓>/scripts/.run/mailbox-watch
 ```
+
+跨机器布局时，**在各自执行树根**声明身份（切勿在主仓根执行，否则主树会被声明成执行者，主脑 `--mode report` 会报 `WATCH_BAD_ARGS`）：
+
+```bash
+node <主仓>/scripts/agentTeamWork/scripts/identity.mjs init --agent <花名>
+```
+
+<sub>`wait` 必须作为当前会话的受跟踪后台任务运行（游离进程不会唤醒会话）；`wait` 可能以非零退出并把 `watch_error=...` 写到 stderr，停止时以 exit 0 返回 `{"status":"stopped"}`——先看退出码与 stdout 是否为通知格式再处理。</sub>
 
 ### 真实终端长这样
 
@@ -173,7 +183,7 @@ $ node scripts/agentTeamWork/scripts/mailbox-watch.mjs ack --mode task --agent n
 {"status":"acknowledged","notificationId":"nf-70613be…","file":"…/task-neko.acks/nf-70613be….json"}
 ```
 
-<sub>上为临时仓实跑输出：一条待实施、一条待复审、一条取消待确认的链同时在途。路径与通知 ID 已缩写，`run` 省略了 `--interval-ms` / `--no-auto-rearm` 等演示用参数。</sub>
+<sub>上为临时仓实跑输出：一条待实施、一条待复审、一条取消待确认的链同时在途。路径与通知 ID 已缩写；为简洁省略了 `--state-dir <主仓>/scripts/.run/mailbox-watch`（默认值即此）、脚本路径前缀 `<主仓>/scripts/agentTeamWork/scripts/`，以及 `run` 的 `--interval-ms` / `--no-auto-rearm` 等演示用参数——实际调用请按上面的规范显式传入。</sub>
 
 机间委派：独立目录 **`delegations/`**（init 自动建，含 `archive/`），委派单命名
 `delegation-<taskname>-<委派方机器id>@<承接方机器id>.md`，模板见
@@ -267,14 +277,14 @@ node scripts/gate-lock.mjs status               # 只读查看脱敏后的锁记
 |---|---|---|
 | `smoke.mjs` | 248 | 身份 / 监控 / 锁 / 换基 / 链状态 / init / roadmap / fail-closed |
 | `lifecycle.test.mjs` | 13 | 版本更新 / 追加 / 取消 / 归档 / 快照 / ack / 自动继任 / 异步收信 |
-| `watcher-review.test.mjs` | 18 | 通知可见性 / 迁移 / ack 竞态 / 多异常 / 扫描竞态 / stop |
-| `integration-review.test.mjs` | 12 | roadmap / init / chain / 换基 / 配置 / 文档集成回归 |
+| `watcher-review.test.mjs` | 33 | 通知可见性 / 迁移 / ack 竞态 / 多异常 / 扫描竞态 / stop / outbox 清理与升级遗留 |
+| `integration-review.test.mjs` | 21 | roadmap / init / chain / 换基 / 配置 / 文档集成回归 / 发布一致性 |
 
 ```bash
 node scripts/test/smoke.mjs              # 248 例端到端冒烟
 node --test scripts/test/lifecycle.test.mjs        # 13 例生命周期
-node --test scripts/test/watcher-review.test.mjs   # 18 例 watcher 审查回归
-node --test scripts/test/integration-review.test.mjs   # 12 例集成审查回归
+node --test scripts/test/watcher-review.test.mjs   # 33 例 watcher 审查回归
+node --test scripts/test/integration-review.test.mjs   # 21 例集成审查回归
 ```
 
 临时仓真跑（不是 mock），含故障注入：破坏身份、删锁文件、伪造轮次、同名工作树等，

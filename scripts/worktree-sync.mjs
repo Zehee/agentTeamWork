@@ -116,7 +116,7 @@ function flagEntry(args, name) {
 
 function localMailboxState(mainRoot, config, machine) {
   if (!machine) {
-    return { dir: null, problems: [], abnormalChains: [], abnormal: false, chains: [] };
+    return { dir: null, problems: [], abnormalChains: [], abnormal: false, chains: [], archiveWarnings: [] };
   }
   const scopeDir = path.join(mainRoot, mailboxScopeDir(config, machine));
   const collected = collectChains(scopeDir, config, machine);
@@ -136,6 +136,7 @@ function localMailboxState(mainRoot, config, machine) {
     abnormalChains,
     abnormal: problems.length > 0,
     chains: collected.chains,
+    archiveWarnings: collected.archiveWarnings ?? [],
   };
 }
 
@@ -241,6 +242,7 @@ export async function worktreeStatus(options = {}) {
       problems: localMailbox.problems,
       abnormalChains: localMailbox.abnormalChains,
       abnormal: localMailbox.abnormal,
+      archiveWarnings: localMailbox.archiveWarnings ?? [],
     },
     worktrees: rows.map((row) => ({
       ...row,

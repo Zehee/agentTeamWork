@@ -18,6 +18,10 @@
 //   - 同版本重复、R/v 缺号、report 无对应任务版本、角色地址不符、
 //     取消与报告竞争等一律显式推导，异常非零退出。
 //     同轮任务书与报告同在活跃区 = 待复审（正常形态，不是冲突）。
+//   - 只有「至少涉及一个活跃条目」的不一致才致命（errors → 异常）；
+//     纯归档来源的历史不一致降级为 archiveNotes，以 CHAIN_ARCHIVE_INCONSISTENT
+//     审计提示透出，不阻断换基与门禁（含 --strict）。归档区无法解析的文件以
+//     CHAIN_ARCHIVE_UNPARSED_FILE 审计提示透出。
 //
 // 用法：
 //   node chain-status.mjs [--config <path>] [--mailbox-root <dir>] [--json]
@@ -58,6 +62,7 @@ function listFiles(dir, active = false) {
 export function collectChains(mailboxRoot, config, machine = null) {
   const coordinator = coordinatorOf(config, machine).id;
   const problems = [];
+  const archiveWarnings = [];
   const chains = new Map();
   if (!fs.existsSync(mailboxRoot)) {
     return {
@@ -65,21 +70,31 @@ export function collectChains(mailboxRoot, config, machine = null) {
       chains: [],
       problems: [{ code: 'CHAIN_MAILBOX_MISSING', detail: `信箱域目录不存在：${mailboxRoot}（未初始化或目录被移动）` }],
       warnings: [],
+      archiveWarnings: [],
     };
   }
 
   const ingest = (kind, area, name) => {
+    const label = `${kind}/${name}`;
+    // 活跃区无法解析 = 致命问题；归档区无法解析 = 仅审计提示（不阻断、不计入 --strict）
+    const reject = (detail) => {
+      if (area === 'active') {
+        if (!problems.some((problem) => problem.detail.startsWith(label))) {
+          problems.push({ code: 'CHAIN_UNPARSED_FILE', detail });
+        }
+      } else if (!archiveWarnings.some((warning) => warning.detail.startsWith(label))) {
+        archiveWarnings.push({ code: 'CHAIN_ARCHIVE_UNPARSED_FILE', base: null, detail: `${detail}（归档区，仅审计）` });
+      }
+    };
     let entry;
     try {
       entry = parseMailboxFilename(name, config, machine);
     } catch (error) {
       entry = null;
-      if (area === 'active') problems.push({ code: 'CHAIN_UNPARSED_FILE', detail: `${kind}/${name}: ${error.message}` });
+      reject(`${label}: ${error.message}`);
     }
     if (!entry || entry.kind !== kind) {
-      if (area === 'active' && !problems.some((problem) => problem.detail.startsWith(`${kind}/${name}`))) {
-        problems.push({ code: 'CHAIN_UNPARSED_FILE', detail: `${kind}/${name} 不符合信箱命名，未被任何链收录` });
-      }
+      reject(`${label} 不符合信箱命名，未被任何链收录`);
       return;
     }
     if (!chains.has(entry.base)) chains.set(entry.base, { base: entry.base, entries: [] });
@@ -95,15 +110,28 @@ export function collectChains(mailboxRoot, config, machine = null) {
 
   const results = [];
   for (const chain of chains.values()) {
-    results.push({ ...deriveChain(chain, coordinator), entries: chain.entries });
+    const derived = deriveChain(chain, coordinator);
+    results.push({ ...derived, entries: chain.entries });
+    if (derived.archiveNotes?.length > 0) {
+      const pureArchived = !chain.entries.some((entry) => entry.area === 'active');
+      archiveWarnings.push({
+        code: 'CHAIN_ARCHIVE_INCONSISTENT',
+        base: derived.base,
+        detail: `${derived.base}${pureArchived ? '（纯归档链）' : '（活跃链的归档历史）'}存在历史不一致，不影响当前调度与门禁：${derived.archiveNotes.join('；')}`,
+      });
+    }
   }
   results.sort((a, b) => a.base.localeCompare(b.base));
-  return { chains: results, problems, warnings: [] };
+  return { chains: results, problems, warnings: [], archiveWarnings };
 }
 
 function deriveChain(chain, coordinator) {
-  const errors = [];
+  const errors = [];        // 致命：至少涉及一个活跃条目
+  const archiveNotes = [];  // 非致命：只涉及归档条目（历史不一致，仅审计）
   const { base, entries } = chain;
+  const isActive = (entry) => entry.area === 'active';
+  const anyActive = entries.some(isActive);
+  const record = (involvesActive, message) => ((anyActive && involvesActive) ? errors : archiveNotes).push(message);
   const tasks = entries.filter((entry) => entry.kind === 'task').sort(compareTaskVersions);
   const reports = entries.filter((entry) => entry.kind === 'report').sort(compareTaskVersions);
   const sameVersion = (left, right) => left.round === right.round
@@ -112,34 +140,44 @@ function deriveChain(chain, coordinator) {
   for (const report of reports) {
     const task = tasks.find((item) => sameVersion(item, report));
     if (!task) {
-      errors.push(`report ${report.name} 没有对应版本的任务书`);
+      record(isActive(report), `report ${report.name} 没有对应版本的任务书`);
     } else if (task.to !== report.from) {
-      errors.push(`report ${report.name} 的发送方 ${report.from} 与任务执行者 ${task.to} 不一致`);
+      record(isActive(report) || isActive(task),
+        `report ${report.name} 的发送方 ${report.from} 与任务执行者 ${task.to} 不一致`);
     }
   }
   const byKey = new Map();
   for (const entry of entries) {
     const key = `${entry.kind}:${entry.round}:${entry.revision}:${entry.lifecycle}`;
-    if (byKey.has(key)) errors.push(`任务版本重复：${byKey.get(key).name} 与 ${entry.name}`);
+    if (byKey.has(key)) {
+      const other = byKey.get(key);
+      record(isActive(entry) || isActive(other), `任务版本重复：${other.name} 与 ${entry.name}`);
+    }
     byKey.set(key, entry);
-    for (const problem of entry.roleProblems ?? []) errors.push(`${entry.name}: ${problem}`);
+    for (const problem of entry.roleProblems ?? []) record(isActive(entry), `${entry.name}: ${problem}`);
   }
 
   const currentTask = tasks.at(-1) ?? null;
   const maxTaskRound = currentTask?.round ?? null;
   if (!currentTask) {
-    errors.push('链内没有任何任务书');
+    record(anyActive, '链内没有任何任务书');
   } else {
+    // 轮次缺号分级：只有「链内确有归档任务书、且缺口低于链内最小轮次」的历史前置缺口才仅审计；
+    // 其余缺口（纯活跃链的任意缺口、归档与活跃之间的编号跳跃）一律致命。逐轮全报，不掩盖。
+    const archivedTaskCount = tasks.filter((entry) => !isActive(entry)).length;
+    const minAnyRound = Math.min(...tasks.map((entry) => entry.round));
     for (let round = 0; round <= maxTaskRound; round += 1) {
       const roundTasks = tasks.filter((entry) => entry.round === round);
       if (roundTasks.length === 0) {
-        errors.push(`任务书轮次缺号：缺第 ${round} 轮（最高第 ${maxTaskRound} 轮）`);
-        break;
+        const preHistory = archivedTaskCount > 0 && round < minAnyRound;
+        record(!preHistory, `任务书轮次缺号：缺第 ${round} 轮（最高第 ${maxTaskRound} 轮）`);
+        continue;
       }
       const maxRevision = Math.max(...roundTasks.map((entry) => entry.revision));
+      const roundHasActive = roundTasks.some(isActive);
       for (let revision = 0; revision <= maxRevision; revision += 1) {
         if (!roundTasks.some((entry) => entry.revision === revision)) {
-          errors.push(`任务书修订缺号：R${round} 缺 v${revision}`);
+          record(roundHasActive, `任务书修订缺号：R${round} 缺 v${revision}`);
           break;
         }
       }
@@ -149,12 +187,13 @@ function deriveChain(chain, coordinator) {
       const baseTask = tasks.find((entry) => entry.round === task.round
         && entry.revision === task.revision && entry.lifecycle === 'active');
       if (!baseTask) {
-        errors.push(`取消任务书 ${task.name} 缺少同版本基础任务书（R${task.round}v${task.revision}，活跃或归档均可）`);
+        record(isActive(task),
+          `取消任务书 ${task.name} 缺少同版本基础任务书（R${task.round}v${task.revision}，活跃或归档均可）`);
       }
     }
   }
 
-  const active = entries.filter((entry) => entry.area === 'active');
+  const active = entries.filter(isActive);
   const activeTask = currentTask?.area === 'active' ? currentTask : null;
   const currentReports = currentTask
     ? reports.filter((entry) => entry.round === currentTask.round && entry.revision === currentTask.revision)
@@ -172,38 +211,39 @@ function deriveChain(chain, coordinator) {
     currentRevision: currentTask?.revision ?? null,
     version: currentTask ? taskVersionLabel(currentTask) : null,
   };
-  if (errors.length > 0) return { ...result, status: '异常', errors };
+  const withNotes = (value) => (archiveNotes.length > 0 ? { ...value, archiveNotes } : value);
+  if (errors.length > 0) return withNotes({ ...result, status: '异常', errors });
   if (active.length === 0) {
-    return {
+    return withNotes({
       ...result,
       status: currentTask?.lifecycle === 'cancel_requested' ? '已取消' : '归档完成',
-    };
+    });
   }
   if (activeTask?.lifecycle === 'cancel_requested') {
     if (activeOrdinaryReport) {
-      return { ...result, status: '取消与报告竞争', assignee: activeOrdinaryReport.from };
+      return withNotes({ ...result, status: '取消与报告竞争', assignee: activeOrdinaryReport.from });
     }
-    if (activeReport) return { ...result, status: '已取消', assignee: activeReport.from };
-    return { ...result, status: '取消待确认', assignee: activeTask.to };
+    if (activeReport) return withNotes({ ...result, status: '已取消', assignee: activeReport.from });
+    return withNotes({ ...result, status: '取消待确认', assignee: activeTask.to });
   }
   if (!activeTask && currentTask) {
-    return {
+    return withNotes({
       ...result,
       status: '异常',
       errors: [`当前版本 ${taskVersionLabel(currentTask)} 已归档，但活跃区残留旧版本文件：${active.map((entry) => entry.name).join('、')}`],
-    };
+    });
   }
-  if (activeReport) return { ...result, status: '待复审', assignee: activeReport.from };
-  if (staleReport) return { ...result, status: '待复审·版本落后', assignee: staleReport.from };
+  if (activeReport) return withNotes({ ...result, status: '待复审', assignee: activeReport.from });
+  if (staleReport) return withNotes({ ...result, status: '待复审·版本落后', assignee: staleReport.from });
   if (activeTask) {
     const hadEarlierReport = reports.some((entry) => entry.round < activeTask.round);
-    return {
+    return withNotes({
       ...result,
       status: activeTask.round > 0 && hadEarlierReport ? '返工中' : '待实施',
       assignee: activeTask.to,
-    };
+    });
   }
-  return { ...result, status: '异常', errors: ['活跃区只有非当前版本残留文件'] };
+  return withNotes({ ...result, status: '异常', errors: ['活跃区只有非当前版本残留文件'] });
 }
 
 function formatScope(result, showMachine) {
@@ -211,13 +251,17 @@ function formatScope(result, showMachine) {
   if (showMachine) lines.push(`[${result.machine ?? '本机'}]`);
   for (const chain of result.chains) {
     const assignee = chain.assignee ? ` → ${chain.assignee}` : '';
-    lines.push(`${chain.status.padEnd(4, '　')} ${chain.base}（${chain.version ?? `R${chain.currentRound}`}）${assignee}`);
+    const version = chain.version ?? (chain.currentRound === null ? '无任务书' : `R${chain.currentRound}`);
+    lines.push(`${chain.status.padEnd(4, '　')} ${chain.base}（${version}）${assignee}`);
     for (const error of chain.errors ?? []) lines.push(`    ! ${error}`);
   }
   for (const problem of result.problems) {
     lines.push(`! ${problem.code}: ${problem.detail}`);
   }
   for (const warning of result.warnings ?? []) {
+    lines.push(`~ ${warning.code}: ${warning.detail}`);
+  }
+  for (const warning of result.archiveWarnings ?? []) {
     lines.push(`~ ${warning.code}: ${warning.detail}`);
   }
   if (result.chains.length === 0) lines.push('（信箱为空）');
@@ -293,6 +337,7 @@ async function main() {
     let found = false;
     for (const scope of scopes) {
       scope.chains = scope.chains.filter((chain) => chain.base === only);
+      scope.archiveWarnings = (scope.archiveWarnings ?? []).filter((warning) => warning.base === only);
       if (scope.chains.length > 0) found = true;
     }
     if (!found) fail('CHAIN_NOT_FOUND', `没有链：${only}`);

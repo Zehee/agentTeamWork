@@ -72,7 +72,7 @@ function dedupe(items) {
   return result;
 }
 
-function collectScopes({ config, mainRoot, args, localMachine, problems, warnings }) {
+function collectScopes({ config, mainRoot, args, localMachine, problems, warnings, archiveWarnings }) {
   const resolved = resolveMailboxScopes(config, {
     mainRoot,
     mailboxRoot: arg(args, 'mailbox-root'),
@@ -91,6 +91,7 @@ function collectScopes({ config, mainRoot, args, localMachine, problems, warning
       }
     }
     warnings.push(...(collected.warnings ?? []));
+    archiveWarnings.push(...(collected.archiveWarnings ?? []));
     for (const chain of collected.chains) {
       // 链级异常（报告无任务书/轮次缺号等）必须透出：未映射到事项的异常链不得被漏掉
       if (chain.status === '异常') {
@@ -129,8 +130,9 @@ async function main() {
   const roadmap = parseRoadmap(stripBom(text));
   const problems = [...roadmap.problems];
   const warnings = [];
+  const archiveWarnings = [];
   const localMachine = machineForHost(config);
-  const scopes = collectScopes({ config, mainRoot, args, localMachine, problems, warnings });
+  const scopes = collectScopes({ config, mainRoot, args, localMachine, problems, warnings, archiveWarnings });
   const aggregated = aggregateRoadmap({ roadmap, scopes });
   problems.push(...aggregated.problems);
   warnings.push(...aggregated.warnings);
@@ -146,6 +148,7 @@ async function main() {
 
   const finalProblems = dedupe(problems);
   const finalWarnings = dedupe(warnings);
+  const finalArchiveWarnings = dedupe(archiveWarnings);
   const failed = finalProblems.length > 0
     || aggregated.items.some((item) => item.execution === '异常')
     || (strict && finalWarnings.length > 0);
@@ -160,6 +163,7 @@ async function main() {
       itemCount: aggregated.items.length,
       problems: finalProblems,
       warnings: finalWarnings,
+      archiveWarnings: finalArchiveWarnings,
     }, null, 2));
   } else {
     for (const item of aggregated.items) {
@@ -167,7 +171,12 @@ async function main() {
     }
     for (const problem of finalProblems) console.log(`! ${problem.code}: ${problem.detail}`);
     for (const warning of finalWarnings) console.log(`~ ${warning.code}: ${warning.detail}`);
-    if (finalProblems.length === 0 && finalWarnings.length === 0) console.log('roadmap 机检通过');
+    for (const warning of finalArchiveWarnings) console.log(`~ ${warning.code}: ${warning.detail}`);
+    if (finalProblems.length === 0 && finalWarnings.length === 0) {
+      console.log(finalArchiveWarnings.length > 0
+        ? `roadmap 机检通过（另有 ${finalArchiveWarnings.length} 条归档审计提示，不计入失败）`
+        : 'roadmap 机检通过');
+    }
   }
   return failed ? 1 : 0;
 }
