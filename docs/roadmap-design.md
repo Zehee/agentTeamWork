@@ -57,6 +57,8 @@
 - 里程碑小节必须位于某个大事项小节之下；独立任务集内的事项 `initiative`/`milestone`
   记为空、`standalone=true`。
 - 文件按 UTF-8 读取，容忍 BOM 与 CRLF（与 R8 全仓口径一致）。
+- Markdown 四空格缩进代码块中的示例不是真实事项；无归属事项且缩进 ≥4 的“待澄清”示例行忽略。
+  真实待澄清子行从模板启用后缩进两格，并紧跟有效事项。
 
 ## 2. 坐标三行（任务书 / 报告）
 
@@ -126,6 +128,7 @@ node check-roadmap.mjs [--config <path>] [--mailbox-root <dir>] [--machine <id>]
 | 11 | 链全归档但事项仍开放 | `ROADMAP_ARCHIVED_BUT_OPEN` | warning（`--strict` 升 error） |
 | 12 | 链级异常（报告无任务书/轮次缺号等，含未映射链） | `CHAIN_ABNORMAL` | error |
 | 13 | 任务书不可读（无法核对坐标） | `ROADMAP_TASKBOOK_UNREADABLE` | error |
+| 14 | 事项执行异常（含取消与报告竞争） | `ROADMAP_EXECUTION_ABNORMAL` | error |
 | — | 信箱层问题（chain-status 同源） | `CHAIN_*` | 原级别透传 |
 
 退出码：0 = 无 error（warning 允许）；1 = 存在 error（或 `--strict` 下存在 warning）。

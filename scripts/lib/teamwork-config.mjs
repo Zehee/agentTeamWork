@@ -32,10 +32,8 @@
 //                收信失败记警告并继续用本地快照扫描，不杀死 watcher
 //   dependencyHooks / verifyLinks  见 worktree-sync.mjs 头部说明
 //   roadmap      可选路线治理模块（docs/roadmap.md）：缺省 null = 不启用。
-//                启用时为对象 { file, milestonesDir }：file = 唯一活路线图
-//               （只记待完成目标，任务状态由信箱与归档推导）；
-//                milestonesDir = 当前任务图目录（<initiative>/<milestone>.md）。
-//                两者均为仓内相对路径；任务书/报告的路线坐标三行不受启用与否影响。
+//                designDir 相对主仓根或为绝对路径；file / milestonesDir 相对 designDir，
+//                且不得逃逸设计目录。任务书/报告的路线坐标三行不受启用与否影响。
 //
 // 本机身份声明：每台机器在各自工作树根放 .teamwork-identity.json（不入仓，
 // identity.mjs 生成）：{ "agent": "<花名>" }。身份解析顺序见 mailbox-watch.mjs。
@@ -52,6 +50,12 @@ export const IDENTITY_FILENAME = '.teamwork-identity.json';
 export const AGENT_ID_RE = /^[a-z0-9][a-z0-9-]*$/;
 export const MACHINE_ID_RE = AGENT_ID_RE;
 export const ROLES = Object.freeze(['coordinator', 'executor', 'subagent']);
+
+/** Windows 的机器名大小写不敏感：host 判重/匹配统一走归一化键。 */
+export function hostKey(value) {
+  const text = String(value ?? '');
+  return process.platform === 'win32' ? text.toLowerCase() : text;
+}
 
 export const DEFAULT_CONFIG = Object.freeze({
   mailboxDir: 'agentTeamWork',
@@ -82,6 +86,14 @@ function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+function assertKnownNestedKeys(raw, allowedKeys, label) {
+  const known = new Set(['$comment', ...allowedKeys]);
+  const unknown = Object.keys(raw).filter((key) => !known.has(key));
+  if (unknown.length > 0) {
+    throw new TeamworkConfigError(`${label} 含未知字段：${unknown.join(', ')}`);
+  }
+}
+
 /** 去除 UTF-8 BOM：Windows 编辑器「UTF-8 with BOM」保存的 JSON 不该被当作损坏（R8 P1）。 */
 export function stripBom(text) {
   return typeof text === 'string' && text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text;
@@ -89,6 +101,7 @@ export function stripBom(text) {
 
 function validateAgent(raw, where) {
   if (!isPlainObject(raw)) throw new TeamworkConfigError(`${where} 必须是对象`);
+  assertKnownNestedKeys(raw, ['id', 'role', 'worktree', 'host', 'title'], where);
   if (typeof raw.id !== 'string' || !AGENT_ID_RE.test(raw.id)) {
     throw new TeamworkConfigError(`${where}.id 必须匹配 ${AGENT_ID_RE}：${raw.id}`);
   }
@@ -98,6 +111,7 @@ function validateAgent(raw, where) {
   const agent = { id: raw.id, role: raw.role };
   if (raw.worktree !== undefined) {
     if (typeof raw.worktree !== 'string' || raw.worktree.trim() === ''
+        || raw.worktree === '.' || raw.worktree === '..'
         || raw.worktree.includes('/') || raw.worktree.includes('\\')) {
       throw new TeamworkConfigError(`${where}.worktree 必须是单层目录名：${raw.worktree}`);
     }
@@ -134,6 +148,7 @@ function validateAgents(agents, where) {
 function validateMachine(raw, index) {
   const where = `machines[${index}]`;
   if (!isPlainObject(raw)) throw new TeamworkConfigError(`${where} 必须是对象`);
+  assertKnownNestedKeys(raw, ['id', 'host', 'agents'], where);
   if (typeof raw.id !== 'string' || !MACHINE_ID_RE.test(raw.id)) {
     throw new TeamworkConfigError(`${where}.id 必须匹配 ${MACHINE_ID_RE}（作信箱子目录名）：${raw.id}`);
   }
@@ -152,8 +167,8 @@ function assertRepoRelative(value, field) {
     throw new TeamworkConfigError(`${field} 必须是仓内相对路径（正斜杠）：${value}`);
   }
   const segments = value.split('/');
-  if (segments.some((segment) => segment === '..' || segment === '')) {
-    throw new TeamworkConfigError(`${field} 不得含 '..' 或空段：${value}`);
+  if (segments.some((segment) => segment === '..' || segment === '.' || segment === '')) {
+    throw new TeamworkConfigError(`${field} 不得含 '..'、'.' 或空段：${value}`);
   }
 }
 
@@ -168,6 +183,7 @@ function validateRoadmap(raw) {
   if (!isPlainObject(raw)) {
     throw new TeamworkConfigError('roadmap 必须是对象（可选路线治理模块，见 docs/roadmap.md）');
   }
+  assertKnownNestedKeys(raw, ['designDir', 'file', 'milestonesDir'], 'roadmap');
   let designDir = '../design';
   if (raw.designDir !== undefined && raw.designDir !== null) {
     if (typeof raw.designDir !== 'string' || raw.designDir.trim() === '') {
@@ -179,11 +195,24 @@ function validateRoadmap(raw) {
   }
   assertRepoRelative(raw.file, 'roadmap.file');
   assertRepoRelative(raw.milestonesDir, 'roadmap.milestonesDir');
-  return { designDir, file: raw.file, milestonesDir: raw.milestonesDir };
+  const roadmap = { designDir, file: raw.file, milestonesDir: raw.milestonesDir };
+  Object.defineProperty(roadmap, 'designDirExplicit', {
+    value: raw.designDir !== undefined && raw.designDir !== null,
+    enumerable: false,
+  });
+  return roadmap;
 }
 
 export function validateTeamworkConfig(raw, source = '<inline>') {
   if (!isPlainObject(raw)) throw new TeamworkConfigError(`配置必须是 JSON 对象（${source}）`);
+  const knownKeys = new Set([
+    '$comment', 'mailboxDir', 'stateDir', 'agents', 'machines', 'transport',
+    'dependencyHooks', 'verifyLinks', 'roadmap',
+  ]);
+  const unknownKeys = Object.keys(raw).filter((key) => !knownKeys.has(key));
+  if (unknownKeys.length > 0) {
+    throw new TeamworkConfigError(`配置含未知字段：${unknownKeys.join(', ')}`);
+  }
   const config = { ...DEFAULT_CONFIG, ...raw };
   assertRepoRelative(config.mailboxDir, 'mailboxDir');
   assertRepoRelative(config.stateDir, 'stateDir');
@@ -200,7 +229,8 @@ export function validateTeamworkConfig(raw, source = '<inline>') {
       throw new TeamworkConfigError(`machines 存在重复 id：${machineIds.join(', ')}`);
     }
     const hosts = config.machines.map((machine) => machine.host);
-    if (new Set(hosts).size !== hosts.length) {
+    const hostKeys = hosts.map((host) => hostKey(host));
+    if (new Set(hostKeys).size !== hostKeys.length) {
       throw new TeamworkConfigError(`machines 存在重复 host：${hosts.join(', ')}`);
     }
     config.agents = null;
@@ -215,10 +245,12 @@ export function validateTeamworkConfig(raw, source = '<inline>') {
     throw new TeamworkConfigError(`agent id 全局重复：${ids.join(', ')}`);
   }
   const worktrees = allAgents.filter((agent) => agent.worktree).map((agent) => agent.worktree);
-  if (new Set(worktrees).size !== worktrees.length) {
+  const worktreeKeys = worktrees.map((item) => process.platform === 'win32' ? item.toLowerCase() : item);
+  if (new Set(worktreeKeys).size !== worktreeKeys.length) {
     throw new TeamworkConfigError(`存在重复 worktree 目录名：${worktrees.join(', ')}`);
   }
   if (!isPlainObject(config.transport)) throw new TeamworkConfigError('transport 必须是对象');
+  assertKnownNestedKeys(config.transport, ['mode', 'pullCommand', 'watchPaths', 'pullIntervalMs'], 'transport');
   if (config.transport.pullCommand !== null && config.transport.pullCommand !== undefined) {
     if (!Array.isArray(config.transport.pullCommand) || config.transport.pullCommand.length === 0
         || config.transport.pullCommand.some((item) => typeof item !== 'string')) {
@@ -249,15 +281,28 @@ export function validateTeamworkConfig(raw, source = '<inline>') {
   if (!Array.isArray(config.dependencyHooks)) throw new TeamworkConfigError('dependencyHooks 必须是数组');
   for (const [index, hook] of config.dependencyHooks.entries()) {
     if (!isPlainObject(hook) || !Array.isArray(hook.match) || hook.match.length === 0
-        || !Array.isArray(hook.command) || hook.command.length === 0) {
-      throw new TeamworkConfigError(`dependencyHooks[${index}] 需要 match[] 与 command[]`);
+        || hook.match.some((item) => typeof item !== 'string' || item === '')
+        || !Array.isArray(hook.command) || hook.command.length === 0
+        || hook.command.some((item) => typeof item !== 'string' || item === '')) {
+      throw new TeamworkConfigError(`dependencyHooks[${index}] 需要非空字符串 match[] 与 command[]`);
+    }
+    assertKnownNestedKeys(hook, ['match', 'command', 'timeoutMs', 'cwd'], `dependencyHooks[${index}]`);
+    if (hook.timeoutMs !== undefined && (!Number.isInteger(hook.timeoutMs) || hook.timeoutMs <= 0)) {
+      throw new TeamworkConfigError(`dependencyHooks[${index}].timeoutMs 必须是正整数`);
+    }
+    if (hook.cwd !== undefined) {
+      if (hook.cwd === '.') continue;
+      assertRepoRelative(hook.cwd, `dependencyHooks[${index}].cwd`);
     }
   }
   if (!Array.isArray(config.verifyLinks)) throw new TeamworkConfigError('verifyLinks 必须是数组');
   for (const [index, item] of config.verifyLinks.entries()) {
+    assertKnownNestedKeys(item, ['link', 'expected'], `verifyLinks[${index}]`);
     if (!isPlainObject(item) || typeof item.link !== 'string' || typeof item.expected !== 'string') {
       throw new TeamworkConfigError(`verifyLinks[${index}] 需要 link 与 expected 字符串`);
     }
+    assertRepoRelative(item.link, `verifyLinks[${index}].link`);
+    assertRepoRelative(item.expected, `verifyLinks[${index}].expected`);
   }
   config.roadmap = validateRoadmap(raw.roadmap);
   return config;
@@ -316,8 +361,8 @@ export function currentHost(env = {}) {
 /** 按 host 找本机所属机器域；单机 flat 恒返回隐式域；联邦未登记返回 null。 */
 export function machineForHost(config, env = {}) {
   if (!isFederated(config)) return machinesOf(config)[0];
-  const here = currentHost(env);
-  return config.machines.find((machine) => machine.host === here) ?? null;
+  const here = hostKey(currentHost(env));
+  return config.machines.find((machine) => hostKey(machine.host) === here) ?? null;
 }
 
 export function machineById(config, id) {
@@ -372,7 +417,7 @@ export function coordinatorHostViolation(config, env = {}) {
   const coordinator = coordinatorOf(config);
   if (!coordinator.host) return null;
   const here = currentHost(env);
-  if (here === coordinator.host) return null;
+  if (hostKey(here) === hostKey(coordinator.host)) return null;
   return `主脑 ${coordinator.id} 绑定机器 ${coordinator.host}，当前机器 ${here} 不得以主脑身份行动`;
 }
 

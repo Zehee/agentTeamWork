@@ -146,7 +146,9 @@ async function main() {
 
   const finalProblems = dedupe(problems);
   const finalWarnings = dedupe(warnings);
-  const failed = finalProblems.length > 0 || (strict && finalWarnings.length > 0);
+  const failed = finalProblems.length > 0
+    || aggregated.items.some((item) => item.execution === '异常')
+    || (strict && finalWarnings.length > 0);
 
   if (wantJson) {
     console.log(JSON.stringify({

@@ -23,11 +23,11 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-import { AGENT_ID_RE, MACHINE_ID_RE, loadTeamworkConfig, machineForHost, mailboxScopeDir, stripBom, validateTeamworkConfig } from './lib/teamwork-config.mjs';
+import { AGENT_ID_RE, MACHINE_ID_RE, hostKey, machineForHost, mailboxScopeDir, stripBom, validateTeamworkConfig } from './lib/teamwork-config.mjs';
 import { resolveRoadmapPaths } from './lib/roadmap.mjs';
 
 export const FRAMEWORK_NAME = 'agentTeamWork';
-export const FRAMEWORK_VERSION = '0.1.0';
+export const FRAMEWORK_VERSION = '0.2.0';
 
 const scriptsSrc = path.dirname(fileURLToPath(import.meta.url));
 const frameworkRoot = path.resolve(scriptsSrc, '..');
@@ -133,26 +133,115 @@ export function sanitizeMachineId(host) {
   return id || 'machine';
 }
 
-/** 把框架整体（scripts/docs/templates/config/README）复制进目标仓，不含 mailbox/ 骨架。 */
+const FRAMEWORK_COPY_SOURCES = Object.freeze([
+  'scripts/chain-status.mjs',
+  'scripts/check-roadmap.mjs',
+  'scripts/gate-lock.mjs',
+  'scripts/identity.mjs',
+  'scripts/init.mjs',
+  'scripts/mailbox-watch.mjs',
+  'scripts/roadmap-status.mjs',
+  'scripts/worktree-sync.mjs',
+  'scripts/lib',
+  'scripts/test',
+  'docs',
+  'templates',
+  'config',
+  'README.md',
+  'LICENSE',
+  'CHANGELOG.md',
+  '.gitignore',
+]);
+const COPY_EXCLUDED_DIRS = new Set(['.git', 'node_modules', '.run', 'tmp', 'agentTeamWork']);
+const COPY_EXCLUDED_FILES = new Set(['.teamwork-identity.json', '.DS_Store', 'Thumbs.db']);
+
+function copyPathKey(value) {
+  const resolved = path.resolve(value);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isWithin(parent, child) {
+  const rel = path.relative(copyPathKey(parent), copyPathKey(child));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function excludedCopyFile(name) {
+  if (COPY_EXCLUDED_FILES.has(name)) return true;
+  return name === '.lock' || name.endsWith('.lock') || name.includes('.lock.') || name.endsWith('.tmp');
+}
+
+function preflightCopyTarget(destDir) {
+  const sourceRoot = path.resolve(frameworkRoot);
+  const targetRoot = path.resolve(destDir);
+  if (copyPathKey(sourceRoot) === copyPathKey(targetRoot)) return;
+  if (isWithin(targetRoot, sourceRoot)) {
+    fail('INIT_COPY_CONTAINMENT',
+      `框架源目录 ${sourceRoot} 位于目标目录 ${targetRoot} 内——复制会覆盖源目录，已拒绝`);
+  }
+}
+
+function preflightRoadmapMigration(roadmap, repoRoot) {
+  if (!roadmap || roadmap.designDirExplicit) return;
+  const roadmapPaths = resolveRoadmapPaths(roadmap, repoRoot);
+  const legacyFile = path.resolve(repoRoot, roadmap.file);
+  const designPrefix = (value) => value === 'design' || value.startsWith('design/');
+  const usesRepoScheme = designPrefix(roadmap.file) || designPrefix(roadmap.milestonesDir);
+  const legacyExists = copyPathKey(legacyFile) !== copyPathKey(roadmapPaths.file) && fs.existsSync(legacyFile);
+  if (!usesRepoScheme && !legacyExists) return;
+  const resolved = `按默认 ../design 会把活路线图解析到 ${roadmapPaths.file}`
+    + (usesRepoScheme ? '（形成 design/design 嵌套）' : '');
+  fail('INIT_ROADMAP_MIGRATION',
+    `旧 roadmap 配置未显式设置 designDir：${resolved}`
+    + `${legacyExists ? `，且仓内旧路线图仍存在于 ${legacyFile}` : ''}——拒绝在错误的默认位置生成空模板。`
+    + '迁移二选一：① 把设计文档迁到项目外平级 design 并改 file/milestonesDir 为相对 designDir；'
+    + '② 保留仓内布局并显式加 "designDir": "."');
+}
+
+/** 按明确源码清单把框架复制进目标仓，不含 mailbox/ 骨架与运行态产物。 */
 function copyFramework(destDir) {
-  if (path.resolve(frameworkRoot) === path.resolve(destDir)) {
+  const sourceRoot = path.resolve(frameworkRoot);
+  const targetRoot = path.resolve(destDir);
+  if (copyPathKey(sourceRoot) === copyPathKey(targetRoot)) {
     return ['（仓内副本运行，跳过自复制）'];
   }
+  preflightCopyTarget(destDir);
   const copied = [];
-  fs.mkdirSync(destDir, { recursive: true });
-  for (const entry of fs.readdirSync(frameworkRoot, { withFileTypes: true })) {
-    if (['mailbox', 'delegations', 'node_modules'].includes(entry.name)) continue;
-    const src = path.join(frameworkRoot, entry.name);
-    const dest = path.join(destDir, entry.name);
-    if (entry.isDirectory()) {
-      fs.cpSync(src, dest, { recursive: true });
-      copied.push(`${entry.name}/`);
-    } else {
-      fs.copyFileSync(src, dest);
-      copied.push(entry.name);
+  fs.mkdirSync(targetRoot, { recursive: true });
+
+  const copyRecursive = (srcPath, destPath) => {
+    if (isWithin(targetRoot, srcPath)) return; // 目标子树可能是源目录的一部分：跳过，防递归/自覆盖
+    const info = fs.lstatSync(srcPath);
+    if (info.isDirectory()) {
+      if (COPY_EXCLUDED_DIRS.has(path.basename(srcPath))) return;
+      fs.mkdirSync(destPath, { recursive: true });
+      for (const child of fs.readdirSync(srcPath, { withFileTypes: true })) {
+        const childSrc = path.join(srcPath, child.name);
+        const childDest = path.join(destPath, child.name);
+        if (child.isDirectory()) {
+          if (COPY_EXCLUDED_DIRS.has(child.name) || excludedCopyFile(child.name)) continue;
+          copyRecursive(childSrc, childDest);
+        } else if (child.isFile()) {
+          if (excludedCopyFile(child.name)) continue;
+          copyRecursive(childSrc, childDest);
+        }
+      }
+      return;
     }
+    if (!info.isFile() || excludedCopyFile(path.basename(srcPath))) return;
+    fs.mkdirSync(path.dirname(destPath), { recursive: true });
+    fs.copyFileSync(srcPath, destPath);
+  };
+
+  for (const entryName of FRAMEWORK_COPY_SOURCES) {
+    const src = path.join(sourceRoot, entryName);
+    if (!fs.existsSync(src)) continue;
+    const isDirectory = fs.statSync(src).isDirectory();
+    const dest = path.join(targetRoot, entryName);
+    copyRecursive(src, dest);
+    copied.push(isDirectory ? `${entryName}/` : entryName);
   }
-  fs.writeFileSync(path.join(destDir, '.agentTeamWork-version'), `${FRAMEWORK_VERSION}\n`, 'utf8');
+  fs.mkdirSync(path.dirname(path.join(targetRoot, '.agentTeamWork-version')), { recursive: true });
+  fs.writeFileSync(path.join(targetRoot, '.agentTeamWork-version'), `${FRAMEWORK_VERSION}\n`, 'utf8');
   return copied;
 }
 
@@ -160,19 +249,24 @@ function agentsSection(answers, scriptRel, scopeRel, machineId, roadmap) {
   // 仓内相对路径一律正斜杠（反斜杠在 Git Bash 中会吞字符）；脚本位于 <框架根>/scripts/。
   // 曾生成 `node scripts\agentTeamWork/mailbox-watch.mjs`（路径缺 /scripts 且反斜杠），
   // AGENTS 指令全部不可执行（R11 P1）。
-  const scriptsRel = `${scriptRel.split(path.sep).join('/')}/scripts`;
+  const posix = (value) => String(value).replace(/\\/g, '/');
+  const scriptsRel = `${posix(scriptRel)}/scripts`;
   const run = (script) => `node ${scriptsRel}/${script}`;
-  const docsRel = `${scriptRel.split(path.sep).join('/')}/docs`;
+  const docsRel = `${posix(scriptRel)}/docs`;
+  const scopePosix = posix(scopeRel);
+  const modeLabel = machineId ? `机器域 ${machineId}` : '单机 flat 模式';
   const roadmapState = roadmap
     ? ((() => {
-      const unix = (value) => String(value).split(path.sep).join('/');
-      const display = (rel) => (roadmap.designDir === '.' ? rel : `${unix(roadmap.designDir)}/${rel}`);
-      return `当前已启用：设计目录 \`${unix(roadmap.designDir)}\`，活路线图 \`${display(roadmap.file)}\`，`
+      const display = (rel) => (roadmap.designDir === '.' ? posix(rel) : `${posix(roadmap.designDir)}/${posix(rel)}`);
+      return `当前已启用：设计目录 \`${posix(roadmap.designDir)}\`，活路线图 \`${display(roadmap.file)}\`，`
         + `任务图目录 \`${display(roadmap.milestonesDir)}\`。`;
     })())
     : '当前未启用；在 teamwork.config.json 增加 roadmap 块后重跑 init，即可写入实际路径。';
+  const statusHint = machineId
+    ? `（全局视图按机器域分组；--machine ${machineId} 只看本域）`
+    : '（单机 flat 全局视图）';
   return `${AGENTS_START}
-## 多 Agent 协作闭环（agentTeamWork v${FRAMEWORK_VERSION} · 机器域 ${machineId}）
+## 多 Agent 协作闭环（agentTeamWork v${FRAMEWORK_VERSION} · ${modeLabel}）
 
 > 本段由 init.mjs 生成/更新，手工改动会在重跑 init 时被覆盖；协议全文见
 > ${docsRel}/protocol.md。名册事实源 = teamwork.config.json。
@@ -180,19 +274,24 @@ function agentsSection(answers, scriptRel, scopeRel, machineId, roadmap) {
 - **${answers.coordinator} 是本机主脑**：本机全局决策、派单、集成与最终验收唯一角色，
   只能在 ${answers.host} 上行动（机器域绑定，框架强制）。执行者不得扩面、跳验收
   或以自述代替证据。
-- **文件信箱唯一承载任务/报告**：主仓 \`${scopeRel}/{task,report}/\`（含 archive/），
+- **文件信箱唯一承载任务/报告**：主仓 \`${scopePosix}/{task,report}/\`（含 archive/），
   按机器域分目录——本域调度只管本机 agent；各机信箱仍随 Git 同步，全局可读进度。
   只有主脑写 task/；执行者读主仓 task/ 中 @自己 的任务，报告写主仓 report/。
-  命名 \`task|report-<taskname>-<发送方>@<接收方>.md\`，taskname 小写字母/数字/连字符，
-  返工追加 \`R<n>\` 轮次。执行树同路径副本不作领取依据。
-- **监控布防**：主脑与执行者首次启动和会话恢复时将
-  \`${run('mailbox-watch.mjs')}\` 作为受跟踪后台任务运行，同身份仅一份；
-  正常退出唤醒后先重新布防再处理，异常退出先修复再布防。
+  命名 \`task|report-<taskname>[R<n>][-v<n>][-cancel]-<发送方>@<接收方>.md\`。
+  R 为返工轮，v 为当前轮修订；更新生成完整新 v 并归档旧版，撤回追加 -cancel。
+  报告记录实际任务版本。执行树同路径副本不作领取依据。
+- **监控布防**：主脑与执行者首次启动和会话恢复时执行
+  \`${run('mailbox-watch.mjs')} ensure\`，同身份仅一份且幂等；正常事件退出前自动创建继任者并写通知 outbox。
+  Agent 将 \`${run('mailbox-watch.mjs')} wait --after-sequence <已处理序号>\` 作为受跟踪后台任务；
+  新通知使 wait 输出并退出。收到通知后先 ensure，接住整批并保存计划/TODO，再执行
+  \`${run('mailbox-watch.mjs')} ack --notification <id>\`，随后以本次序号重新 wait。
 - **各机入场**：每个工作树根执行 \`${run('identity.mjs')} init --agent <花名>\`。
-- **任务书必录**：路线坐标、执行者、工作树、基线 SHA、任务分支、先读与事实边界、
-  目标、写入边界、实现约束、验收、交付与自审（模板 scripts/agentTeamWork/templates/）。
-- **报告必录**：相同坐标、基线/HEAD SHA、实际改动（含越界披露）、真实命令与结果
-  逐项对照、未验证项/阻塞、自审。执行者交报告后停写等复审；返工用原分支 + 新 R 轮。
+- **任务书必录**：标题、任务版本（R/v）与修订字段（替代版本、修订原因、执行影响；取消时取消原因）、
+  路线坐标、执行者、工作树、基线 SHA、任务分支、先读与事实边界、目标、写入边界、实现约束、验收、
+  交付与自审（模板 scripts/agentTeamWork/templates/）。
+- **报告必录**：实际执行的任务版本（R/v）与执行批次、相同坐标、基线/HEAD SHA、实际改动（含越界披露）、
+  真实命令与结果逐项对照、未验证项/阻塞、自审。多任务先接收调度：同基线且兼容可组成执行批次，其余进入 TODO；
+  取消优先，停止新操作、保留现场并交取消回执。
 - **路线治理（可选）**：模型与约定见 \`${docsRel}/roadmap.md\`，工具契约见
   \`${docsRel}/roadmap-design.md\`。${roadmapState}
   启用后任务坐标引用活路线图有效事项，open_questions 非空不得拆任务；验收全绿后
@@ -204,7 +303,7 @@ function agentsSection(answers, scriptRel, scopeRel, machineId, roadmap) {
   禁止裸 pull 和任务中换基；删树前四核（报告归档/git cherry 零未合入/脏树无独有/链接不串树）。
 - **门禁互斥**：门禁与针对性测试经 \`${run('gate-lock.mjs')} run -- <命令>\`，
   同机跨树一把锁，禁止并发重负载。
-- **状态查询**：\`${run('chain-status.mjs')}\`（全局视图按机器域分组；--machine ${machineId} 只看本域）。
+- **状态查询**：\`${run('chain-status.mjs')}\`${statusHint}。
 ${AGENTS_END}`;
 }
 
@@ -223,9 +322,10 @@ function upsertAgentsMd(repoRoot, section) {
   return file;
 }
 
-function ensureGitignore(repoRoot) {
+function ensureGitignore(repoRoot, stateDir = 'scripts/.run') {
   const file = path.join(repoRoot, '.gitignore');
-  const wanted = ['.teamwork-identity.json', 'scripts/.run/'];
+  const normalizedState = stateDir.replace(/\/+$/, '');
+  const wanted = ['.teamwork-identity.json', `${normalizedState}/`];
   let content = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
   const lines = content.split(/\r?\n/).map((line) => line.trim());
   const missing = wanted.filter((item) => !lines.includes(item) && !lines.includes(`/${item}`));
@@ -297,11 +397,11 @@ async function main() {
   //（chain-status / 监控 / 换基全部不可用，R9 P1）。--force 只覆盖本机段与
   // host 占用检查无关：host 是机器域解析锚，任何情况下都不得重复登记。
   let prospective = null;
+  let existing = null;
   if (!configExists) {
     prospective = buildConfig(machine);
     configAction = 'created';
   } else {
-    let existing;
     try {
       existing = JSON.parse(stripBom(fs.readFileSync(configPath, 'utf8')));
     } catch (error) {
@@ -310,7 +410,12 @@ async function main() {
     }
     if (Array.isArray(existing.machines)) {
       const index = existing.machines.findIndex((item) => item.id === machineId);
-      const hostTaken = existing.machines.findIndex((item) => item.host === answers.host && item.id !== machineId);
+      if (index >= 0 && hostKey(existing.machines[index].host) !== hostKey(answers.host)) {
+        fail('INIT_MACHINE_HOST_CONFLICT',
+          `机器段 ${machineId} 已绑定 host ${existing.machines[index].host}，与本次 host ${answers.host} 不一致——`
+          + '机器 id 命中但 host 不同必须显式迁移/改名，--force 也不能跨 host 覆盖');
+      }
+      const hostTaken = existing.machines.findIndex((item) => hostKey(item.host) === hostKey(answers.host) && item.id !== machineId);
       if (index < 0 && hostTaken >= 0) {
         fail('INIT_HOST_TAKEN',
           `host ${answers.host} 已被机器段 ${existing.machines[hostTaken].id} 占用——`
@@ -336,19 +441,25 @@ async function main() {
       configAction = 'overwritten';
     }
   }
+  let config;
   if (prospective) {
     try {
-      validateTeamworkConfig(prospective);
+      config = validateTeamworkConfig(prospective);
     } catch (error) {
       fail('INIT_CONFIG_INVALID',
         `待写入名册未通过校验，未修改任何文件：${error.message ?? error}`);
     }
-    fs.writeFileSync(configPath, `${JSON.stringify(prospective, null, 2)}\n`, 'utf8');
+  } else {
+    try {
+      config = validateTeamworkConfig(existing);
+    } catch (error) {
+      fail('INIT_CONFIG_INVALID',
+        `现有名册未通过校验，未修改任何文件：${error.message ?? error}`);
+    }
   }
 
-  // 3. 信箱骨架：落在**目标机器段**目录（不是按 host 反查——host 与本机不符时
-  //    也绝不静默退化为扁平路径，P1-4）
-  const config = loadTeamworkConfig({ mainRoot: repoRoot });
+  // 2b. 全量预检：目标机器段、roadmap 迁移与框架复制包含关系必须在任何写操作前通过，
+  //     失败时目标仓保持完全不变（不落名册、不建信箱/委派目录、不留模板）。
   const targetSection = config.machines?.find((item) => item.id === machineId)
     ?? machineForHost(config);
   if (!targetSection) {
@@ -356,6 +467,15 @@ async function main() {
       `名册中找不到机器段 ${machineId}，且本机 ${answers.host} 未在名册登记——请检查 --machine/--host 参数`);
   }
   const scopeRel = mailboxScopeDir(config, targetSection);
+  preflightRoadmapMigration(config.roadmap, repoRoot);
+  preflightCopyTarget(path.join(repoRoot, scriptRel));
+
+  if (prospective) {
+    fs.writeFileSync(configPath, `${JSON.stringify(prospective, null, 2)}\n`, 'utf8');
+  }
+
+  // 3. 信箱骨架：落在**目标机器段**目录（不是按 host 反查——host 与本机不符时
+  //    也绝不静默退化为扁平路径，P1-4）
   for (const kind of ['task', 'report']) {
     fs.mkdirSync(path.join(repoRoot, scopeRel, kind, 'archive'), { recursive: true });
     for (const keep of [
@@ -414,9 +534,9 @@ async function main() {
   const copied = copyFramework(path.join(repoRoot, scriptRel));
   const agentsFile = upsertAgentsMd(
     repoRoot,
-    agentsSection(displayAnswers, scriptRel, scopeRel, targetSection.id ?? machineId, config.roadmap),
+    agentsSection(displayAnswers, scriptRel, scopeRel, targetSection.id ?? null, config.roadmap),
   );
-  const gitignore = ensureGitignore(repoRoot);
+  const gitignore = ensureGitignore(repoRoot, config.stateDir);
 
   // 5. 自检：配置可加载、链状态可查（只查目标机器域——他机域未同步不影响本机初始化，P1-3）
   const chainArgs = [path.join(repoRoot, scriptRel, 'scripts', 'chain-status.mjs')];
@@ -444,11 +564,31 @@ async function main() {
     selfCheck,
     nextSteps: (() => {
       // 输出给人抄的命令统一正斜杠（反斜杠在 Git Bash 中会吞字符，R11 P1）
-      const scriptsRel = `${scriptRel.split(path.sep).join('/')}/scripts`;
-      const repoRel = scriptRel.split(path.sep).join('/');
+      const posix = (value) => String(value).replace(/\\/g, '/');
+      const scriptsRel = `${posix(scriptRel)}/scripts`;
+      const repoRel = posix(scriptRel);
+      const addPaths = ['teamwork.config.json', config.mailboxDir, 'delegations', repoRel, 'AGENTS.md', '.gitignore'];
+      if (roadmapScaffold) {
+        const relDesign = path.relative(repoRoot, roadmapScaffold.designRoot);
+        const designInside = relDesign === ''
+          || (!relDesign.startsWith('..') && !path.isAbsolute(relDesign));
+        if (designInside) {
+          if (relDesign === '') {
+            for (const rel of [
+              path.relative(repoRoot, path.join(roadmapScaffold.designRoot, roadmapScaffold.file)),
+              path.relative(repoRoot, path.join(roadmapScaffold.designRoot, roadmapScaffold.milestonesDir)),
+            ]) {
+              if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) addPaths.push(rel);
+            }
+          } else {
+            addPaths.push(relDesign);
+          }
+        }
+      }
+      const addList = [...new Set(addPaths.map(posix))].join(' ');
       return [
-        `提交落地：git add teamwork.config.json ${config.mailboxDir} ${repoRel} AGENTS.md .gitignore && git commit -m "chore: 接入 agentTeamWork 协作框架"`,
-        `主脑布防：node ${scriptsRel}/mailbox-watch.mjs（后台常驻，同身份仅一份）`,
+        `提交落地：git add ${addList} && git commit -m "chore: 接入 agentTeamWork 协作框架"`,
+        `主脑布防：node ${scriptsRel}/mailbox-watch.mjs ensure（幂等；事件退出自动继任）`,
         `各机入场：在每个执行树根运行 node ${scriptsRel}/identity.mjs init --agent <花名>`,
         `他机加入：在另一台机器的本仓克隆上运行 init --coordinator <他机主脑花名>（自动登记新机器段），提交推送名册`,
         `端到端自检：node ${scriptsRel}/test/smoke.mjs`,

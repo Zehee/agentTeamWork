@@ -87,19 +87,20 @@ function cmdInit(args) {
     if (violation) fail('IDENTITY_COORDINATOR_HOST_MISMATCH', violation);
   }
   const file = path.join(treeRoot, IDENTITY_FILENAME);
-  if (fs.existsSync(file)) {
+  const existed = fs.existsSync(file);
+  if (existed) {
     const existing = readLocalIdentity(treeRoot);
-    if (existing.agent === agentId) {
-      console.log(JSON.stringify({ status: 'unchanged', agent: agentId, role: record.role, file }));
-      return 0;
+    if (existing.agent !== agentId) {
+      fail('IDENTITY_CONFLICT',
+        `${file} 已声明 agent=${existing.agent}——一人一树一身份；确需换绑请先人工删除该文件再 init`);
     }
-    fail('IDENTITY_CONFLICT',
-      `${file} 已声明 agent=${existing.agent}——一人一树一身份；确需换绑请先人工删除该文件再 init`);
+  } else {
+    fs.writeFileSync(file, `${JSON.stringify({ agent: agentId }, null, 2)}\n`, 'utf8');
   }
-  fs.writeFileSync(file, `${JSON.stringify({ agent: agentId }, null, 2)}\n`, 'utf8');
   const ignored = ensureGitignore(treeRoot);
+  const status = existed ? 'unchanged' : 'initialized';
   console.log(JSON.stringify({
-    status: 'initialized',
+    status,
     agent: agentId,
     role: record.role,
     host: currentHost(),
@@ -116,7 +117,9 @@ function cmdWhoami(args) {
   const listed = git(process.cwd(), ['worktree', 'list', '--porcelain']);
   const mainLine = listed.split(/\r?\n/).find((line) => line.startsWith('worktree '));
   const mainRoot = mainLine ? path.resolve(mainLine.slice('worktree '.length)) : treeRoot;
-  const isMainTree = path.resolve(mainRoot).toLowerCase() === path.resolve(treeRoot).toLowerCase();
+  const isMainTree = process.platform === 'win32'
+    ? path.resolve(mainRoot).toLowerCase() === path.resolve(treeRoot).toLowerCase()
+    : path.resolve(mainRoot) === path.resolve(treeRoot);
   const machine = machineForHost(config);
   const coordinator = machine ? coordinatorOf(config, machine) : null;
   const result = {

@@ -2,7 +2,8 @@
 // mailbox-watch.mjs · 文件信箱监控（多 Agent 协作框架）
 //
 // 职责：常驻轮询主仓信箱目录，发现 @自己 的新任务书 / 新报告即输出事件并退出
-// （由调用方——通常是 Agent 会话的后台任务——读取事件并处理，处理后重新布防）。
+// （由调用方——通常是 Agent 会话的后台任务——读取综合事件；正常退出前自动创建继任者，
+//  Agent 收到通知后执行 ensure 幂等确认布防）。
 //
 // 机制要点：
 //   - 身份解析（先命中先赢，绝不靠自报冒充主脑）：
@@ -17,8 +18,9 @@
 //     subagent 角色用 Agent 工具通知，监控显式拒绝（WATCH_NOT_REQUIRED）。
 //   - 同身份单实例：获取覆盖整个常驻生命周期的所有权锁（wx 原子创建 + token
 //     所有权 + 陈旧 CAS 接管），重复启动显式非零退出——同身份仅一份。
-//   - at-least-once 投递：扫描不写 seen；事件成功输出后调用方必须 confirm()
-//     才落 seen。崩溃窗口宁可重投，不可丢唤醒。
+//   - at-least-once 投递：状态保存「上一份已通知快照 + 当前 pending 批次」，
+//     不保存历史 seen 名册；比较当前任务列表推断新增、追加、更新、取消与归档。
+//     综合通知成功输出后才推进快照；Agent 接住整批后 ack，未 ack 到期重投。
 //   - 文件名解析：「懒惰 taskname + 词表锚定」正则，taskname 止于第一个
 //     词表锚，多段链名与 R 轮后缀不被贪婪吞段。
 //   - 跨机器收信：仅主脑（report 模式）按 transport.pullCommand 收信，节奏由
@@ -26,10 +28,16 @@
 //     不 pull（本机域调度不依赖收信）；收信失败记警告继续扫描，不杀 watcher。
 //
 // 用法：
-//   node mailbox-watch.mjs [--config <path>] [--mode report|task] [--agent <id>]
+//   node mailbox-watch.mjs [run] [--config <path>] [--mode report|task] [--agent <id>]
 //                          [--mailbox-root <dir>] [--state-dir <dir>] [--interval-ms 15000]
+//                          [--ack-retry-ms 60000] [--json] [--auto-rearm|--no-auto-rearm]
+//   node mailbox-watch.mjs ensure|status|pending|stop [相同身份参数]
+//   node mailbox-watch.mjs wait [--after-sequence <n>] [--json] [相同身份参数]
+//   node mailbox-watch.mjs ack --notification <id> [相同身份参数]
+//   正常事件退出前默认创建继任 watcher；每代同时原子写持久通知 outbox。
+//   Agent 将 wait 作为受跟踪后台任务，下一条通知落盘时输出并退出，实现后续唤醒。
 import { randomUUID } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
@@ -44,10 +52,19 @@ import {
   machineForHost,
   mailboxScopeDir,
   readLocalIdentity,
-  stripBom,
   treeAgentMap,
 } from './lib/teamwork-config.mjs';
-import { fetchAndSync, formatSyncResult } from './lib/transport.mjs';
+import { fetchAndSyncAsync, formatSyncResult } from './lib/transport.mjs';
+import {
+  buildMailboxSnapshot,
+  consumeAcknowledgements,
+  createDelivery,
+  finalizeAcknowledgement,
+  readDeliveryState,
+  readNotificationAfter,
+  writeAcknowledgement,
+  writeDeliveryState,
+} from './lib/mailbox-snapshot.mjs';
 
 const DEFAULT_INTERVAL_MS = 15_000;
 
@@ -158,74 +175,113 @@ function statePathFor(stateDir, mode, agent) {
   return path.join(stateDir, `${mode}-${agent}.json`);
 }
 
-async function readSeen(statePath) {
-  let raw;
+export async function scanMailboxOnce({
+  mode, agent, mailboxRoot, stateDir, config, machine = undefined,
+  ackRetryMs = 60_000, now = Date.now(),
+}) {
+  const scopeMachine = machine === undefined ? machineForHost(config) : machine;
+  const statePath = statePathFor(stateDir, mode, agent);
+  const scope = JSON.stringify({
+    mode, agent, machine: scopeMachine?.id ?? null, mailboxRoot: path.resolve(mailboxRoot),
+  });
+  let state;
   try {
-    raw = await fs.readFile(statePath, 'utf8');
-  } catch (error) {
-    if (error.code === 'ENOENT') return new Set();
-    fail('WATCH_STATE_READ_FAILED', `${statePath}: ${error.message}`);
-  }
-  try {
-    const parsed = JSON.parse(stripBom(raw));
-    if (parsed?.version !== 1 || !Array.isArray(parsed.files)
-        || parsed.files.some((name) => typeof name !== 'string')) throw new Error('bad state schema');
-    return new Set(parsed.files);
+    state = await readDeliveryState(statePath);
   } catch (error) {
     fail('WATCH_STATE_CORRUPT', `${statePath}: ${error.message}`);
   }
-}
-
-async function writeSeen(statePath, seen) {
-  const temp = `${statePath}.${process.pid}.tmp`;
-  try {
-    await fs.mkdir(path.dirname(statePath), { recursive: true });
-    await fs.writeFile(temp, `${JSON.stringify({ version: 1, files: [...seen].sort() }, null, 2)}\n`, 'utf8');
-    await fs.rename(temp, statePath);
-  } catch (error) {
-    await fs.rm(temp, { force: true }).catch(() => {});
-    fail('WATCH_STATE_WRITE_FAILED', `${statePath}: ${error.message}`);
+  if (state.scope && state.scope !== scope) {
+    fail('WATCH_STATE_SCOPE_CONFLICT', `${statePath}: 状态属于另一信箱或身份；请显式备份后重建快照`);
   }
-}
-
-export async function scanMailboxOnce({ mode, agent, mailboxRoot, stateDir, config, machine = undefined }) {
-  const pattern = mailboxPattern(mode, agent, config, machine);
-  const directory = path.join(mailboxRoot, mode);
-  let entries;
-  try {
-    entries = await fs.readdir(directory, { withFileTypes: true });
-  } catch (error) {
-    fail('WATCH_MAILBOX_UNREADABLE', `${directory}: ${error.message}`);
+  let scan;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      scan = await buildMailboxSnapshot({
+        mode, agent, mailboxRoot, config, machine: scopeMachine,
+        previousSnapshot: state.notifiedSnapshot,
+        legacySeen: state.legacySeen,
+      });
+      break;
+    } catch (error) {
+      if (error.code === 'WATCH_SNAPSHOT_RETRY' && attempt < 3) {
+        await sleep(25 * (attempt + 1));
+        continue;
+      }
+      fail('WATCH_MAILBOX_UNREADABLE', `${path.join(mailboxRoot, mode)}: ${error.message}`);
+    }
   }
-  const files = entries.filter((entry) => entry.isFile())
-    .map((entry) => ({ name: entry.name, match: entry.name.match(pattern) }))
-    .filter((entry) => entry.match)
-    .map((entry) => ({ name: entry.name, taskname: entry.match[1] }))
-    .sort((a, b) => a.name.localeCompare(b.name));
-  const statePath = statePathFor(stateDir, mode, agent);
-  const seen = await readSeen(statePath);
-  const fresh = files.filter((entry) => !seen.has(entry.name));
-  if (fresh.length === 0) return null;
-  const event = { mode, agent, directory, total: files.length, fresh };
-  // at-least-once 投递：本函数**不写 seen**——调用方成功输出事件后必须 await
-  // confirm() 确认；输出前/确认后崩溃的窗口分别等于「重投」与「已消费」，
-  // 输出成功但 confirm 未落盘时下次扫描返回同一事件（重投不丢唤醒）。
-  const confirm = async () => {
-    const latest = await readSeen(statePath);
-    for (const entry of fresh) latest.add(entry.name);
-    await writeSeen(statePath, latest);
-  };
-  return { event, confirm };
+  const pendingBefore = state.pendingNotification?.id ?? null;
+  state = await consumeAcknowledgements(statePath, state);
+  const ackConsumed = pendingBefore !== null && state.pendingNotification === null;
+  const migrated = Boolean(state.legacySeen);
+  scan.statePath = statePath;
+  scan.scope = scope;
+  const delivery = createDelivery({
+    previousSnapshot: state.notifiedSnapshot,
+    scan,
+    state,
+    mode,
+    agent,
+    machine: scopeMachine,
+    now,
+    ackRetryMs,
+  });
+  if (!delivery && (ackConsumed || migrated)) {
+    state.scope = scope;
+    state.notifiedSnapshot = scan.retained;
+    state.legacySeen = null;
+    await writeDeliveryState(statePath, state);
+    await finalizeAcknowledgement(state);
+  }
+  if (delivery && ackConsumed) {
+    const confirm = delivery.confirm;
+    delivery.confirm = async (options) => {
+      const result = await confirm(options);
+      await finalizeAcknowledgement(state);
+      return result;
+    };
+  }
+  return delivery;
 }
 
 export function formatMailboxEvent(event) {
+  const events = event.events ?? [];
+  const freshEvents = event.isRetry ? events : (event.freshEvents ?? events);
+  const added = freshEvents.filter((item) => item.action === `new_${event.mode}` || item.action === `${event.mode}_appended`).length;
+  const updated = freshEvents.filter((item) => item.action === `${event.mode}_updated` || item.action === `${event.mode}_rework`).length;
+  const cancelled = freshEvents.filter((item) => item.action === 'cancel_requested').length;
   const lines = [
-    `new_${event.mode}=${event.fresh.length} total_${event.mode}=${event.total}`,
+    `notification=${event.notificationId ?? 'legacy'} sequence=${event.sequence ?? 0} agent=${event.agent} mode=${event.mode} retry=${event.isRetry === true}`,
+    `new_${event.mode}=${events.length === 0 ? event.fresh.length : added} total_${event.mode}=${event.total} updated_${event.mode}=${updated} cancelled=${cancelled} active=${event.currentAssignments?.length ?? event.total}`,
   ];
-  for (const entry of event.fresh) {
-    lines.push(`taskname=${entry.taskname}`);
-    lines.push(`${event.mode}_file=${path.join(event.directory, entry.name)}`);
+  for (const item of events) {
+    const fields = [
+      `action=${item.action}`,
+      `chain=${item.chain}`,
+      `version=${item.version ?? 'unknown'}`,
+      item.previousVersion ? `supersedes=${item.previousVersion}` : null,
+      item.baseline ? `baseline=${item.baseline}` : null,
+      item.baselineRelation && item.baselineRelation !== 'unknown' ? `baseline_relation=${item.baselineRelation}` : null,
+      item.disposition ? `disposition=${item.disposition}` : null,
+      item.changeReason ? `change=${item.changeReason}` : null,
+      item.impact ? `impact=${item.impact}` : null,
+      item.cancelReason ? `reason=${item.cancelReason}` : null,
+    ].filter(Boolean);
+    lines.push(fields.join(' '));
+    lines.push(`taskname=${item.taskname ?? item.chain}`);
+    lines.push(`${event.mode}_file=${item.file}`);
   }
+  if (events.length === 0) {
+    for (const entry of event.fresh) {
+      lines.push(`taskname=${entry.taskname}`);
+      lines.push(`${event.mode}_file=${path.join(event.directory, entry.name)}`);
+    }
+  }
+  for (const assignment of event.currentAssignments ?? []) {
+    lines.push(`current=${assignment.chain} version=${assignment.version} baseline=${assignment.baseline ?? 'unknown'} state=${assignment.state}`);
+  }
+  for (const problem of event.problems ?? []) lines.push(`warning=${problem.code}:${problem.detail}`);
+  lines.push(`next=读取当前任务列表并完成调度；接住整批后执行 mailbox-watch ack --notification ${event.notificationId}；随后 wait --after-sequence ${event.sequence ?? 0}`);
   return lines.join('\n');
 }
 
@@ -451,26 +507,136 @@ export function acquireWatchLock(stateDir, mode, agent, hooks = {}) {
  * 收信（仅主脑）：返回 true=成功。失败记警告并返回 false——调用方继续用本地
  * 快照扫描，不杀死 watcher（网络抖动/与他处 Git 操作撞锁都应下一轮自愈）。
  */
-function pullMailbox(mainRoot, pullCommand) {
+function pullMailboxAsync(mainRoot, pullCommand) {
   const [command, ...args] = pullCommand;
-  const result = spawnSync(command, args, {
-    cwd: mainRoot,
-    encoding: 'utf8',
-    windowsHide: true,
-    maxBuffer: 10 * 1024 * 1024,
-    // 自定义收信命令挂起（网络黑洞/交互式凭据提示）不得永久阻塞 watcher（R9 P2）；
-    // 超时按失败处理：记警告、用本地快照继续扫描、下轮重试。
-    timeout: 120_000,
+  const controller = new AbortController();
+  let cancelled = false;
+  const promise = new Promise((resolve) => {
+    const child = spawn(command, args, {
+      cwd: mainRoot,
+      windowsHide: true,
+      signal: controller.signal,
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    let stderr = '';
+    let timedOut = false;
+    let forceTimer = null;
+    let processError = null;
+    const clearTimers = () => {
+      clearTimeout(timer);
+      if (forceTimer) clearTimeout(forceTimer);
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGTERM');
+      forceTimer = setTimeout(() => child.kill('SIGKILL'), 1000);
+    }, 120_000);
+    child.stderr.on('data', (chunk) => { stderr = `${stderr}${chunk}`.slice(-10 * 1024 * 1024); });
+    child.on('error', (error) => {
+      processError = error;
+      clearTimers();
+      resolve({ status: cancelled ? 'cancelled' : 'failed', detail: error.message });
+    });
+    child.on('close', (code) => {
+      clearTimers();
+      if (code === 0) {
+        resolve({ status: 'up-to-date' });
+      } else if (code === null && cancelled) {
+        resolve({ status: 'cancelled' });
+      } else {
+        resolve({
+          status: 'failed',
+          detail: timedOut ? 'pull-timeout' : processError?.message ?? (stderr.trim() || `exit=${code}`),
+        });
+      }
+    });
   });
-  if (result.error || result.status !== 0) {
-    console.error(`pull_warning=${result.error?.message ?? result.stderr?.trim() ?? `exit=${result.status}`}`
-      + '（本轮用本地快照，下一轮重试）');
+  promise.cancel = () => {
+    cancelled = true;
+    controller.abort();
+  };
+  return promise;
+}
+
+function writeOutput(text) {
+  return new Promise((resolve, reject) => {
+    process.stdout.write(`${text}\n`, (error) => {
+      if (error) reject(error);
+      else resolve();
+    });
+  });
+}
+
+function stopPathFor(stateDir, mode, agent) {
+  return path.join(stateDir, `${mode}-${agent}.stop`);
+}
+
+async function stopRequested(stateDir, mode, agent) {
+  try {
+    await fs.access(stopPathFor(stateDir, mode, agent));
+    return true;
+  } catch {
     return false;
+  }
+}
+
+async function sleepUnlessStopped(ms, stateDir, mode, agent) {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (await stopRequested(stateDir, mode, agent)) return false;
+    await sleep(Math.min(250, Math.max(1, deadline - Date.now())));
   }
   return true;
 }
 
-const KNOWN_FLAGS = new Set(['--config', '--mode', '--agent', '--mailbox-root', '--state-dir', '--interval-ms']);
+function spawnWatcher(args, forceAuto = null) {
+  const clean = args.filter((item) => item !== '--auto-rearm' && item !== '--no-auto-rearm');
+  const auto = forceAuto ?? (args.includes('--auto-rearm')
+    ? true
+    : !args.includes('--no-auto-rearm') && process.env.TEAMWORK_WATCH_NO_REARM !== '1');
+  const child = spawn(process.execPath, [
+    fileURLToPath(import.meta.url), ...clean, auto ? '--auto-rearm' : '--no-auto-rearm',
+  ], {
+    cwd: process.cwd(),
+    env: { ...process.env, TEAMWORK_WATCH_SUCCESSOR: '1', TEAMWORK_WATCH_NO_REARM: auto ? '0' : '1' },
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+  });
+  child.on('error', () => {});
+  child.unref();
+  return child;
+}
+
+async function acquireForWorker(stateDir, mode, agent) {
+  if (process.env.TEAMWORK_WATCH_SUCCESSOR !== '1') return acquireWatchLock(stateDir, mode, agent);
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    try {
+      return acquireWatchLock(stateDir, mode, agent);
+    } catch (error) {
+      if (error.code !== 'WATCH_ALREADY_RUNNING' || attempt === 49) throw error;
+      await sleep(100);
+    }
+  }
+  throw new Error('unreachable');
+}
+
+function readWorkerLock(stateDir, mode, agent) {
+  const file = lockPathFor(stateDir, mode, agent);
+  try {
+    const record = JSON.parse(fsSync.readFileSync(file, 'utf8'));
+    validateLockRecord(record, file);
+    return { file, record, running: pidAlive(record.pid) };
+  } catch (error) {
+    if (error.code === 'ENOENT') return { file, record: null, running: false };
+    throw error;
+  }
+}
+
+const KNOWN_FLAGS = new Set([
+  '--config', '--mode', '--agent', '--mailbox-root', '--state-dir', '--interval-ms',
+  '--ack-retry-ms', '--notification', '--after-sequence', '--json', '--auto-rearm', '--no-auto-rearm',
+]);
 
 /** 未知参数 fail-closed：拼错的身份参数曾静默回落主树身份（与红线相悖，R8 P1）。 */
 function assertKnownFlags(args) {
@@ -483,14 +649,9 @@ function assertKnownFlags(args) {
   }
 }
 
-async function main() {
-  const args = process.argv.slice(2);
-  assertKnownFlags(args);
+async function resolveContext(args) {
   const { mainRoot, currentRoot } = locateMainRoot();
   const config = loadTeamworkConfig({ mainRoot, explicitPath: arg(args, 'config', null) });
-  // TEAMWORK_AGENT 是文档化解析链第 2 级（协议 §5）：执行者可用环境变量自报身份，
-  // 但 CLI 入口只过滤转发 AGENT_ENV——绝不把 process.env 整体透传（TEAMWORK_HOST
-  // 必须只信 OS 事实，防伪造，P0-1）。
   const agentEnv = process.env[AGENT_ENV] ? { [AGENT_ENV]: process.env[AGENT_ENV] } : {};
   const automatic = resolveWatchIdentity(mainRoot, currentRoot, config, {
     agent: arg(args, 'agent', null),
@@ -500,59 +661,290 @@ async function main() {
   const agent = arg(args, 'agent', automatic.agent);
   if (mode !== automatic.mode || agent !== automatic.agent) {
     fail('WATCH_BAD_ARGS',
-      `CLI 覆盖与已解析身份不一致（解析=${automatic.mode}/${automatic.agent}，CLI=${mode}/${agent}）——身份只能由解析链决定，禁止用参数换角色`);
+      `CLI 覆盖与已解析身份不一致（解析=${automatic.mode}/${automatic.agent}，CLI=${mode}/${agent}）`);
   }
-  // --mailbox-root X 与 chain-status 同语义：X = 信箱父目录（含 mailboxDir 层），
-  // 联邦模式自动下钻本机域 X/<machineId>；缺省 = 主仓信箱域目录
   const mailboxOverride = arg(args, 'mailbox-root', null);
   const mailboxRoot = mailboxOverride
     ? path.resolve(mailboxOverride, automatic.machine?.id ?? '')
     : path.resolve(path.join(mainRoot, mailboxScopeDir(config, automatic.machine)));
   const stateDir = path.resolve(arg(args, 'state-dir', path.join(mainRoot, config.stateDir, 'mailbox-watch')));
   const intervalMs = Number(arg(args, 'interval-ms', String(DEFAULT_INTERVAL_MS)));
-  if (!Number.isInteger(intervalMs) || intervalMs <= 0) {
-    fail('WATCH_BAD_ARGS', `--interval-ms 必须为正整数：${intervalMs}`);
+  const ackRetryMs = Number(arg(args, 'ack-retry-ms', '60000'));
+  if (!Number.isInteger(intervalMs) || intervalMs <= 0 || !Number.isInteger(ackRetryMs) || ackRetryMs <= 0) {
+    fail('WATCH_BAD_ARGS', '--interval-ms 与 --ack-retry-ms 必须为正整数');
   }
-  // 所有权覆盖整个常驻生命周期（获取在扫描循环之前；释放覆盖正常事件退出、
-  // 异常抛出与信号收尾）；重复启动在此时显式非零退出，不悄悄成为第二写者。
-  const lock = acquireWatchLock(stateDir, mode, agent);
+  if (args.includes('--auto-rearm') && args.includes('--no-auto-rearm')) {
+    fail('WATCH_BAD_ARGS', '--auto-rearm 与 --no-auto-rearm 互斥');
+  }
+  const autoRearm = args.includes('--no-auto-rearm')
+    ? false
+    : args.includes('--auto-rearm') || process.env.TEAMWORK_WATCH_NO_REARM !== '1';
+  return {
+    mainRoot, config, automatic, mode, agent, mailboxRoot, stateDir,
+    intervalMs, ackRetryMs, autoRearm, wantJson: args.includes('--json'),
+  };
+}
+
+async function main() {
+  const argv = process.argv.slice(2);
+  const commands = new Set(['run', 'ensure', 'wait', 'status', 'pending', 'ack', 'stop']);
+  const command = commands.has(argv[0]) ? argv[0] : 'run';
+  const args = command === argv[0] ? argv.slice(1) : argv;
+  assertKnownFlags(args);
+  const context = await resolveContext(args);
+  const {
+    mainRoot, config, automatic, mode, agent, mailboxRoot, stateDir,
+    intervalMs, ackRetryMs, autoRearm, wantJson,
+  } = context;
+  const statePath = statePathFor(stateDir, mode, agent);
+  const stopPath = stopPathFor(stateDir, mode, agent);
+
+  if (command === 'ack') {
+    const notificationId = arg(args, 'notification');
+    if (!notificationId || !/^nf-[a-f0-9]{20}$/.test(notificationId)) {
+      fail('WATCH_BAD_ARGS', 'ack 需要合法 --notification <id>');
+    }
+    let state;
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      try {
+        state = await readDeliveryState(statePath);
+      } catch (error) {
+        fail('WATCH_STATE_CORRUPT', `${statePath}: ${error.message}`);
+      }
+      if (state.pendingNotification?.id === notificationId) break;
+      if (attempt < 9) await sleep(50);
+    }
+    if (state.pendingNotification?.id !== notificationId) {
+      fail('WATCH_ACK_MISMATCH', `通知 ${notificationId} 不是当前 pending；当前=${state.pendingNotification?.id ?? 'none'}`);
+    }
+    try {
+      const file = await writeAcknowledgement(statePath, notificationId);
+      console.log(JSON.stringify({ status: 'acknowledged', notificationId, file }));
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      console.log(JSON.stringify({ status: 'unchanged', notificationId }));
+    }
+    return 0;
+  }
+  if (command === 'pending' || command === 'status') {
+    let state;
+    let lock;
+    try {
+      state = await readDeliveryState(statePath);
+    } catch (error) {
+      fail('WATCH_STATE_CORRUPT', `${statePath}: ${error.message}`);
+    }
+    try {
+      lock = readWorkerLock(stateDir, mode, agent);
+    } catch (error) {
+      fail('WATCH_LOCK_CORRUPT', error.message);
+    }
+    const result = command === 'pending' ? state.pendingNotification : {
+      agent,
+      mode,
+      machine: automatic.machine?.id ?? null,
+      mailboxRoot,
+      stateDir,
+      running: lock.running,
+      pid: lock.record?.pid ?? null,
+      stopRequested: await stopRequested(stateDir, mode, agent),
+      activeChains: Object.keys(state.notifiedSnapshot.chains).length,
+      pending: state.pendingNotification,
+    };
+    console.log(JSON.stringify(result ?? { status: 'empty' }, null, 2));
+    return 0;
+  }
+  if (command === 'wait') {
+    const inlineAfter = args.find((item) => item.startsWith('--after-sequence='));
+    const afterIndex = args.indexOf('--after-sequence');
+    if ((inlineAfter !== undefined && inlineAfter.slice('--after-sequence='.length) === '')
+        || (afterIndex >= 0 && (!args[afterIndex + 1] || args[afterIndex + 1].startsWith('--')))) {
+      fail('WATCH_BAD_ARGS', '--after-sequence 需要非负整数值');
+    }
+    const afterSequence = Number(arg(args, 'after-sequence', '0'));
+    if (!Number.isInteger(afterSequence) || afterSequence < 0) {
+      fail('WATCH_BAD_ARGS', '--after-sequence 必须是非负整数');
+    }
+    try {
+      await readDeliveryState(statePath);
+    } catch (error) {
+      fail('WATCH_STATE_CORRUPT', `${statePath}: ${error.message}`);
+    }
+    if (await stopRequested(stateDir, mode, agent)) {
+      console.log(JSON.stringify({ status: 'stopped', agent, mode }));
+      return 0;
+    }
+    let initialLock;
+    try {
+      initialLock = readWorkerLock(stateDir, mode, agent);
+    } catch (error) {
+      fail('WATCH_LOCK_CORRUPT', error.message);
+    }
+    if (!initialLock.running) spawnWatcher(args);
+    const startedAt = Date.now();
+    let sawRunning = false;
+    let missingSince = null;
+    let lastStateCheck = 0;
+    while (true) {
+      const notification = await readNotificationAfter(statePath, afterSequence);
+      if (notification) {
+        const output = wantJson
+          ? JSON.stringify(notification.event, null, 2)
+          : formatMailboxEvent(notification.event);
+        await writeOutput(output);
+        return 0;
+      }
+      if (await stopRequested(stateDir, mode, agent)) {
+        console.log(JSON.stringify({ status: 'stopped', agent, mode }));
+        return 0;
+      }
+      if (Date.now() - lastStateCheck >= 1000) {
+        lastStateCheck = Date.now();
+        try {
+          await readDeliveryState(statePath);
+        } catch (error) {
+          fail('WATCH_STATE_CORRUPT', `${statePath}: ${error.message}`);
+        }
+      }
+      let worker;
+      try {
+        worker = readWorkerLock(stateDir, mode, agent);
+      } catch (error) {
+        fail('WATCH_LOCK_CORRUPT', error.message);
+      }
+      if (worker.running) {
+        sawRunning = true;
+        missingSince = null;
+      } else {
+        if (sawRunning && missingSince === null) missingSince = Date.now();
+        if (sawRunning && Date.now() - missingSince > 2000) {
+          fail('WATCH_WORKER_DEAD', 'watcher 已退出且未产生新通知；请检查状态与锁');
+        }
+        if (!sawRunning && Date.now() - startedAt > 5000) {
+          fail('WATCH_WORKER_DEAD', 'watcher 未能完成启动；请检查状态与锁');
+        }
+      }
+      await sleep(100);
+    }
+  }
+  if (command === 'stop') {
+    await fs.mkdir(stateDir, { recursive: true });
+    await fs.writeFile(stopPath, `${new Date().toISOString()}\n`, 'utf8');
+    console.log(JSON.stringify({ status: 'stop_requested', agent, mode }));
+    return 0;
+  }
+  if (command === 'ensure') {
+    if (await stopRequested(stateDir, mode, agent)) {
+      const deadline = Date.now() + intervalMs + 2000;
+      while (readWorkerLock(stateDir, mode, agent).running && Date.now() < deadline) await sleep(100);
+      if (readWorkerLock(stateDir, mode, agent).running) {
+        fail('WATCH_STOP_TIMEOUT', '旧 watcher 尚未响应 stop，不能撤销停止请求');
+      }
+      await fs.rm(stopPath, { force: true });
+    }
+    let baselineState;
+    try {
+      baselineState = await readDeliveryState(statePath);
+    } catch (error) {
+      fail('WATCH_STATE_CORRUPT', `${statePath}: ${error.message}`);
+    }
+    const baselineSequence = baselineState.sequence ?? 0;
+    let before;
+    try {
+      before = readWorkerLock(stateDir, mode, agent);
+    } catch (error) {
+      fail('WATCH_LOCK_CORRUPT', error.message);
+    }
+    if (before.running) {
+      console.log(JSON.stringify({ status: 'already_running', pid: before.record.pid, agent, mode }));
+      return 0;
+    }
+    spawnWatcher(args);
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      await sleep(100);
+      const current = readWorkerLock(stateDir, mode, agent);
+      if (current.running) {
+        console.log(JSON.stringify({ status: 'started', pid: current.record.pid, agent, mode }));
+        return 0;
+      }
+      const delivered = await readNotificationAfter(statePath, baselineSequence);
+      if (delivered) {
+        console.log(JSON.stringify({ status: 'delivered', notificationId: delivered.event.notificationId }));
+        return 0;
+      }
+    }
+    fail('WATCH_ENSURE_FAILED', 'watcher 未能完成布防；请检查配置、身份、信箱与锁状态');
+  }
+  if (await stopRequested(stateDir, mode, agent)) {
+    console.log(JSON.stringify({ status: 'stopped', agent, mode }));
+    return 0;
+  }
+
+  let pullTask = null;
+  const lock = await acquireForWorker(stateDir, mode, agent);
   const releaseOnSignal = () => {
     lock.release();
     process.exit(0);
   };
   process.once('SIGINT', releaseOnSignal);
   process.once('SIGTERM', releaseOnSignal);
+  let rearmAfterRelease = false;
   try {
-    // 收信解耦：仅主脑（report 模式）收信，执行者（task 模式）从不 pull；
-    // 收信节奏 = transport.pullIntervalMs（默认 5 分钟），与扫描节奏无关；
-    // 收信失败降级为警告，继续用本地快照扫描。
     const transportMode = mode === 'report' ? config.transport.mode : null;
     const pullIntervalMs = config.transport.pullIntervalMs;
     let lastPullAt = 0;
     while (true) {
-      if (transportMode && Date.now() - lastPullAt >= pullIntervalMs) {
+      if (await stopRequested(stateDir, mode, agent)) return 0;
+      if (transportMode && !pullTask && Date.now() - lastPullAt >= pullIntervalMs) {
         lastPullAt = Date.now();
-        if (transportMode === 'custom') {
-          pullMailbox(mainRoot, config.transport.pullCommand);
-        } else {
-          // 内置轻量收信：fetch + 比对 + 按需 ff-only；无变化静默零动作
-          const result = fetchAndSync(mainRoot, { watchPaths: config.transport.watchPaths });
+        pullTask = transportMode === 'custom'
+          ? pullMailboxAsync(mainRoot, config.transport.pullCommand)
+          : fetchAndSyncAsync(mainRoot, { watchPaths: config.transport.watchPaths });
+        pullTask.then((result) => {
           const summary = formatSyncResult(result);
           if (summary) console.error(summary);
-        }
+        }).catch((error) => {
+          console.error(`pull_warning=${error.message ?? error}`);
+        }).finally(() => {
+          pullTask = null;
+        });
       }
-      const delivery = await scanMailboxOnce({ mode, agent, mailboxRoot, stateDir, config, machine: automatic.machine });
+      let delivery;
+      try {
+        delivery = await scanMailboxOnce({
+          mode, agent, mailboxRoot, stateDir, config, machine: automatic.machine, ackRetryMs,
+        });
+      } catch (error) {
+        if (!autoRearm || error.code !== 'WATCH_MAILBOX_UNREADABLE') throw error;
+        console.error(`watch_warning=${error.code}:${error.message}（稍后重试）`);
+        await sleep(Math.min(intervalMs, 1000));
+        continue;
+      }
       if (delivery) {
-        console.log(formatMailboxEvent(delivery.event));
-        // 事件已成功写入 stdout 之后才确认 seen：confirm 失败抛出 → 进程非零
-        // 退出且 seen 不落盘，下次扫描重投同一事件（宁可重投，不可丢唤醒）。
-        await delivery.confirm();
+        const output = wantJson
+          ? JSON.stringify(delivery.event, null, 2)
+          : formatMailboxEvent(delivery.event);
+        await writeOutput(output);
+        await delivery.confirm({ requireAck: true });
+        rearmAfterRelease = autoRearm && !(await stopRequested(stateDir, mode, agent));
         return 0;
       }
-      await sleep(intervalMs);
+      await sleepUnlessStopped(intervalMs, stateDir, mode, agent);
     }
   } finally {
+    const task = pullTask;
+    if (task) {
+      const settled = await Promise.race([
+        task.then(() => true).catch(() => true),
+        sleep(250).then(() => false),
+      ]);
+      if (!settled) {
+        task.cancel?.();
+        await task.catch(() => {});
+      }
+    }
     lock.release();
+    if (rearmAfterRelease && !(await stopRequested(stateDir, mode, agent))) spawnWatcher(args);
   }
 }
 

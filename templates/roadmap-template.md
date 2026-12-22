@@ -12,7 +12,7 @@
     ### 里程碑：`milestone-id` 里程碑标题
 
     - `item-id` 事项标题
-      - `待澄清：问题文本`（每条待澄清子行 = open_questions + 1；非空不得拆任务）
+      - 待澄清：问题文本（每条待澄清子行 = open_questions + 1；非空不得拆任务）
     - `another-item` 可直接拆分的事项
 
     ## 独立任务集

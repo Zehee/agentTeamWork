@@ -19,7 +19,7 @@ const HERE = os.hostname();
 
 // 环境隔离：TEAMWORK_* 是进程级注入缝，绝不能从宿主开发环境泄漏进测试子进程
 //（否则 --config/--agent/host 会被外部设置劫持，冒烟在开发机上不可复现，R9 P2）。
-const BASE_ENV = { ...process.env };
+const BASE_ENV = { ...process.env, TEAMWORK_WATCH_NO_REARM: '1' };
 for (const key of ['TEAMWORK_CONFIG', 'TEAMWORK_AGENT', 'TEAMWORK_HOST',
   'TEAMWORK_GATE_LOCK_PATH', 'TEAMWORK_GATE_LOCK_TOKEN', 'TEAMWORK_GATE_LOCK_OWNER']) {
   delete BASE_ENV[key];
@@ -208,16 +208,20 @@ console.log('== worktree-sync 阻塞与回滚 ==');
   const head = git(main, ['rev-parse', 'HEAD']);
   const mailbox = path.join(main, 'agentTeamWork');
   const held = [];
-  // 先挂起 neko 的活跃任务/报告，再逐一构造阻塞场景
+  // 先挂起 neko 的活跃任务/报告，再逐一构造阻塞场景；挂起文件移出信箱，
+  // 否则它们是活跃区未命名文件，会按新协议触发 mailbox-abnormal fail-closed
+  const holdDir = path.join(root, 'held-mailbox');
+  fs.mkdirSync(holdDir, { recursive: true });
   for (const [kind, file] of [['task', 'task-demo-boss@neko.md'], ['report', 'report-demo-neko@boss.md'], ['report', 'report-demo2-neko@boss.md']]) {
     const src = path.join(mailbox, kind, file);
     if (fs.existsSync(src)) {
-      fs.renameSync(src, `${src}.hold`);
-      held.push(`${src}.hold`);
+      const dest = path.join(holdDir, `${kind}-${file}`);
+      fs.renameSync(src, dest);
+      held.push({ src, dest });
     }
   }
   const restoreHeld = () => {
-    for (const file of held) fs.renameSync(file, file.replace(/\.hold$/, ''));
+    for (const { src, dest } of held) fs.renameSync(dest, src);
   };
   // 清出 neko 的 untracked 文件（身份文件/.gitignore），段尾恢复
   const stashDir = path.join(root, 'neko-stash');
@@ -673,11 +677,20 @@ console.log('== gate-lock 修复回归（R5 P2） ==');
     });
     try {
       let p2Locked = false;
+      let rec = null;
       for (let i = 0; i < 100; i += 1) {
-        if (fs.existsSync(p2Lock)) { p2Locked = true; break; }
+        if (fs.existsSync(p2Lock)) {
+          try {
+            const candidate = JSON.parse(fs.readFileSync(p2Lock, 'utf8'));
+            if (candidate.token && candidate.channel) {
+              rec = candidate;
+              p2Locked = true;
+              break;
+            }
+          } catch { /* 锁记录仍在写入 */ }
+        }
         await new Promise((resolve) => { setTimeout(resolve, 100); });
       }
-      const rec = p2Locked ? JSON.parse(fs.readFileSync(p2Lock, 'utf8')) : null;
       await new Promise((resolve, reject) => {
         bogusServer.once('error', reject);
         bogusServer.listen(bogusPath, resolve);
@@ -1937,7 +1950,7 @@ console.log('== 轻量收信 fetchAndSync（bare 远端实测） ==');
   scaffoldR7(aloRepo);
   fs.writeFileSync(path.join(aloRepo, 'agentTeamWork', 'task', 'task-alo-boss@neko.md'), '# t\n');
   const alo1 = run('mailbox-watch.mjs', ['--agent', 'neko', '--interval-ms', '50'], { cwd: aloRepo });
-  check('at-least-once 首次投递并落 seen', alo1.status === 0 && alo1.stdout.includes('taskname=alo')
+  check('at-least-once 首次投递并落已通知快照', alo1.status === 0 && alo1.stdout.includes('taskname=alo')
     && fs.existsSync(path.join(aloRepo, 'scripts', '.run', 'mailbox-watch', 'task-neko.json')), alo1.stdout + alo1.stderr);
   fs.rmSync(path.join(aloRepo, 'scripts', '.run', 'mailbox-watch', 'task-neko.json'));
   const alo2 = run('mailbox-watch.mjs', ['--agent', 'neko', '--interval-ms', '50'], { cwd: aloRepo });

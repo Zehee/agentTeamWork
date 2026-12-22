@@ -6,6 +6,19 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)（1.0 前为 0.x，API/协议
 不保证兼容）；版本事实源 = git tag `v<semver>`（不另设 VERSION 文件，避免漂移）。
 
+## [Unreleased]
+
+## [0.2.0] - 2026-12-22
+
+### 版本化信箱与可靠 watcher
+
+- 任务/报告支持 R 返工轮、v 内容修订与 cancel 撤回；chain-status 支持版本落后、取消竞争和取消回执。
+- watcher 以已通知快照替代永久 seen，综合返回新增、追加、更新、取消、归档与当前任务总表。
+- 新增批次 ack/pending、自动继任、幂等 ensure/status/stop；持久通知 outbox 与 wait 后台唤醒保证继任后的通知可见；收信改为异步可取消。
+- 支持同基线兼容任务组成执行批次，其他任务进入 TODO；报告仍按任务链独立验收。
+- 修复 init 复制 `.git`、路线模板待澄清、Windows worktree 冲突、自定义 stateDir 忽略、身份 gitignore 自愈及缺失信箱换基假绿。
+- 配置拒绝未知字段与路径逃逸；依赖钩子增加超时和输出上限，首次 switch 纳入回滚保护。
+
 ## [0.1.0] - 2026-12-01
 
 ### 首个开源版本
@@ -27,4 +40,6 @@
   设计文档默认外置（`roadmap.designDir`，默认 `../design`）
 - `init` 开箱即用：名册/信箱骨架/框架随仓分发/AGENTS 注入/设计目录惰性模板
 
+[Unreleased]: https://github.com/Zehee/agentTeamWork/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Zehee/agentTeamWork/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Zehee/agentTeamWork/releases/tag/v0.1.0

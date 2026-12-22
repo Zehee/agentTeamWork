@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { AGENT_ID_RE } from './teamwork-config.mjs';
+import { compareTaskVersions } from './task-protocol.mjs';
 
 export const ITEM_ID_RE = AGENT_ID_RE;
 
@@ -98,6 +99,10 @@ export function parseRoadmap(text) {
     }
     if (INITIATIVE_BROKEN.test(line)) {
       invalid(lineNo, '大事项标题缺少反引号 id（格式：## 大事项：`<id>` <标题>）');
+      standaloneSection = false;
+      currentInit = null;
+      currentMs = null;
+      lastItem = null;
       continue;
     }
     if ((match = MILESTONE_HEADING.exec(line))) {
@@ -118,6 +123,8 @@ export function parseRoadmap(text) {
     }
     if (MILESTONE_BROKEN.test(line)) {
       invalid(lineNo, '里程碑标题缺少反引号 id（格式：### 里程碑：`<id>` <标题>）');
+      currentMs = null;
+      lastItem = null;
       continue;
     }
     if (QUESTION_UNINDENTED.test(line)) {
@@ -125,6 +132,7 @@ export function parseRoadmap(text) {
       continue;
     }
     if ((match = QUESTION_LINE.exec(line))) {
+      if (!lastItem && /^ {4}/.test(line)) continue;
       if (!lastItem) {
         invalid(lineNo, '待澄清子行前没有所属事项行');
       } else {
@@ -155,7 +163,10 @@ export function parseRoadmap(text) {
       }
       items.push(item);
       lastItem = item;
+      continue;
     }
+    // 空行或普通正文会打断「事项 → 待澄清」紧邻关系
+    lastItem = null;
   }
   return { initiatives, milestones, items, problems };
 }
@@ -200,7 +211,7 @@ function readFileText(file) {
 function taskEntryOf(chain) {
   const tasks = chain.entries.filter((entry) => entry.kind === 'task');
   if (tasks.length === 0) return null;
-  return tasks.reduce((best, entry) => (entry.round > best.round ? entry : best));
+  return tasks.reduce((best, entry) => (compareTaskVersions(entry, best) > 0 ? entry : best));
 }
 
 function entryPath(scope, entry) {
@@ -262,7 +273,7 @@ export function aggregateRoadmap({ roadmap, scopes }) {
       const attributionOk = item.standalone
         ? parsed.coordinate.standalone === true
         : parsed.coordinate.initiative === item.initiative && parsed.coordinate.milestone === item.milestone;
-      if (!attributionOk) {
+      if (!attributionOk && active) {
         problems.push({
           code: 'ROADMAP_COORD_ATTRIBUTION',
           detail: `${entry.name} 的坐标归属（${parsed.coordinate.initiative}/${parsed.coordinate.milestone}）`
@@ -286,15 +297,26 @@ export function aggregateRoadmap({ roadmap, scopes }) {
     const activeChains = chains.filter((chain) => chain.active);
     let execution;
     if (item.problems) execution = '异常';
-    else if (chains.some((chain) => chain.status === '异常')) execution = '异常';
-    else if (chains.some((chain) => chain.status === '待复审')) execution = '待出口验收';
-    else if (chains.some((chain) => chain.status === '待实施' || chain.status === '返工中')) execution = '实施中';
-    else if (chains.length > 0 && chains.every((chain) => chain.status === '归档完成')) execution = '归档完成但仍开放';
+    else if (chains.some((chain) => chain.status === '异常' || chain.status === '取消与报告竞争')) execution = '异常';
+    else if (chains.some((chain) => chain.status === '待复审' || chain.status === '待复审·版本落后')) execution = '待出口验收';
+    else if (chains.some((chain) => ['待实施', '返工中', '取消待确认'].includes(chain.status))) execution = '实施中';
+    else if (chains.length > 0 && chains.every((chain) => chain.status === '已取消')) execution = '待拆任务';
+    else if (chains.length > 0 && chains.every((chain) => chain.status === '归档完成' || chain.status === '已取消')) execution = '归档完成但仍开放';
     else execution = '待拆任务';
     if (execution === '归档完成但仍开放') {
       warnings.push({
         code: 'ROADMAP_ARCHIVED_BUT_OPEN',
         detail: `${item.id} 的全部任务链已归档，但事项仍在活路线图——主脑须核对后续任务或完成出口收尾`,
+      });
+    }
+    if (execution === '异常') {
+      const abnormalChains = chains.filter((chain) =>
+        chain.status === '异常' || chain.status === '取消与报告竞争');
+      problems.push({
+        code: 'ROADMAP_EXECUTION_ABNORMAL',
+        detail: `${item.id} 执行推导为异常：${abnormalChains.length > 0
+          ? abnormalChains.map((chain) => `${chain.machine ? `[${chain.machine}] ` : ''}${chain.base}（${chain.status}）`).join('；')
+          : '事项自身存在问题'}`,
       });
     }
     if (item.openQuestions > 0 && activeChains.length > 0) {
@@ -326,11 +348,12 @@ export function aggregateRoadmap({ roadmap, scopes }) {
  */
 export function compareRoundCoordinates(scope, chain) {
   const problems = [];
-  const rounds = new Set(chain.entries.filter((entry) => entry.kind === 'task').map((entry) => entry.round));
-  for (const round of rounds) {
-    const task = chain.entries.find((entry) => entry.kind === 'task' && entry.round === round);
-    const report = chain.entries.find((entry) => entry.kind === 'report' && entry.round === round);
-    if (!task || !report) continue;
+  const tasks = chain.entries.filter((entry) => entry.kind === 'task').sort(compareTaskVersions);
+  for (const task of tasks) {
+    const report = chain.entries.find((entry) => entry.kind === 'report'
+      && entry.round === task.round && entry.revision === task.revision
+      && entry.lifecycle === task.lifecycle);
+    if (!report) continue;
     const bothArchived = task.area === 'archived' && report.area === 'archived';
     if (bothArchived) continue;
     const taskText = readFileText(entryPath(scope, task));
@@ -338,7 +361,7 @@ export function compareRoundCoordinates(scope, chain) {
     if (taskText === null || reportText === null) {
       problems.push({
         code: 'ROADMAP_TASKBOOK_UNREADABLE',
-        detail: `第 ${round} 轮任务书/报告不可读（${task.name} / ${report.name}）`,
+        detail: `R${task.round}v${task.revision} 任务书/报告不可读（${task.name} / ${report.name}）`,
       });
       continue;
     }
@@ -357,7 +380,7 @@ export function compareRoundCoordinates(scope, chain) {
     if (mismatch.length > 0) {
       problems.push({
         code: 'ROADMAP_COORD_MISMATCH',
-        detail: `${chain.base} R${round}：任务书与报告的坐标不一致（${mismatch.join(', ')}）`,
+        detail: `${chain.base} R${task.round}v${task.revision}：任务书与报告的坐标不一致（${mismatch.join(', ')}）`,
       });
     }
   }

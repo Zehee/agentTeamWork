@@ -44,7 +44,8 @@
 ## ✨ 特性一览
 
 - 🧠 **主脑收敛** —— 主树写入、任务派发、合入推送、删树收敛于唯一主脑，且主脑绑定物理机器；身份不明、锁损坏、轮次冲突一律显式红（fail-closed），不静默降级、不猜测。
-- 📮 **文件信箱派单** —— 任务/报告就是信箱里的 Markdown 文件，Git 就是传输层；单实例 watcher + at-least-once 投递，宁重投不丢唤醒。
+- 📮 **版本化文件信箱** —— 任务/报告就是信箱里的 Markdown 文件，Git 就是传输层；R 返工轮、v 内容修订、cancel 撤回，旧版归档可审计。
+- 👁️ **快照差分 watcher** —— 不维护永久 seen；一次返回新增、追加、更新、取消、归档及当前任务总表，批次 ack + at-least-once 重投，事件退出自动继任布防。
 - 🌳 **固定工作树换基** —— 执行者树固定不重建；换基前强制安全检查：活跃任务、脏树、未合入、缺失或与主树同名的树一律阻塞。
 - 🔒 **门禁互斥锁** —— 同机跨树一把锁；token + 活性通道握手，Windows / Linux / macOS 全平台统一（含 macOS 嵌套重入）。
 - 📊 **信箱即状态** —— `chain-status` 从信箱文件只读推导任务链，异常显式红；不写状态文件、不建第二事实源。
@@ -72,10 +73,11 @@
 一次任务的完整闭环：
 
 1. **主脑拆解** —— 把大任务写成任务书（含验收标准与路线坐标），投入本机信箱 `task/`。
-2. **watcher 投递** —— 各树常驻的 `mailbox-watch.mjs` 单实例监控，at-least-once 投递到执行者。
-3. **执行者实施** —— 在自己的固定工作树上干活，交回报告 + **真实命令证据**（不以自述代替证据）。
-4. **主脑复审合入** —— 看实际差异复审；通过则在 gate-lock 互斥保护下换基、合入、推送。
-5. **进度随时可查** —— `chain-status` 从信箱文件推导全局任务链；异常显式红。
+2. **watcher 综合投递** —— 快照差分识别新增、追加、更新与取消，通知写入有界 outbox；`wait` 作为受跟踪后台任务，在新通知落盘时输出并退出。
+3. **执行者接收调度** —— ensure 确认布防，被 wait 唤醒后接住整批并 ack，再以本次序号重新 wait；同基线且兼容的任务可组成执行批次，其余进入 TODO。
+4. **执行者实施** —— 在自己的固定工作树上干活，交回报告 + **真实命令证据**（不以自述代替证据）。
+5. **主脑复审合入** —— 看实际差异复审；通过则在 gate-lock 互斥保护下换基、合入、推送。
+6. **进度随时可查** —— `chain-status` 从信箱文件推导全局任务链；异常显式红。
 
 主脑如何不漏接消息？可选内置轻量收信（`transport.mode='fetch'`）：`git fetch` 只进对象库，
 比对 `HEAD..@{upstream}`，**无变化零动作不碰工作区**，有更新才 `merge --ff-only`（不可快进
@@ -95,12 +97,17 @@
 node <框架路径>/scripts/init.mjs
 
 # 或非交互一把梭
+# --coordinator        主脑花名（唯一，自动绑定当前机器）
+# --executor           本机固定树执行者（可逗号多个）
+# --remote-executor    他机无固定树执行者（状态中只读可见）
+# --remote-host        他机执行者所在机器名（有 --remote-executor 时必填）
+# --subagent           本地子代理（不配信箱）
 node <框架路径>/scripts/init.mjs --yes \
-  --coordinator akira \          # 主脑花名（唯一，自动绑定当前机器）
-  --executor neko \              # 本机固定树执行者（可逗号多个）
-  --remote-executor tora \       # 他机无固定树执行者（状态中只读可见）
-  --remote-host OTHER-MACHINE \  # 他机执行者所在机器名（必填）
-  --subagent helper-a            # 本地子代理（不配信箱）
+  --coordinator akira \
+  --executor neko \
+  --remote-executor tora \
+  --remote-host OTHER-MACHINE \
+  --subagent helper-a
 ```
 
 <details>
@@ -121,7 +128,12 @@ node <框架路径>/scripts/init.mjs --yes \
 
 ```bash
 git add -A && git commit -m "chore: 接入 agentTeamWork 协作框架"
-node scripts/agentTeamWork/scripts/mailbox-watch.mjs   # 主脑/执行者各自后台常驻
+node scripts/agentTeamWork/scripts/mailbox-watch.mjs ensure   # 主脑/执行者各自幂等布防，事件退出自动继任
+node scripts/agentTeamWork/scripts/mailbox-watch.mjs wait --after-sequence 0   # 作为受跟踪后台任务；新通知落盘即退出
+# Agent 被 wait 唤醒并接住综合通知后：
+node scripts/agentTeamWork/scripts/mailbox-watch.mjs ack --notification <id>
+# 再以本次通知序号布防下一次唤醒：
+node scripts/agentTeamWork/scripts/mailbox-watch.mjs wait --after-sequence <sequence>
 # 每台参与机器在其工作树根：
 node scripts/agentTeamWork/scripts/identity.mjs init --agent <花名>
 ```
@@ -166,7 +178,7 @@ node scripts/agentTeamWork/scripts/identity.mjs init --agent <花名>
 | 花名名册 | `lib/teamwork-config.mjs` | agent id 即花名，名册是唯一身份事实源 |
 | 主脑机器绑定 | 所有主脑入口 | 主脑只能是负责人机器上的那个 agent，强制核验 |
 | 本机身份 | `identity.mjs` | 跨机器布局用身份文件声明「这棵树是谁」 |
-| 文件信箱 | `mailbox-watch.mjs` | 任务/报告唯一载体；单实例 + 宁重投不丢唤醒 |
+| 版本化信箱 | `mailbox-watch.mjs` + `lib/task-protocol.mjs` | R/v/cancel 版本文法；快照差分 + 综合列表 + 批次 ack + 自动继任 |
 | 换基 | `worktree-sync.mjs` | 只接受 SHA；活跃任务/脏树/未合入/缺失或同名树一律阻塞 |
 | 门禁互斥 | `gate-lock.mjs` | 同机跨树一把锁；活性通道 + token 握手，全平台统一（含 macOS 嵌套重入） |
 | 状态推导 | `chain-status.mjs` | 信箱即状态；异常显式红，不猜测 |
@@ -206,7 +218,10 @@ node scripts/gate-lock.mjs status               # 只读查看脱敏后的锁记
 ## ✅ 验证
 
 ```bash
-node scripts/test/smoke.mjs   # 248 例端到端冒烟：身份/监控/锁/换基/链状态/init/roadmap 配置/fail-closed 故障注入
+node scripts/test/smoke.mjs              # 248 例端到端冒烟：身份/监控/锁/换基/链状态/init/roadmap/fail-closed
+node --test scripts/test/lifecycle.test.mjs        # 版本更新/追加/取消/归档/快照/ack/自动继任/异步收信
+node --test scripts/test/watcher-review.test.mjs   # 通知可见性/迁移/ack 竞态/多异常/扫描竞态/stop
+node --test scripts/test/integration-review.test.mjs   # roadmap/init/chain/换基/配置/文档集成回归
 ```
 
 临时仓真跑（不是 mock），含故障注入：破坏身份、删锁文件、伪造轮次、同名工作树等，

@@ -9,7 +9,7 @@
 //
 // 失败（无 upstream、网络失败、非快进）一律返回结构化结果，不抛异常——
 // 调用方（mailbox-watch 主脑收信）降级为警告继续扫描。
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 // 网络黑洞/凭据提示导致的 git 挂起不得让常驻 watcher 永久阻塞（R9 P2）：
 // 超时即杀进程并走既有失败降级路径（记警告、下轮重试）。
@@ -22,6 +22,7 @@ function git(cwd, args) {
     windowsHide: true,
     maxBuffer: 10 * 1024 * 1024,
     timeout: GIT_TIMEOUT_MS,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
   });
   return {
     ok: !result.error && result.status === 0,
@@ -55,11 +56,11 @@ export function fetchAndSync(mainRoot, options = {}) {
   if (!behindRaw.ok) {
     return { status: 'failed', behind: 0, merged: false, changedFiles: [], watchedChanges: [], detail: `比对失败：${behindRaw.detail}` };
   }
-  const behind = Number(behindRaw.stdout);
-  if (!Number.isInteger(behind) || behind < 0) {
+  if (!/^\d+$/.test(behindRaw.stdout)) {
     // 计数输出异常（空/非数字）不得当作「有更新」盲目合并——显式失败下一轮重试
     return { status: 'failed', behind: 0, merged: false, changedFiles: [], watchedChanges: [], detail: `比对输出异常：${behindRaw.stdout}` };
   }
+  const behind = Number(behindRaw.stdout);
   if (behind === 0) {
     return { status: 'up-to-date', behind, merged: false, changedFiles: [], watchedChanges: [] };
   }
@@ -84,9 +85,98 @@ export function fetchAndSync(mainRoot, options = {}) {
   return { status: 'updated', behind, merged: true, changedFiles, watchedChanges };
 }
 
+function gitAsync(cwd, args, signal) {
+  return new Promise((resolve) => {
+    const child = spawn('git', args, {
+      cwd,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      windowsHide: true,
+      signal,
+    });
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let forceTimer = null;
+    const clearTimers = () => {
+      clearTimeout(timer);
+      if (forceTimer) clearTimeout(forceTimer);
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGTERM');
+      forceTimer = setTimeout(() => child.kill('SIGKILL'), 1000);
+    }, GIT_TIMEOUT_MS);
+    child.stdout.on('data', (chunk) => { stdout = `${stdout}${chunk}`.slice(0, 10 * 1024 * 1024); });
+    child.stderr.on('data', (chunk) => { stderr = `${stderr}${chunk}`.slice(-10 * 1024 * 1024); });
+    child.on('error', (error) => {
+      clearTimers();
+      resolve({ ok: false, stdout: '', detail: error.message });
+    });
+    child.on('close', (status) => {
+      clearTimers();
+      resolve({
+        ok: !timedOut && status === 0,
+        stdout: stdout.trim(),
+        detail: timedOut ? 'git-timeout' : stderr.trim() || `exit=${status}`,
+      });
+    });
+  });
+}
+
+/** 异步可取消收信；watcher 在等待网络时可继续扫描本地信箱。 */
+export function fetchAndSyncAsync(mainRoot, options = {}) {
+  const controller = new AbortController();
+  const signal = controller.signal;
+  const watchPaths = options.watchPaths ?? [];
+  const fetchArgs = options.fetchArgs ?? ['--quiet', '--no-tags'];
+  let mergeStarted = false;
+  let cancelRequested = false;
+  const promise = (async () => {
+    const failed = (detail) => ({
+      status: signal.aborted ? 'cancelled' : 'failed',
+      behind: 0, merged: false, changedFiles: [], watchedChanges: [], detail,
+    });
+    const upstream = await gitAsync(mainRoot, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'], signal);
+    if (!upstream.ok) return failed(`无 upstream：${upstream.detail}`);
+    const fetched = await gitAsync(mainRoot, ['fetch', ...fetchArgs], signal);
+    if (!fetched.ok) return failed(`fetch 失败：${fetched.detail}`);
+    const behindRaw = await gitAsync(mainRoot, ['rev-list', '--count', 'HEAD..@{upstream}'], signal);
+    if (!behindRaw.ok) return failed(`比对失败：${behindRaw.detail}`);
+    if (!/^\d+$/.test(behindRaw.stdout)) return failed(`比对输出异常：${behindRaw.stdout}`);
+    const behind = Number(behindRaw.stdout);
+    if (behind === 0) return { status: 'up-to-date', behind, merged: false, changedFiles: [], watchedChanges: [] };
+    const beforeResult = await gitAsync(mainRoot, ['rev-parse', 'HEAD'], signal);
+    if (!beforeResult.ok) return failed(`HEAD 读取失败：${beforeResult.detail}`);
+    mergeStarted = true;
+    const merged = await gitAsync(mainRoot, ['merge', '--ff-only', '@{upstream}'], signal);
+    mergeStarted = false;
+    if (cancelRequested) {
+      return { status: 'cancelled', behind, merged: true, changedFiles: [], watchedChanges: [] };
+    }
+    if (!merged.ok) {
+      if (signal.aborted) return failed(merged.detail);
+      const dirty = /local changes|overwritten by merge|untracked working tree files|would be overwritten/i.test(merged.detail);
+      return {
+        status: dirty ? 'dirty-worktree' : 'diverged', behind, merged: false,
+        changedFiles: [], watchedChanges: [], detail: merged.detail,
+      };
+    }
+    const changed = await gitAsync(mainRoot, ['diff', '--name-only', `${beforeResult.stdout}..HEAD`], signal);
+    const changedFiles = changed.ok ? changed.stdout.split(/\r?\n/).filter(Boolean) : [];
+    const watchedChanges = changedFiles.filter((file) =>
+      watchPaths.some((prefix) => file.startsWith(prefix.endsWith('/') ? prefix : `${prefix}/`) || file === prefix));
+    return { status: 'updated', behind, merged: true, changedFiles, watchedChanges };
+  })();
+  promise.cancel = () => {
+    if (mergeStarted) cancelRequested = true;
+    else controller.abort();
+  };
+  return promise;
+}
+
 /** 收信结果的一行摘要（watcher 日志用）。 */
 export function formatSyncResult(result) {
-  if (result.status === 'up-to-date') return null; // 常态静默
+  if (result.status === 'up-to-date' || result.status === 'cancelled') return null; // 常态静默
   if (result.status === 'updated') {
     const watched = result.watchedChanges.length > 0
       ? `；关注路径变更：${result.watchedChanges.join(', ')}`

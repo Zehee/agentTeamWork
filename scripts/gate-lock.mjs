@@ -55,7 +55,7 @@ import { fileURLToPath } from 'node:url';
 const ciDir = path.dirname(fileURLToPath(import.meta.url));
 const scriptRepoRoot = path.resolve(ciDir, '..');
 
-import { stripBom } from './lib/teamwork-config.mjs'; // BOM 容忍：Windows 编辑器常见保存格式（R8 P1）
+import { loadTeamworkConfig } from './lib/teamwork-config.mjs';
 
 export const LOCK_PATH_ENV = 'TEAMWORK_GATE_LOCK_PATH';
 export const LOCK_TOKEN_ENV = 'TEAMWORK_GATE_LOCK_TOKEN';
@@ -653,16 +653,18 @@ export function resolveLockPath(env = process.env) {
   }
   const mainRoot = resolveMainRepoRoot();
   let stateDir = path.join('scripts', '.run');
-  try {
-    const configPath = path.join(mainRoot, 'teamwork.config.json');
-    if (fsSync.existsSync(configPath)) {
-      const parsed = JSON.parse(stripBom(fsSync.readFileSync(configPath, 'utf8')));
-      if (typeof parsed.stateDir === 'string' && parsed.stateDir.trim() !== ''
-          && !path.isAbsolute(parsed.stateDir) && !parsed.stateDir.includes('..')) {
-        stateDir = parsed.stateDir;
-      }
+  const configPath = path.join(mainRoot, 'teamwork.config.json');
+  if (fsSync.existsSync(configPath)) {
+    try {
+      stateDir = loadTeamworkConfig({ mainRoot }).stateDir;
+    } catch (error) {
+      throw new GateLockUnavailableError(
+        path.join(mainRoot, 'scripts', '.run', 'gate.lock'),
+        'config-invalid',
+        error,
+      );
     }
-  } catch { /* 配置不可读时退回默认，不阻断锁定位 */ }
+  }
   return path.join(mainRoot, stateDir, 'gate.lock');
 }
 

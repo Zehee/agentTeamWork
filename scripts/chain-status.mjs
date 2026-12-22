@@ -11,12 +11,12 @@
 //
 // 推导规则：
 //   - 文件名：task|report-<taskname>-<发送方>@<接收方>.md；taskname 懒惰止于
-//     第一个词表锚（与 mailbox-watch 同语义）；链身份 = 去掉末尾 R<数字> 的基名，
-//     最高 R 轮为当前轮；任务移交（换执行者）不改变链身份。
+//     文件名支持 R 返工轮、v 内容修订与 cancel 生命周期；链身份 = 去掉这些后缀的基名，
+//     最高 R/v 为当前版本。任务移交（换执行者）不改变链身份。
 //   - 状态分两层：chainStatus 表达任务链推导（待派发/待实施/返工中/待复审/
 //     归档完成/异常）；活跃文件存在 ≠ 验收通过（待复审就是待复审）。
-//   - 同轮重复、活跃/归档当前轮双挂、轮次非法（缺号、report 无对应 task）、
-//     报告轮次高于任务书轮次、@非本域名册成员 一律显式异常并非零退出。
+//   - 同版本重复、R/v 缺号、report 无对应任务版本、角色地址不符、
+//     取消与报告竞争等一律显式推导，异常非零退出。
 //     同轮任务书与报告同在活跃区 = 待复审（正常形态，不是冲突）。
 //
 // 用法：
@@ -33,6 +33,12 @@ import {
   machineForHost,
 } from './lib/teamwork-config.mjs';
 import { resolveMailboxScopes } from './lib/mailbox-scopes.mjs';
+import {
+  compareTaskVersions,
+  mailboxRoleProblems,
+  parseMailboxFilename,
+  taskVersionLabel,
+} from './lib/task-protocol.mjs';
 
 function fail(code, message) {
   const error = new Error(message);
@@ -40,34 +46,16 @@ function fail(code, message) {
   throw error;
 }
 
-function escapeRegExp(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function chainNameRe(config, machine = null) {
-  const scope = machine ?? { agents: config.agents };
-  const ids = scope.agents.map((agent) => agent.id).map(escapeRegExp).join('|');
-  return new RegExp(`^(task|report)-(.+?)-(${ids})@(${ids})\\.md$`);
-}
-
-const ROUND_RE = /^(.*)R(\d+)$/;
-
-function splitRound(taskname) {
-  const match = taskname.match(ROUND_RE);
-  if (!match) return { base: taskname, round: 0 };
-  return { base: match[1], round: Number(match[2]) };
-}
-
-function listMd(dir) {
+function listFiles(dir, active = false) {
   if (!fs.existsSync(dir)) return [];
   return fs.readdirSync(dir, { withFileTypes: true })
-    .filter((entry) => entry.isFile() && entry.name.endsWith('.md'))
+    .filter((entry) => entry.isFile() && entry.name !== '.gitkeep')
+    .filter((entry) => active || entry.name.endsWith('.md'))
     .map((entry) => entry.name);
 }
 
 /** 扫描一个机器域信箱（活跃区 + 归档区），返回按链分组的分层结构。 */
 export function collectChains(mailboxRoot, config, machine = null) {
-  const re = chainNameRe(config, machine);
   const coordinator = coordinatorOf(config, machine).id;
   const problems = [];
   const chains = new Map();
@@ -81,23 +69,28 @@ export function collectChains(mailboxRoot, config, machine = null) {
   }
 
   const ingest = (kind, area, name) => {
-    const match = name.match(re);
-    if (!match) {
-      // 非信箱命名文件：活跃区出现即提示（可能是放错位置的文件），归档区放过。
-      if (area === 'active' && name !== '.gitkeep') {
+    let entry;
+    try {
+      entry = parseMailboxFilename(name, config, machine);
+    } catch (error) {
+      entry = null;
+      if (area === 'active') problems.push({ code: 'CHAIN_UNPARSED_FILE', detail: `${kind}/${name}: ${error.message}` });
+    }
+    if (!entry || entry.kind !== kind) {
+      if (area === 'active' && !problems.some((problem) => problem.detail.startsWith(`${kind}/${name}`))) {
         problems.push({ code: 'CHAIN_UNPARSED_FILE', detail: `${kind}/${name} 不符合信箱命名，未被任何链收录` });
       }
       return;
     }
-    const [, , taskname, from, to] = match;
-    const { base, round } = splitRound(taskname);
-    if (!chains.has(base)) chains.set(base, { base, entries: [] });
-    chains.get(base).entries.push({ kind, area, name, taskname, round, from, to });
+    if (!chains.has(entry.base)) chains.set(entry.base, { base: entry.base, entries: [] });
+    chains.get(entry.base).entries.push({
+      ...entry, kind, area, roleProblems: mailboxRoleProblems(entry, config, machine),
+    });
   };
 
   for (const kind of ['task', 'report']) {
-    for (const name of listMd(path.join(mailboxRoot, kind))) ingest(kind, 'active', name);
-    for (const name of listMd(path.join(mailboxRoot, kind, 'archive'))) ingest(kind, 'archived', name);
+    for (const name of listFiles(path.join(mailboxRoot, kind), true)) ingest(kind, 'active', name);
+    for (const name of listFiles(path.join(mailboxRoot, kind, 'archive'))) ingest(kind, 'archived', name);
   }
 
   const results = [];
@@ -111,99 +104,106 @@ export function collectChains(mailboxRoot, config, machine = null) {
 function deriveChain(chain, coordinator) {
   const errors = [];
   const { base, entries } = chain;
+  const tasks = entries.filter((entry) => entry.kind === 'task').sort(compareTaskVersions);
+  const reports = entries.filter((entry) => entry.kind === 'report').sort(compareTaskVersions);
+  const sameVersion = (left, right) => left.round === right.round
+    && left.revision === right.revision && left.lifecycle === right.lifecycle;
 
-  // 结构校验：report 必须有同轮 task；同轮同 kind 不得重复（含活跃+归档重复）。
-  const tasks = entries.filter((entry) => entry.kind === 'task');
-  const reports = entries.filter((entry) => entry.kind === 'report');
   for (const report of reports) {
-    if (!tasks.some((task) => task.round === report.round)) {
-      errors.push(`report ${report.name} 没有对应的第 ${report.round} 轮任务书`);
+    const task = tasks.find((item) => sameVersion(item, report));
+    if (!task) {
+      errors.push(`report ${report.name} 没有对应版本的任务书`);
+    } else if (task.to !== report.from) {
+      errors.push(`report ${report.name} 的发送方 ${report.from} 与任务执行者 ${task.to} 不一致`);
     }
   }
   const byKey = new Map();
   for (const entry of entries) {
-    const key = `${entry.kind}:${entry.round}`;
-    if (byKey.has(key)) {
-      errors.push(`第 ${entry.round} 轮 ${entry.kind} 重复：${byKey.get(key).name} 与 ${entry.name}`);
-    }
+    const key = `${entry.kind}:${entry.round}:${entry.revision}:${entry.lifecycle}`;
+    if (byKey.has(key)) errors.push(`任务版本重复：${byKey.get(key).name} 与 ${entry.name}`);
     byKey.set(key, entry);
+    for (const problem of entry.roleProblems ?? []) errors.push(`${entry.name}: ${problem}`);
   }
-  const maxTaskRound = tasks.length > 0 ? Math.max(...tasks.map((entry) => entry.round)) : null;
-  if (maxTaskRound === null) {
+
+  const currentTask = tasks.at(-1) ?? null;
+  const maxTaskRound = currentTask?.round ?? null;
+  if (!currentTask) {
     errors.push('链内没有任何任务书');
   } else {
     for (let round = 0; round <= maxTaskRound; round += 1) {
-      if (!tasks.some((entry) => entry.round === round)) {
+      const roundTasks = tasks.filter((entry) => entry.round === round);
+      if (roundTasks.length === 0) {
         errors.push(`任务书轮次缺号：缺第 ${round} 轮（最高第 ${maxTaskRound} 轮）`);
         break;
       }
+      const maxRevision = Math.max(...roundTasks.map((entry) => entry.revision));
+      for (let revision = 0; revision <= maxRevision; revision += 1) {
+        if (!roundTasks.some((entry) => entry.revision === revision)) {
+          errors.push(`任务书修订缺号：R${round} 缺 v${revision}`);
+          break;
+        }
+      }
     }
-  }
-
-  // 地址合法性：任务书只能本域主脑发出，报告只能发给本域主脑（与 mailbox-watch 同口径）
-  for (const entry of entries) {
-    if (entry.kind === 'task' && entry.from !== coordinator) {
-      errors.push(`任务书 ${entry.name} 的发送方 ${entry.from} 不是本域主脑 ${coordinator}`);
-    }
-    if (entry.kind === 'report' && entry.to !== coordinator) {
-      errors.push(`报告 ${entry.name} 的接收方 ${entry.to} 不是本域主脑 ${coordinator}`);
+    for (const task of tasks) {
+      if (task.lifecycle !== 'cancel_requested') continue;
+      const baseTask = tasks.find((entry) => entry.round === task.round
+        && entry.revision === task.revision && entry.lifecycle === 'active');
+      if (!baseTask) {
+        errors.push(`取消任务书 ${task.name} 缺少同版本基础任务书（R${task.round}v${task.revision}，活跃或归档均可）`);
+      }
     }
   }
 
   const active = entries.filter((entry) => entry.area === 'active');
-  const archived = entries.filter((entry) => entry.area === 'archived');
-  // 当前轮 = 最高任务书轮次；活跃文件只按当前轮选取（打回后旧轮文件留活跃区是
-  // 正常形态，不得让 readdir 顺序决定状态——P1-2）
-  const activeTask = maxTaskRound === null ? null
-    : active.find((entry) => entry.kind === 'task' && entry.round === maxTaskRound);
-  const activeReport = maxTaskRound === null ? null
-    : active.find((entry) => entry.kind === 'report' && entry.round === maxTaskRound);
-
-  // 同轮任务书与报告同在活跃区是正常「待复审」形态（执行者交报告后任务书
-  // 仍挂活跃区，待主脑复审合入后同批归档），不是冲突。
-  if (activeTask && activeReport && activeReport.round > activeTask.round) {
-    errors.push(`活跃报告轮次（${activeReport.round}）高于活跃任务书轮次（${activeTask.round}）——派单/归档顺序错误`);
-  }
-
-  // 当前轮 = 最高任务书轮次；当前轮文件不得同时出现在活跃区与归档区。
-  if (maxTaskRound !== null) {
-    for (const entry of active) {
-      if (entry.round === maxTaskRound
-          && archived.some((old) => old.kind === entry.kind && old.round === entry.round)) {
-        errors.push(`当前轮 ${entry.name} 同时存在于活跃区与归档区`);
-      }
-    }
-  }
-
-  if (errors.length > 0) {
-    return { base, status: '异常', coordinator, errors, currentRound: maxTaskRound };
-  }
-
-  // 状态推导（活跃区为准；全归档 = 归档完成）
+  const activeTask = currentTask?.area === 'active' ? currentTask : null;
+  const currentReports = currentTask
+    ? reports.filter((entry) => entry.round === currentTask.round && entry.revision === currentTask.revision)
+    : [];
+  const activeReport = currentReports.find((entry) => entry.area === 'active'
+    && entry.lifecycle === currentTask?.lifecycle) ?? null;
+  const activeOrdinaryReport = currentReports.find((entry) => entry.area === 'active'
+    && entry.lifecycle === 'active') ?? null;
+  const staleReport = currentTask ? active.find((entry) => entry.kind === 'report'
+    && entry.round === currentTask.round && entry.revision < currentTask.revision) : null;
+  const result = {
+    base,
+    coordinator,
+    currentRound: maxTaskRound,
+    currentRevision: currentTask?.revision ?? null,
+    version: currentTask ? taskVersionLabel(currentTask) : null,
+  };
+  if (errors.length > 0) return { ...result, status: '异常', errors };
   if (active.length === 0) {
-    return { base, status: '归档完成', coordinator, currentRound: maxTaskRound };
-  }
-  if (activeReport) {
     return {
-      base,
-      status: '待复审',
-      assignee: activeReport.from,
-      coordinator,
-      currentRound: maxTaskRound,
+      ...result,
+      status: currentTask?.lifecycle === 'cancel_requested' ? '已取消' : '归档完成',
     };
   }
+  if (activeTask?.lifecycle === 'cancel_requested') {
+    if (activeOrdinaryReport) {
+      return { ...result, status: '取消与报告竞争', assignee: activeOrdinaryReport.from };
+    }
+    if (activeReport) return { ...result, status: '已取消', assignee: activeReport.from };
+    return { ...result, status: '取消待确认', assignee: activeTask.to };
+  }
+  if (!activeTask && currentTask) {
+    return {
+      ...result,
+      status: '异常',
+      errors: [`当前版本 ${taskVersionLabel(currentTask)} 已归档，但活跃区残留旧版本文件：${active.map((entry) => entry.name).join('、')}`],
+    };
+  }
+  if (activeReport) return { ...result, status: '待复审', assignee: activeReport.from };
+  if (staleReport) return { ...result, status: '待复审·版本落后', assignee: staleReport.from };
   if (activeTask) {
-    // 有更低轮的报告（含归档）→ 本轮是返工轮
     const hadEarlierReport = reports.some((entry) => entry.round < activeTask.round);
     return {
-      base,
+      ...result,
       status: activeTask.round > 0 && hadEarlierReport ? '返工中' : '待实施',
       assignee: activeTask.to,
-      coordinator,
-      currentRound: maxTaskRound,
     };
   }
-  return { base, status: '异常', coordinator, errors: ['活跃区只有非当前轮残留文件'], currentRound: maxTaskRound };
+  return { ...result, status: '异常', errors: ['活跃区只有非当前版本残留文件'] };
 }
 
 function formatScope(result, showMachine) {
@@ -211,7 +211,7 @@ function formatScope(result, showMachine) {
   if (showMachine) lines.push(`[${result.machine ?? '本机'}]`);
   for (const chain of result.chains) {
     const assignee = chain.assignee ? ` → ${chain.assignee}` : '';
-    lines.push(`${chain.status.padEnd(4, '　')} ${chain.base}（R${chain.currentRound}）${assignee}`);
+    lines.push(`${chain.status.padEnd(4, '　')} ${chain.base}（${chain.version ?? `R${chain.currentRound}`}）${assignee}`);
     for (const error of chain.errors ?? []) lines.push(`    ! ${error}`);
   }
   for (const problem of result.problems) {

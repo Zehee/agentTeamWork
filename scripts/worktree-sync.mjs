@@ -10,7 +10,8 @@
 //
 // 安全红线（与协作协议同源）：
 //   - --to 只接受 7–40 位提交 SHA，不接受浮动分支名；禁止裸 pull、禁止任务中换基。
-//   - 有活跃任务/报告、脏树、未合入提交（git cherry）一律 blocked，不强行换基。
+//   - 有活跃任务/报告、本地信箱存在活跃异常文件或链异常、脏树、未合入提交
+//     （git cherry）一律 blocked，不强行换基（任务/链推导复用 chain-status 统一口径）。
 //   - 已注册但目录缺失（git 标记 prunable）或目录名等于主仓名的执行树：status 显式
 //     标记 missing / conflictsMain，sync 一律 blocked——绝不把主树当执行树换基。
 //   - 只声明了 worktree 且 host 匹配本机（或未声明 host）的执行者可被本机 sync；
@@ -30,15 +31,17 @@
 //                   换基后校验软链真实指向树内目标（防串树），缺省不校验
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { appendFile, lstat, mkdir, readdir, realpath, stat } from 'node:fs/promises';
+import { appendFile, lstat, mkdir, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { collectChains } from './chain-status.mjs';
 import { acquireGateLock, releaseGateLock, resolveLockPath } from './gate-lock.mjs';
 import {
   coordinatorHostViolation,
   coordinatorOf,
   currentHost,
+  hostKey,
   loadTeamworkConfig,
   machineForHost,
   mailboxScopeDir,
@@ -63,6 +66,7 @@ function git(cwd, args) {
     encoding: 'utf8',
     windowsHide: true,
     maxBuffer: 10 * 1024 * 1024,
+    timeout: 120_000,
   });
   if (result.error || result.status !== 0) {
     const detail = result.error?.message ?? result.stderr?.trim() ?? `exit=${result.status}`;
@@ -83,17 +87,6 @@ function listWorktrees(cwd) {
     }
     return entry;
   });
-}
-
-async function namesIn(dir) {
-  try {
-    return (await readdir(dir, { withFileTypes: true }))
-      .filter((entry) => entry.isFile())
-      .map((entry) => entry.name);
-  } catch (error) {
-    if (error.code === 'ENOENT') return [];
-    throw error;
-  }
 }
 
 function escapeRegExp(value) {
@@ -121,18 +114,41 @@ function flagEntry(args, name) {
   return index >= 0 ? { index, inline: false } : null;
 }
 
-async function mailboxFor(mainRoot, config, alias, machine = null) {
+function localMailboxState(mainRoot, config, machine) {
+  if (!machine) {
+    return { dir: null, problems: [], abnormalChains: [], abnormal: false, chains: [] };
+  }
   const scopeDir = path.join(mainRoot, mailboxScopeDir(config, machine));
-  const [tasks, reports] = await Promise.all([
-    namesIn(path.join(scopeDir, 'task')),
-    namesIn(path.join(scopeDir, 'report')),
-  ]);
-  const coordinator = escapeRegExp(coordinatorOf(config, machine).id);
-  const taskSuffix = `@${alias}.md`;
-  const reportPattern = new RegExp(`^report-.*-${escapeRegExp(alias)}@${coordinator}\\.md$`);
+  const collected = collectChains(scopeDir, config, machine);
+  const abnormalChains = collected.chains
+    .filter((chain) => chain.status === '异常')
+    .map((chain) => ({ base: chain.base, errors: chain.errors ?? [] }));
+  const problems = [
+    ...collected.problems,
+    ...abnormalChains.map((chain) => ({
+      code: 'CHAIN_ABNORMAL',
+      detail: `${chain.base}：${chain.errors.join('；')}`,
+    })),
+  ];
   return {
-    activeTasks: tasks.filter((name) => name.startsWith('task-') && name.endsWith(taskSuffix)),
-    activeReports: reports.filter((name) => reportPattern.test(name)),
+    dir: scopeDir,
+    problems,
+    abnormalChains,
+    abnormal: problems.length > 0,
+    chains: collected.chains,
+  };
+}
+
+function mailboxForChains(chains, alias, coordinatorId) {
+  const active = chains.flatMap((chain) => chain.entries ?? [])
+    .filter((entry) => entry.area === 'active');
+  return {
+    activeTasks: active
+      .filter((entry) => entry.kind === 'task' && entry.to === alias)
+      .map((entry) => entry.name),
+    activeReports: active
+      .filter((entry) => entry.kind === 'report' && entry.from === alias && entry.to === coordinatorId)
+      .map((entry) => entry.name),
   };
 }
 
@@ -141,13 +157,14 @@ function hostedExecutors(config, env = {}, machine = undefined) {
   const here = currentHost(env);
   const scope = machine === undefined ? machineForHost(config, env) : machine;
   if (!scope) return [];
+  const hereKey = hostKey(here);
   return scope.agents
     .filter((agent) => agent.role === 'executor'
-      && (agent.worktree || (agent.host && agent.host !== here)))
+      && (agent.worktree || (agent.host && hostKey(agent.host) !== hereKey)))
     .map((agent) => ({
       alias: agent.id,
       directory: agent.worktree ?? null,
-      remote: Boolean(agent.host && agent.host !== here),
+      remote: Boolean(agent.host && hostKey(agent.host) !== hereKey),
     }));
 }
 
@@ -160,6 +177,8 @@ export async function worktreeStatus(options = {}) {
     ?? loadTeamworkConfig({ mainRoot, explicitPath: options.explicitPath ?? null });
   const parent = path.dirname(mainRoot);
   const machine = machineForHost(config, options.env);
+  const localMailbox = localMailboxState(mainRoot, config, machine);
+  const coordinatorId = machine ? coordinatorOf(config, machine).id : null;
   const expected = hostedExecutors(config, options.env, machine).map((item) => ({
     ...item,
     path: item.directory ? path.join(parent, item.directory) : null,
@@ -170,7 +189,7 @@ export async function worktreeStatus(options = {}) {
     const found = item.path
       ? actual.find((entry) => pathKey(entry.path) === pathKey(item.path))
       : null;
-    const mailbox = await mailboxFor(mainRoot, config, item.alias, machine);
+    const mailbox = mailboxForChains(localMailbox.chains, item.alias, coordinatorId);
     // 已注册但目录被删（git worktree list 标记 prunable）：不得让只读 status 整体崩溃，
     // 显式标 missing（R9 P1）；sync 侧对该树 blocked，由人 prune/恢复。
     const missing = Boolean(found) && !existsSync(found.path);
@@ -191,6 +210,7 @@ export async function worktreeStatus(options = {}) {
       branch: found?.branch ?? null,
       detached: found?.detached ?? null,
       dirty,
+      mailboxAbnormal: localMailbox.abnormal,
       ...mailbox,
     });
   }
@@ -216,9 +236,16 @@ export async function worktreeStatus(options = {}) {
 
   return {
     mainRoot,
+    localMailbox: {
+      dir: localMailbox.dir,
+      problems: localMailbox.problems,
+      abnormalChains: localMailbox.abnormalChains,
+      abnormal: localMailbox.abnormal,
+    },
     worktrees: rows.map((row) => ({
       ...row,
       syncEligible: row.registered && !row.remote && !row.missing && !row.conflictsMain
+        && !localMailbox.abnormal
         && row.dirty.length === 0
         && row.activeTasks.length === 0 && row.activeReports.length === 0,
     })),
@@ -261,11 +288,16 @@ function runCommand(command, args, options = {}) {
       env: options.env,
       shell: false,
       windowsHide: true,
+      timeout: options.timeoutMs ?? 300_000,
+      killSignal: 'SIGTERM',
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let output = '';
-    child.stdout.on('data', (chunk) => { output += chunk; });
-    child.stderr.on('data', (chunk) => { output += chunk; });
+    const append = (chunk) => {
+      output = `${output}${chunk}`.slice(-65_536);
+    };
+    child.stdout.on('data', append);
+    child.stderr.on('data', append);
     child.once('error', reject);
     child.once('close', (code) => {
       if (code === 0) resolve({ output });
@@ -296,7 +328,9 @@ async function runDependencyHooks(tree, triggered, options) {
     const args = hook.command.slice(1).map((item) => (item === '$venvPython' ? venvPython : item));
     const command = hook.command[0] === '$venvPython' ? venvPython : hook.command[0];
     const cwd = path.join(tree, hook.cwd ?? '.');
-    await runner(command, args, { cwd, env: { ...process.env, CI: 'true' } });
+    await runner(command, args, {
+      cwd, env: { ...process.env, CI: 'true' }, timeoutMs: hook.timeoutMs,
+    });
     actions.push(`${hook.command.join(' ')}（cwd=${hook.cwd ?? '.'}，命中 ${hook.hits.join(', ')}）`);
   }
   return actions;
@@ -384,6 +418,14 @@ export async function syncWorktree(alias, target, options = {}) {
       });
       return outcome;
     }
+    if (snapshot.localMailbox?.abnormal) {
+      outcome = blocked(alias, to, 'mailbox-abnormal', {
+        detail: '本地信箱存在活跃异常文件或链异常，fail-closed 禁止换基',
+        problems: snapshot.localMailbox.problems,
+        abnormalChains: snapshot.localMailbox.abnormalChains,
+      });
+      return outcome;
+    }
     if (tree.activeTasks.length > 0 || tree.activeReports.length > 0) {
       outcome = blocked(alias, to, 'active-task-or-report', {
         activeTasks: tree.activeTasks,
@@ -404,8 +446,8 @@ export async function syncWorktree(alias, target, options = {}) {
 
     const changed = git(tree.path, ['diff', '--name-only', from, to]).split(/\r?\n/).filter(Boolean);
     const triggered = matchDependencyHooks(changed, config.dependencyHooks);
-    git(tree.path, ['switch', '--detach', to]);
     try {
+      git(tree.path, ['switch', '--detach', to]);
       const dependencyActions = await runDependencyHooks(tree.path, triggered, options);
       const after = git(tree.path, ['rev-parse', 'HEAD']);
       if (after !== to) throw new Error(`换基后 HEAD=${after}，目标=${to}`);
@@ -447,6 +489,8 @@ export async function syncWorktree(alias, target, options = {}) {
       if (mainRoot && outcome && config) {
         await record(mainRoot, config, { ...outcome, recordedAt: new Date().toISOString() });
       }
+    } catch (error) {
+      console.warn(`[worktree-sync] 审计日志写入失败：${error.message ?? error}`);
     } finally {
       if (handle?.owned) await releaseGateLock(handle);
     }
@@ -455,6 +499,25 @@ export async function syncWorktree(alias, target, options = {}) {
 
 export async function syncAllIdle(target, options = {}) {
   const snapshot = await worktreeStatus(options);
+  if (snapshot.localMailbox?.abnormal) {
+    return {
+      target,
+      status: 'blocked',
+      reason: 'mailbox-abnormal',
+      problems: snapshot.localMailbox.problems,
+      abnormalChains: snapshot.localMailbox.abnormalChains,
+      results: snapshot.worktrees
+        .filter((tree) => tree.alias !== null)
+        .map((tree) => ({
+          alias: tree.alias,
+          target,
+          status: 'blocked',
+          reason: 'mailbox-abnormal',
+          syncEligible: false,
+          mailboxAbnormal: true,
+        })),
+    };
+  }
   const results = [];
   for (const tree of snapshot.worktrees) {
     if (tree.alias === null) continue;
@@ -513,7 +576,8 @@ async function main() {
     const result = allIdle ? await syncAllIdle(target, options) : await syncWorktree(alias, target, options);
     console.log(JSON.stringify(result, null, 2));
     const values = allIdle ? result.results : [result];
-    return values.every((item) => ['synced', 'unchanged', 'skipped'].includes(item.status)) ? 0 : 1;
+    const topBlocked = ['blocked', 'failed'].includes(result.status);
+    return !topBlocked && values.every((item) => ['synced', 'unchanged', 'skipped'].includes(item.status)) ? 0 : 1;
   }
   throw new Error('用法：worktree-sync.mjs status | sync <执行者|--all-idle> --to <提交SHA> [--config <path>]');
 }
