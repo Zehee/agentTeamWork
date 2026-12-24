@@ -561,7 +561,8 @@
     var lastFact = 0;
     var itemKey = String(it.id || it.title || '');
     var chainsExpanded = S.expandedRoadmapChains.has(itemKey);
-    var shownChains = chainsExpanded ? cs.length : Math.min(cs.length, 3);
+    var EXPAND_CAP = 20;
+    var shownChains = chainsExpanded ? Math.min(cs.length, EXPAND_CAP) : Math.min(cs.length, 3);
     for (var i = 0; i < cs.length; i++) {
       var c = cs[i];
       var key = (c.machine ? c.machine : '_local') + ':' + c.base;
@@ -576,6 +577,11 @@
         chip.addEventListener('click', function () { focusChain(base); });
       })(c.base);
       chainBox.appendChild(chip);
+    }
+    if (chainsExpanded && cs.length > EXPAND_CAP) {
+      var rest = ce('span', 'tag tag--mono rmchain__rest', '其余 ' + (cs.length - EXPAND_CAP) + ' 条未展开');
+      rest.title = cs.slice(EXPAND_CAP).map(function (c) { return c.base + ' · ' + c.status; }).join(' · ');
+      chainBox.appendChild(rest);
     }
     if (cs.length > 3) {
       var more = ce('button', 'tag tag--mono rmchain rmchain--more', chainsExpanded ? '收起其余链' : ('+' + (cs.length - 3) + ' 条链'));
@@ -639,7 +645,7 @@
     g.wtY = g.reportBusY + TOPO_VGAP.toWt * v;
     g.laneH = g.wtY + g.wtH + TOPO_VGAP.bottom * v;
     g.nameMax = Math.max(10, Math.floor((g.nodeW - 26) / 6.9));
-    g.roleMax = Math.max(12, Math.floor((g.nodeW - 20) / 6.5));
+    g.roleMax = Math.max(12, Math.floor((g.nodeW - 14) / 6.3));
     g.metaMax = Math.max(12, Math.floor((g.nodeW - 26) / 6.5));
     return g;
   }
@@ -1682,7 +1688,10 @@
         if (grp.row.conflictsMain) flags.push({ cls: 'tag tag--fact', text: '撞主树' });
         if (grp.row.mailboxAbnormal) flags.push({ cls: 'tag tag--fact', text: '信箱异常' });
         if (grp.row.syncEligible === false) flags.push({ cls: 'tag tag--fact', text: '不可换基' });
-        meta.appendChild(makeTag('tag tag--mono', grp.row.branch ? truncateText(String(grp.row.branch), 18) : (grp.row.detached ? 'detached' : shortHash(grp.row.head))));
+        var branchText = grp.row.branch ? truncateText(String(grp.row.branch), 18) : (grp.row.detached ? 'detached' : shortHash(grp.row.head));
+        var branchTag = makeTag('tag tag--mono', branchText);
+        branchTag.title = grp.row.branch ? String(grp.row.branch) : branchText;
+        meta.appendChild(branchTag);
         var dirtyN = safeArr(grp.row.dirty).length;
         if (dirtyN) meta.appendChild(makeTag('tag tag--mono', 'dirty ' + dirtyN));
       } else if (grp.isVoid) {
@@ -1895,10 +1904,20 @@
       pre.textContent = '未在快照中找到该文件的可读路径（state.files 无匹配条目）。';
       return;
     }
-    S.core.api.fetchFile(file.root, file.rootRelPath).then(function (text) {
+    // 活跃仓库里文件可能刚被移进 archive，快照里的路径却还是旧的：404 时回退到 archive 路径再试一次
+    var archiveVariant = function (rel) {
+      var parts = String(rel || '').split('/').filter(Boolean);
+      if (parts.length < 2 || parts.some(function (p) { return p === 'archive'; })) return null;
+      var name = parts.pop();
+      parts.push('archive');
+      parts.push(name);
+      return parts.join('/');
+    };
+    var renderInto = function (text, notice) {
       clear(body);
       var raw = String(text || '');
       var parts = splitFrontMatter(raw);
+      if (notice) body.appendChild(ce('div', 'drawer__notice', notice));
       var toggle = ce('button', 'btn btn--ghost drawer__toggle', '查看原文');
       toggle.type = 'button';
       var view = ce('div', 'drawer__view');
@@ -1920,11 +1939,21 @@
       });
       body.appendChild(toggle);
       body.appendChild(view);
-    }).catch(function (error) {
-      clear(body);
-      pre.textContent = '读取失败：' + (error && error.message ? error.message : String(error));
-      body.appendChild(pre);
-    });
+    };
+    S.core.api.fetchFile(file.root, file.rootRelPath)
+      .then(function (text) { renderInto(text, null); })
+      .catch(function (error) {
+        var alt = archiveVariant(file.rootRelPath);
+        if (!alt) throw error;
+        return S.core.api.fetchFile(file.root, alt).then(function (text) {
+          renderInto(text, '快照里的路径已失效：文件已移入归档区，这里显示的是归档副本。');
+        });
+      })
+      .catch(function (error) {
+        clear(body);
+        pre.textContent = '读取失败：' + (error && error.message ? error.message : String(error));
+        body.appendChild(pre);
+      });
   }
 
   /* 任务书 / 报告正文：front matter 单独成块，正文走与 README 同一套安全 Markdown 渲染 */
