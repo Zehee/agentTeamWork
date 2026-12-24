@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>agentTeamWork · 驾驶舱</title>
+  <meta name="color-scheme" content="dark light">
+  <link rel="stylesheet" href="cockpit.css">
+</head>
+<body>
+  <div class="app" id="app" data-state="booting">
+
+    <!-- 横幅：仅在对应状态出现 -->
+    <div class="banner banner--fixture" id="fixtureBanner" hidden>
+      <span>FIXTURE · 非实时数据</span>
+      <span class="banner__spacer"></span>
+      <span>仅用于视觉自检；请通过 launcher 打开以查看真实快照</span>
+    </div>
+    <div class="banner banner--offline" id="offlineBanner" hidden>
+      <span class="dot dot--err"></span>
+      <span id="offlineText">服务不可用</span>
+      <span class="banner__spacer"></span>
+      <span class="mono" id="offlineMeta"></span>
+      <span>只读提示：在主仓重新运行 launcher（不会自动重启）</span>
+    </div>
+    <div class="banner banner--auth" id="authBanner" hidden>
+      <span class="dot dot--warn"></span>
+      <span id="authText">需要凭据：请通过主仓 launcher 打开驾驶舱</span>
+      <span class="banner__spacer"></span>
+      <span class="mono">node scripts/cockpit.mjs --serve --open</span>
+    </div>
+
+    <header class="topbar">
+      <div class="brand">
+        <svg class="brand__mark" viewBox="0 0 32 32" aria-hidden="true">
+          <defs>
+            <linearGradient id="bm" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#6366F1"></stop>
+              <stop offset="1" stop-color="#22D3EE"></stop>
+            </linearGradient>
+          </defs>
+          <rect x="2" y="2" width="28" height="28" rx="8" fill="none" stroke="url(#bm)" stroke-width="2"></rect>
+          <circle cx="11" cy="16" r="3.2" fill="#FBBF24"></circle>
+          <circle cx="21" cy="11" r="2.6" fill="#67E8F9"></circle>
+          <circle cx="21" cy="21" r="2.6" fill="#A5B4FC"></circle>
+          <path d="M13.6 14.6 L18.8 12 M13.6 17.4 L18.8 20" stroke="#A3AFDD" stroke-width="1.4" stroke-linecap="round"></path>
+        </svg>
+        <div class="brand__text">
+          <span class="brand__name">驾驶舱</span>
+          <span class="brand__sub" id="repoLabel">—</span>
+        </div>
+      </div>
+
+      <div class="topbar__meta">
+        <div class="chip" id="frameChip" title="当前帧">
+          <span>帧</span><b id="frameId">–</b>
+          <span class="dim" id="capturedAt">–</span>
+        </div>
+        <div class="chip" id="pollChip" title="下次轮询倒计时">
+          <svg class="ring" viewBox="0 0 16 16" aria-hidden="true">
+            <circle class="ring__track" cx="8" cy="8" r="7"></circle>
+            <circle class="ring__bar" id="pollRingBar" cx="8" cy="8" r="7"></circle>
+          </svg>
+          <span class="mono" id="pollText">–</span>
+        </div>
+        <div class="chip" id="sourceChip" title="数据源健康度">
+          <span class="dot" id="sourceDot"></span>
+          <span>数据源</span><b id="sourceOk">–</b><span class="dim">/</span><span class="mono" id="sourceTotal">–</span>
+        </div>
+        <div class="chip chip--alert" id="alertChip" data-level="none" title="机检红项">
+          <span class="dot" id="alertDot"></span>
+          <span>红项</span><b id="alertCount">0</b>
+        </div>
+      </div>
+
+      <div class="topbar__actions">
+        <label class="search">
+          <svg class="search__icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.6" fill="none" stroke="currentColor" stroke-width="1.6"></circle><path d="M10.6 10.6 L14 14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"></path></svg>
+          <input id="search" type="search" placeholder="搜索链 / agent / 状态" autocomplete="off" spellcheck="false">
+          <span class="kbd search__kbd">/</span>
+        </label>
+        <button class="btn btn--ghost" id="btnPause" type="button" aria-pressed="false" title="暂停 / 继续动效（空格）">
+          <svg class="btn__icon" viewBox="0 0 16 16" aria-hidden="true"><path id="btnPauseIcon" d="M5 3.5v9M11 3.5v9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"></path></svg>
+          <span id="btnPauseText">暂停</span>
+        </button>
+        <button class="btn btn--ghost" id="btnTheme" type="button" title="切换主题（t）">
+          <svg class="btn__icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 9.6A5.4 5.4 0 0 1 6.4 3a5.5 5.5 0 1 0 6.6 6.6Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"></path></svg>
+          <span>主题</span>
+        </button>
+        <button class="btn btn--danger" id="btnShutdown" type="button" title="关闭驾驶舱服务">
+          <svg class="btn__icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5v5.2M4.6 5.2a5 5 0 1 0 6.8 0" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"></path></svg>
+          <span>关闭驾驶舱</span>
+        </button>
+      </div>
+    </header>
+
+    <main class="grid" id="grid">
+      <!-- 左列：健康度 / 红项 / 事件 -->
+      <section class="col col--left">
+        <article class="panel" id="panelSources" data-panel="sources">
+          <header class="panel__head">
+            <h2>数据源健康度</h2>
+            <span class="panel__meta" id="sourcesMeta"></span>
+          </header>
+          <div class="panel__body" id="sourcesBody"></div>
+        </article>
+
+        <article class="panel panel--grow" id="panelAlerts" data-panel="alerts">
+          <header class="panel__head">
+            <h2>协议红项</h2>
+            <span class="panel__meta" id="alertsMeta"></span>
+          </header>
+          <div class="panel__body" id="alertsBody"></div>
+        </article>
+
+        <article class="panel panel--grow" id="panelTimeline" data-panel="timeline">
+          <header class="panel__head">
+            <h2>事件批次</h2>
+            <span class="panel__meta" id="timelineMeta"></span>
+          </header>
+          <div class="panel__body" id="timelineBody"></div>
+        </article>
+      </section>
+
+      <!-- 中列：拓扑 / 任务链 -->
+      <section class="col col--center">
+        <article class="panel panel--topo" id="panelTopo" data-panel="topo">
+          <header class="panel__head">
+            <h2>拓扑</h2>
+            <div class="topo__legend" aria-label="图例">
+              <span><i class="lg--task"></i>任务书</span>
+              <span><i class="lg--report"></i>报告</span>
+              <span><i class="lg--void"></i>不可观测</span>
+            </div>
+            <span class="panel__meta">
+              <span class="topo__tools">
+                <button class="btn btn--ghost" id="topoZoomIn" type="button" title="放大">＋</button>
+                <button class="btn btn--ghost" id="topoZoomOut" type="button" title="缩小">－</button>
+                <button class="btn btn--ghost" id="topoReset" type="button" title="复位">复位</button>
+              </span>
+            </span>
+          </header>
+          <div class="panel__body panel__body--flush">
+            <div class="topo" id="topoWrap">
+              <svg class="topo__svg" id="topoSvg" role="img" aria-label="协作拓扑"></svg>
+              <div class="topo__hint" id="topoHint">滚轮缩放 · 拖拽平移 · 点击节点聚焦 · Esc 取消聚焦</div>
+            </div>
+          </div>
+        </article>
+
+        <article class="panel panel--grow" id="panelChains" data-panel="chains">
+          <header class="panel__head">
+            <h2>任务链矩阵</h2>
+            <span class="panel__meta" id="chainsMeta"></span>
+          </header>
+          <div class="panel__body" id="chainsBody"></div>
+        </article>
+      </section>
+
+      <!-- 右列：路线图 / 本机运行态 / 不可观测 -->
+      <section class="col col--right">
+        <article class="panel panel--grow" id="panelRoadmap" data-panel="roadmap">
+          <header class="panel__head">
+            <h2>路线图</h2>
+            <span class="panel__meta" id="roadmapMeta"></span>
+          </header>
+          <div class="panel__body" id="roadmapBody"></div>
+        </article>
+
+        <article class="panel panel--grow" id="panelLocal" data-panel="local">
+          <header class="panel__head">
+            <h2>本机运行态</h2>
+            <span class="panel__meta" id="localMeta"></span>
+          </header>
+          <div class="panel__body" id="localBody"></div>
+        </article>
+
+        <article class="panel panel--void" id="panelVoid" data-panel="void">
+          <header class="panel__head">
+            <h2>框架不可观测</h2>
+            <span class="panel__meta">不以绿色暗示正常</span>
+          </header>
+          <div class="panel__body">
+            <ul class="void-list">
+              <li>Agent 会话 / 是否在思考 / 是否卡住</li>
+              <li>Goal 状态 / 权限模式 / 模型</li>
+              <li>门禁锁持有者是否存活</li>
+              <li>他机运行态（仅信箱同步）</li>
+              <li>notice 列表（<span class="mono">chain-status</span> 不输出）</li>
+              <li>时间轴与历史（重放仅文件层）</li>
+            </ul>
+          </div>
+        </article>
+      </section>
+    </main>
+
+    <!-- 抽屉：链详情 / 正文查看 -->
+    <div class="drawer__backdrop" id="drawerBackdrop"></div>
+    <aside class="drawer" id="drawer" hidden aria-label="详情">
+      <header class="drawer__head">
+        <span class="drawer__title truncate" id="drawerTitle">—</span>
+        <span class="panel__meta">
+          <button class="btn btn--ghost" id="drawerClose" type="button">关闭 <span class="kbd">Esc</span></button>
+        </span>
+      </header>
+      <div class="drawer__meta" id="drawerMeta"></div>
+      <div class="drawer__body" id="drawerBody"></div>
+    </aside>
+
+    <div class="toasts" id="toasts" aria-live="polite"></div>
+  </div>
+
+  <script src="cockpit.core.js" defer></script>
+  <script src="cockpit.ui.js" defer></script>
+</body>
+</html>
