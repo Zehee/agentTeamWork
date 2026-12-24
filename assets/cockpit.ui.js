@@ -45,6 +45,7 @@
     batches: [],
     seenFrames: new Set(),
     initialFrameId: null,
+    observeAt: Date.now(),
     pendingFlows: [],
     flows: new Map(),
     particles: [],
@@ -127,7 +128,9 @@
     var m = Math.floor(s / 60);
     if (m < 60) return m + 'm' + pad2(s % 60) + 's';
     var h = Math.floor(m / 60);
-    return h + 'h' + pad2(m % 60) + 'm';
+    if (h < 24) return h + 'h' + pad2(m % 60) + 'm';
+    var d = Math.floor(h / 24);
+    return d + 'd' + (h % 24) + 'h';
   }
 
   function fmtVal(v) {
@@ -591,7 +594,7 @@
   var TOPO_VGAP = { head: 52, bus: 16, toAgent: 16, fromAgent: 26, toWt: 18, bottom: 6 };
   var TOPO_READABLE = 0.86;   // 节点名字号低于 ~11px 视为不可读，优先压缩几何而不是裁切
   var TOPO_VS_MIN = 0.8;      // 纵向间距压缩下限
-  var TOPO_VS_MAX = 1.7;      // 纵向间距拉伸上限（宽度受限时把富余高度用掉）
+  var TOPO_VS_MAX = 2.4;      // 纵向间距拉伸上限（宽度受限时把富余高度用掉）
   var TOPO_SCALE_MAX = 1.6;
 
   function topoGeom(t, vs) {
@@ -607,7 +610,7 @@
     g.wtY = g.reportBusY + TOPO_VGAP.toWt * v;
     g.laneH = g.wtY + g.wtH + TOPO_VGAP.bottom * v;
     g.nameMax = Math.max(10, Math.floor((g.nodeW - 26) / 6.9));
-    g.roleMax = Math.max(12, Math.floor((g.nodeW - 26) / 6.3));
+    g.roleMax = Math.max(12, Math.floor((g.nodeW - 20) / 6.0));
     g.metaMax = Math.max(12, Math.floor((g.nodeW - 26) / 6.2));
     return g;
   }
@@ -735,16 +738,24 @@
         var x = T.execX + oi * T.execGap;
         var key = 'agent|' + mid + '|' + agent.id;
         var count = 0;
+        var openCount = 0;
         if (chainOk) {
           for (var k = 0; k < machineChains.length; k++) {
-            if (machineChains[k] && machineChains[k].assignee === agent.id) count++;
+            if (machineChains[k] && machineChains[k].assignee === agent.id) {
+              count++;
+              // 在办 = 有指派给它且未归档的链（快照事实推演，不代表进程存活）
+              if (!isArchivedChain(machineChains[k])) openCount++;
+            }
           }
         }
         out.nodes.push({
           key: key, type: 'agent', x: x, y: agentY, w: T.nodeW, h: T.nodeH,
-          cls: 'topo__node topo__node--executor',
-          name: truncateText(String(agent.id), T.nameMax), role: truncateText('executor · ' + mid, T.roleMax), meta: chainOk ? ('链 ' + count) : '链 —',
-          title: agent.id + ' · executor · 机器 ' + mid,
+          cls: 'topo__node topo__node--executor' + (openCount > 0 ? ' is-working' : ''),
+          working: openCount > 0,
+          name: truncateText(String(agent.id), T.nameMax), role: truncateText('executor · ' + mid, T.roleMax),
+          meta: chainOk ? ('链 ' + count + (openCount ? ' · 在办 ' + openCount : '')) : '链 —',
+          title: agent.id + ' · executor · 机器 ' + mid
+            + (openCount ? ' · 在办 ' + openCount + ' 条未归档链（由链事实推演，不代表进程存活）' : ''),
           search: [agent.id, 'executor', mid, agent.worktree || ''].join(' ').toLowerCase()
         });
         execInfos.push({ key: key, agent: agent, x: x });
@@ -780,20 +791,22 @@
 
       if (!coordKey || !execInfos.length) continue;
 
-      var lastTaskStubX = execInfos[execInfos.length - 1].x + 40;
-      var lastReportStubX = execInfos[execInfos.length - 1].x + T.nodeW - 40;
-      var lastNoticeStubX = execInfos[execInfos.length - 1].x + 80;
+      var lastInfo = execInfos[execInfos.length - 1];
+      var lastTaskStubX = lastInfo.x + 40;
+      var lastReportStubX = lastInfo.x + T.nodeW - 40;
+      var lastNoticeStubX = lastInfo.x + 80;
 
       // 派单环：主脑 → task/ → 上环总线 → 各执行者
       var pTask = [[coordRight, coordCY - 14], [T.mailX - 30, coordCY - 14], [T.mailX - 30, taskBusY], [T.mailX, taskBusY]];
       out.edges.push({ id: 'e:task:' + mid + ':coord->mb', type: 'task', d: ortho(pTask, T.radius) });
-      out.edges.push({ id: 'e:task:' + mid + ':bus', type: 'task', d: ortho([[T.mailX + T.mailW, taskBusY], [lastTaskStubX, taskBusY]], T.radius) });
-      // 报告环：各执行者 → 下环总线 → report/ → 主脑
-      out.edges.push({ id: 'e:report:' + mid + ':bus', type: 'report', d: ortho([[lastReportStubX, reportBusY], [T.mailX + T.mailW, reportBusY]], T.radius) });
+      // 总线在最后一个执行者处直接拐进节点：转角走圆角，不再是「总线断头 + 竖直 stub」的直角，箭头只落在节点上
+      out.edges.push({ id: 'e:task:' + mid + ':bus', type: 'task', d: ortho([[T.mailX + T.mailW, taskBusY], [lastTaskStubX, taskBusY], [lastTaskStubX, agentY]], T.radius) });
+      // 报告环：最后一个执行者 → 下环总线 → report/ → 主脑
+      out.edges.push({ id: 'e:report:' + mid + ':bus', type: 'report', d: ortho([[lastReportStubX, agentY + T.nodeH], [lastReportStubX, reportBusY], [T.mailX + T.mailW, reportBusY]], T.radius) });
       var pReport = [[T.mailX, reportBusY], [coordRight + 30, reportBusY], [coordRight + 30, coordCY + 14], [coordRight, coordCY + 14]];
       out.edges.push({ id: 'e:report:' + mid + ':mb->coord', type: 'report', d: ortho(pReport, T.radius) });
-      // notice：主脑 → notice 总线 → 各执行者
-      var pNotice = [[coordRight, coordCY], [T.mailX + T.mailW + 26, coordCY], [T.mailX + T.mailW + 26, noticeBusY], [lastNoticeStubX, noticeBusY]];
+      // notice：主脑 → notice 总线 → 各执行者（同样在最后一个执行者处拐进节点）
+      var pNotice = [[coordRight, coordCY], [T.mailX + T.mailW + 26, coordCY], [T.mailX + T.mailW + 26, noticeBusY], [lastNoticeStubX, noticeBusY], [lastNoticeStubX, agentY]];
       out.edges.push({ id: 'e:notice:' + mid + ':bus', type: 'notice', d: ortho(pNotice, T.radius) });
       out.labels.push({ x: T.mailX + T.mailW + 8, y: taskBusY - 7, text: '派单环', cls: 'topo__label topo__label--task' });
       out.labels.push({ x: T.mailX + T.mailW + 8, y: reportBusY - 7, text: '报告环', cls: 'topo__label topo__label--report' });
@@ -801,12 +814,16 @@
 
       for (var ei = 0; ei < execInfos.length; ei++) {
         var info = execInfos[ei];
+        var isLast = ei === execInfos.length - 1;
         var taskStubX = info.x + 40;
         var reportStubX = info.x + T.nodeW - 40;
         var noticeStubX = info.x + 80;
-        out.edges.push({ id: 'e:task:' + mid + ':stub:' + info.agent.id, type: 'task', d: ortho([[taskStubX, taskBusY], [taskStubX, agentY]], T.radius) });
-        out.edges.push({ id: 'e:report:' + mid + ':stub:' + info.agent.id, type: 'report', d: ortho([[reportStubX, agentY + T.nodeH], [reportStubX, reportBusY]], T.radius) });
-        out.edges.push({ id: 'e:notice:' + mid + ':stub:' + info.agent.id, type: 'notice', d: ortho([[noticeStubX, noticeBusY], [noticeStubX, agentY]], T.radius) });
+        // 中间执行者从总线分支（T 形，不需要圆角）；报告 stub 止于总线汇合点，不放箭头
+        if (!isLast) {
+          out.edges.push({ id: 'e:task:' + mid + ':stub:' + info.agent.id, type: 'task', d: ortho([[taskStubX, taskBusY], [taskStubX, agentY]], T.radius) });
+          out.edges.push({ id: 'e:report:' + mid + ':stub:' + info.agent.id, type: 'report', noArrow: true, d: ortho([[reportStubX, agentY + T.nodeH], [reportStubX, reportBusY]], T.radius) });
+          out.edges.push({ id: 'e:notice:' + mid + ':stub:' + info.agent.id, type: 'notice', d: ortho([[noticeStubX, noticeBusY], [noticeStubX, agentY]], T.radius) });
+        }
 
         out.flows.push({
           id: 'flow:task:' + mid + ':' + info.agent.id, kind: 'task', from: coordKey, to: info.key,
@@ -1005,7 +1022,7 @@
     for (var e = 0; e < model.edges.length; e++) {
       var edge = model.edges[e];
       var path = sv('path', { d: edge.d, class: 'topo__edge topo__edge--' + edge.type });
-      if (edge.type !== 'wt') path.setAttribute('marker-end', 'url(#topoArrow)');
+      if (edge.type !== 'wt' && !edge.noArrow) path.setAttribute('marker-end', 'url(#topoArrow)');
       edgesG.appendChild(path);
     }
 
@@ -1020,6 +1037,14 @@
       var node = model.nodes[n];
       var g = sv('g', { class: node.cls });
       g.setAttribute('data-key', node.key);
+      if (node.working) {
+        // 在办态：呼吸光环（由链事实推演，不是存活探测）
+        g.appendChild(sv('rect', {
+          class: 'topo__node-halo',
+          x: round1(node.x - 5), y: round1(node.y - 5),
+          width: round1(node.w + 10), height: round1(node.h + 10), rx: 14, ry: 14
+        }));
+      }
       g.appendChild(sv('rect', { class: 'topo__node-box', x: round1(node.x), y: round1(node.y), width: round1(node.w), height: round1(node.h), rx: 10, ry: 10 }));
       var compactNode = node.h <= 40;
       var nameT = sv('text', { class: 'topo__node-name', x: round1(node.x + 12), y: round1(node.y + (compactNode ? 17 : 20)) });
@@ -1034,6 +1059,9 @@
         var metaT = sv('text', { class: 'topo__node-meta', x: round1(node.x + 12), y: round1(node.y + (node.role ? 48 : (node.h <= 40 ? 30 : 36))) });
         metaT.textContent = node.meta;
         g.appendChild(metaT);
+      }
+      if (node.working) {
+        g.appendChild(sv('circle', { class: 'topo__node-pulse', cx: round1(node.x + node.w - 11), cy: round1(node.y + 11), r: 3 }));
       }
       var titleEl = sv('title');
       titleEl.textContent = node.title || node.name;
@@ -1260,7 +1288,17 @@
     S.seenFrames.add(frameId);
     if (!Array.isArray(events) || !events.length) return;
     if (S.initialFrameId === null) S.initialFrameId = frameId;
-    var isStatic = isFirst === true || frameId <= S.initialFrameId;
+    // 静态判定按事件时间：全部早于本页开始观测的时刻才算「首帧静态」（只渲染终态、不重放历史）；
+    // 页面打开之后才发生的投递必须照常播光效，否则空闲时打开会吞掉第一批任务书/报告。
+    var newest = 0;
+    var hasTime = false;
+    for (var ti = 0; ti < events.length; ti++) {
+      var at = toMs(events[ti] && events[ti].at);
+      if (Number.isFinite(at)) { hasTime = true; if (at > newest) newest = at; }
+    }
+    var isStatic = hasTime && S.observeAt
+      ? newest <= S.observeAt
+      : (isFirst === true || frameId <= S.initialFrameId);
     S.batches.unshift({ frameId: frameId, capturedAt: capturedAt || (events[0] && events[0].at) || null, since: since || null, events: events, isStatic: isStatic });
     if (S.batches.length > 20) S.batches.length = 20;
     if (!isStatic) {
@@ -1465,11 +1503,11 @@
       }
       var ACTIVE_CAP = 50;
       var shownActive = Math.min(grp.active.length, ACTIVE_CAP);
-      for (var c = 0; c < shownActive; c++) {
-        bodyBox.appendChild(buildChainTimeline(grp.active[c], 6));
-      }
       if (grp.active.length > ACTIVE_CAP) {
         bodyBox.appendChild(ce('div', 'wt__summary', '仅显示前 ' + ACTIVE_CAP + ' 条活跃链（共 ' + grp.active.length + ' 条）'));
+      }
+      for (var c = 0; c < shownActive; c++) {
+        bodyBox.appendChild(buildChainTimeline(grp.active[c], 6));
       }
       box.appendChild(bodyBox);
       if (grp.archived.length) {
@@ -1496,11 +1534,12 @@
           var archBox = ce('div', 'wt__arch');
           var ARCHIVED_CAP = 50;
           var shownArchived = Math.min(grp.archived.length, ARCHIVED_CAP);
-          for (var ac = 0; ac < shownArchived; ac++) {
-            archBox.appendChild(buildChainTimeline(grp.archived[ac], 2));
-          }
+          // 截断提示放在列表顶部：首屏就能看到「还有多少条没显示」
           if (grp.archived.length > ARCHIVED_CAP) {
             archBox.appendChild(ce('div', 'wt__summary', '仅显示前 ' + ARCHIVED_CAP + ' 条已归档链（共 ' + grp.archived.length + ' 条）'));
+          }
+          for (var ac = 0; ac < shownArchived; ac++) {
+            archBox.appendChild(buildChainTimeline(grp.archived[ac], 2));
           }
           box.appendChild(archBox);
         }

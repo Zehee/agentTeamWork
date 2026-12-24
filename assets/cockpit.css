@@ -1532,3 +1532,105 @@ body::after {
   cursor: pointer;
 }
 .stage__quiet-toggle:hover { color: var(--text); }
+
+/* ================= 侧栏降噪：用留白与色阶代替描边 =================
+   左（路线图时间轴）与右（工作树任务时间线）原先每张卡片、每枚胶囊都带 1px 描边，
+   叠起来线条密度过高。这里统一改为：无边框卡片 + 左侧 2px 语义色条（仅在有语义时出现），
+   胶囊改为无边框柔色块，组间只保留一条发丝线。 */
+
+/* 通用胶囊：去描边，保留色阶 */
+.tag { border-color: transparent; background: rgba(255, 255, 255, 0.05); }
+.tag--fact { border: 0; background: transparent; color: var(--text-mute); padding-left: 0; padding-right: 0; }
+.tag--void { border: 1px dashed var(--line-strong); background: transparent; }
+.badge { border-color: transparent; }
+.badge--void { border: 1px dashed var(--line-strong); }
+
+/* 左：事项卡去框，语义用左侧色条表达 */
+.rmitem {
+  border: 0;
+  background: transparent;
+  border-radius: 0;
+  padding: 6px 4px 10px 12px;
+  margin: 0 0 6px;
+  transition: background var(--dur-1) var(--ease);
+}
+.rmitem:hover { background: rgba(255, 255, 255, 0.028); }
+.rmitem[data-execution='异常'] { background: rgba(248, 113, 113, 0.06); box-shadow: inset 2px 0 0 var(--red); }
+.rmitem[data-execution='待出口验收'] { box-shadow: inset 2px 0 0 rgba(251, 191, 36, 0.55); }
+.rmitem[data-execution='实施中'] { box-shadow: inset 2px 0 0 rgba(34, 211, 238, 0.5); }
+.rmitem::before { top: 13px; }
+.rmtl__ms-head { padding: 2px 0; }
+
+/* 右：分组去框，组间只留一条发丝线 */
+.wt { border: 0; background: transparent; border-radius: 0; margin-bottom: 2px; overflow: visible; }
+.wt + .wt { border-top: 1px solid var(--line); margin-top: 8px; padding-top: 6px; }
+.wt__head { background: transparent; border-bottom: 0; padding: 6px 4px; }
+.wt__head:hover .wt__alias { color: var(--cyan-2); }
+.wt__body { padding: 2px 4px 8px; }
+.wt__foot { padding: 0 4px 8px; }
+.wt__arch { padding: 0 4px 8px; }
+.wt--void { border: 1px dashed var(--line-strong); border-radius: var(--radius-sm); background: transparent; padding: 2px 8px 6px; }
+.wt--void + .wt { border-top: 0; margin-top: 10px; padding-top: 0; }
+.wttl::before { background: var(--line); }
+.wtchain { margin-bottom: 12px; }
+.wt__archived { border-color: var(--line); }
+
+/* ================= 在办态（拓扑节点） =================
+   由链事实推演：存在指派给该 agent 且未归档的链。不代表进程存活，reduced-motion 时退化为静态标记。 */
+.topo__node-halo {
+  fill: none;
+  stroke: var(--cyan-2);
+  stroke-width: 1.2;
+  opacity: 0.18;
+  transform-box: fill-box;
+  transform-origin: center;
+  /* 呼吸而不是闪一下：任何一帧截下来都能看出「在办」，不是只在峰值可见 */
+  animation: topo-halo 1.9s var(--ease) infinite alternate;
+  pointer-events: none;
+}
+.topo__node.is-working .topo__node-box { stroke-width: 1.6; }
+.topo__node-pulse { fill: var(--cyan-2); animation: topo-pulse 1.7s ease-in-out infinite; pointer-events: none; }
+.topo__node.is-dim .topo__node-halo,
+.topo__node.is-dim .topo__node-pulse { animation: none; opacity: 0.12; }
+@keyframes topo-halo {
+  0% { opacity: 0.16; transform: scale(0.99); }
+  100% { opacity: 0.62; transform: scale(1.04); }
+}
+@keyframes topo-pulse {
+  0%, 100% { opacity: 0.3; }
+  50% { opacity: 1; }
+}
+.topo__legend .lg--working {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--cyan-2);
+  box-shadow: 0 0 6px rgba(34, 211, 238, 0.75);
+  animation: topo-pulse 1.7s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .topo__node-halo { animation: none; opacity: 0.32; transform: none; }
+  .topo__node-pulse { animation: none; opacity: 0.85; }
+  .topo__legend .lg--working { animation: none; }
+}
+
+/* 浅色主题：柔色块改用深色低透明 */
+[data-theme='light'] .tag { background: rgba(15, 23, 42, 0.05); }
+[data-theme='light'] .tag--fact { background: transparent; }
+[data-theme='light'] .rmitem:hover { background: rgba(15, 23, 42, 0.03); }
+[data-theme='light'] .rmitem[data-execution='异常'] { background: rgba(248, 113, 113, 0.07); }
+
+/* 拓扑面板头：标题与工具按钮不折行；图例放不下时整体换行，而不是把标题挤成两行 */
+.panel--topo .panel__head { flex-wrap: wrap; row-gap: 4px; }
+.panel--topo .panel__head h2 { white-space: nowrap; }
+.topo__legend { gap: 10px; font-size: 10.5px; }
+.topo__legend span { white-space: nowrap; }
+.topo__tools { flex: none; }
+.topo__tools .btn { white-space: nowrap; flex: none; }
+
+/* 不可观测分组：与「组间发丝线」同特异性时仍要保持四边虚线 */
+.wt.wt--void { border: 1px dashed var(--line-strong); }
+
+/* 浅色主题：柔色块回到主题自身的 surface，保证小字对比度 */
+[data-theme='light'] .tag { background: var(--surface); }
+[data-theme='light'] .tag--fact { background: transparent; }
