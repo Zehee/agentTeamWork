@@ -1,5 +1,5 @@
 {
-  "$comment": "agentTeamWork 名册示例（联邦模式）——复制到目标仓库根并改名 teamwork.config.json。每台机器一个结对小队（1 主脑 + N 执行者）；信箱按机器域分目录 agentTeamWork/<机器id>/，调度只管本机 agent，文件随 Git 同步形成全局进度视图。agent id（花名）全局唯一，一经启用不改名。",
+  "$comment": "框架不预设名册、不对使用者做任何 agent 假设：本文件仅为填写示例，花名与机器名请按你的项目改写。复制到目标仓库根并改名 teamwork.config.json 后生效。每台机器一个结对小队（1 主脑 + N 执行者）；信箱按机器域分目录 agentTeamWork/<机器id>/，调度只管本机 agent，文件随 Git 同步形成全局进度视图。agent id（花名）全局唯一，一经启用不改名。",
   "mailboxDir": "agentTeamWork",
   "stateDir": "scripts/.run",
   "machines": [

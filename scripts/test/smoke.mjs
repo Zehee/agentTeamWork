@@ -781,8 +781,24 @@ console.log('== chain-status ==');
   const emptyRepo = path.join(root, 'no-mailbox');
   fs.mkdirSync(emptyRepo);
   git(emptyRepo, ['init', '-b', 'master']);
+  // 框架不预设名册：先给一份最小名册，把「信箱目录缺失」这条语义单独隔离出来
+  fs.writeFileSync(path.join(emptyRepo, 'teamwork.config.json'), JSON.stringify({
+    mailboxDir: 'agentTeamWork',
+    agents: [
+      { id: 'boss', role: 'coordinator' },
+      { id: 'neko', role: 'executor', worktree: 'wt-neko' },
+    ],
+  }));
   const stMissing = run('chain-status.mjs', [], { cwd: emptyRepo });
   check('信箱目录缺失 = CHAIN_MAILBOX_MISSING', stMissing.status !== 0 && stMissing.stdout.includes('CHAIN_MAILBOX_MISSING'), stMissing.stdout + stMissing.stderr);
+
+  // 框架不预设名册：没有 teamwork.config.json 时显式失败，绝不回退样例名册
+  const noConfigRepo = path.join(root, 'no-config');
+  fs.mkdirSync(noConfigRepo);
+  git(noConfigRepo, ['init', '-b', 'master']);
+  const stNoConfig = run('chain-status.mjs', [], { cwd: noConfigRepo });
+  check('缺 teamwork.config.json = 显式失败（不预设名册）',
+    stNoConfig.status !== 0 && stNoConfig.stderr.includes('不预设名册'), stNoConfig.stdout + stNoConfig.stderr);
   check('demo2 无任务书 = 异常', st1.status !== 0 || st1.stdout.includes('异常'), st1.stdout);
 
   // 归档 demo 全链 + 清理 demo2 → 全归档完成
@@ -1198,7 +1214,20 @@ console.log('== 轻量收信 fetchAndSync（bare 远端实测） ==');
 
 // ---------- 可选路线治理模块：roadmap 配置块校验（docs/roadmap.md） ----------
 {
-  const base = { mailboxDir: 'agentTeamWork' };
+  const base = {
+    mailboxDir: 'agentTeamWork',
+    agents: [
+      { id: 'boss', role: 'coordinator' },
+      { id: 'neko', role: 'executor', worktree: 'wt-neko' },
+    ],
+  };
+  let threwNoRoster = false;
+  try {
+    validateTeamworkConfig({ mailboxDir: 'agentTeamWork' });
+  } catch {
+    threwNoRoster = true;
+  }
+  check('框架不预设名册：缺 agents 的配置被拒绝', threwNoRoster);
   check('缺省无 roadmap 块 = null（不启用）', validateTeamworkConfig(base).roadmap === null);
   const valid = validateTeamworkConfig({
     ...base,

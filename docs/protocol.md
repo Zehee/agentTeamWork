@@ -29,6 +29,10 @@
 
 名册是 Agent 身份的唯一事实源；脚本内不硬编码任何第二份词表。
 
+**框架不预设名册**：没有 `teamwork.config.json` 时，所有依赖名册的工具一律显式失败，
+不回退任何样例名册，也不对使用者做任何 agent 假设；
+`config/teamwork.config.example.json` 仅作填写示例（复制到仓库根改名后按项目改写）。
+
 ## 2. 文件信箱：任务/报告与协调通知的载体
 
 - 目录：主仓 `<mailboxDir>/`（默认 `agentTeamWork/`）。**联邦模式按机器域分目录**

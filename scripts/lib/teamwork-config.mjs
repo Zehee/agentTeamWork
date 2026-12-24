@@ -60,14 +60,8 @@ export function hostKey(value) {
 export const DEFAULT_CONFIG = Object.freeze({
   mailboxDir: 'agentTeamWork',
   stateDir: 'scripts/.run',
-  agents: Object.freeze([
-    Object.freeze({ id: 'kimi-code', role: 'coordinator', title: '主脑' }),
-    Object.freeze({ id: 'dsh', role: 'executor', worktree: 'apix-dsh' }),
-    Object.freeze({ id: 'zcode', role: 'executor', worktree: 'apix-zcode' }),
-    Object.freeze({ id: 'codex', role: 'executor' }),
-    Object.freeze({ id: 'subagent-a', role: 'subagent' }),
-    Object.freeze({ id: 'subagent-b', role: 'subagent' }),
-  ]),
+  // 框架不预设名册：agents 默认为空，缺配置一律显式失败（样例见 config/teamwork.config.example.json）
+  agents: Object.freeze([]),
   machines: null,
   transport: Object.freeze({ pullCommand: null }),
   dependencyHooks: Object.freeze([]),
@@ -324,7 +318,15 @@ export function loadTeamworkConfig(options = {}) {
     const candidate = path.join(options.mainRoot, 'teamwork.config.json');
     if (fs.existsSync(candidate)) configPath = candidate;
   }
-  if (configPath === null) return validateTeamworkConfig({}, '<defaults>');
+  if (configPath === null) {
+    // 框架不预设名册：缺配置一律显式失败，绝不回退到任何样例名册。
+    // 仅明确声明 tolerate 的调用方（例如只读 stateDir 的 gate-lock）可拿到无名册的最小配置。
+    if (options.allowMissing) return { ...DEFAULT_CONFIG };
+    throw new TeamworkConfigError(
+      '未找到 teamwork.config.json——框架不预设名册，不对使用者做任何 agent 假设。'
+      + '请运行 `node scripts/init.mjs` 生成，或复制 config/teamwork.config.example.json 到仓库根改名后按项目填写。',
+    );
+  }
   let parsed;
   try {
     parsed = JSON.parse(stripBom(fs.readFileSync(configPath, 'utf8')));

@@ -531,17 +531,23 @@ async function loadConfigAsync(mainRoot) {
   const configPath = path.join(mainRoot, 'teamwork.config.json');
   let text = null;
   try { text = await fsp.readFile(configPath, 'utf8'); } catch (error) {
-    if (error.code !== 'ENOENT') return { ok: false, code: 'COCKPIT_CONFIG_UNREADABLE', detail: error.message };
-  }
-  let parsed = {};
-  if (text !== null) {
-    try { parsed = JSON.parse(stripBom(text)); } catch (error) {
-      return { ok: false, code: 'COCKPIT_CONFIG_UNPARSABLE', detail: error.message };
+    if (error.code === 'ENOENT') {
+      return {
+        ok: false,
+        code: 'COCKPIT_CONFIG_MISSING',
+        detail: '未找到 teamwork.config.json——框架不预设名册，不对使用者做任何 agent 假设；'
+          + '请先运行 node scripts/init.mjs，或复制 config/teamwork.config.example.json 到仓库根改名后按项目填写',
+      };
     }
+    return { ok: false, code: 'COCKPIT_CONFIG_UNREADABLE', detail: error.message };
+  }
+  let parsed;
+  try { parsed = JSON.parse(stripBom(text)); } catch (error) {
+    return { ok: false, code: 'COCKPIT_CONFIG_UNPARSABLE', detail: error.message };
   }
   try {
-    const config = validateTeamworkConfig(parsed, text !== null ? configPath : '<defaults>');
-    return { ok: true, config, configPath: text !== null ? configPath : null };
+    const config = validateTeamworkConfig(parsed, configPath);
+    return { ok: true, config, configPath };
   } catch (error) {
     return { ok: false, code: 'COCKPIT_CONFIG_INVALID', detail: error.message };
   }
@@ -1398,7 +1404,7 @@ async function runServer(args) {
     const roadmapOk = mark('roadmap', results.get('roadmap'));
     const worktreeOk = mark('worktree', results.get('worktree'));
     const gateOk = mark('gateLock', results.get('gateLock'));
-    const filesOk = filesResult.state === 'ok';
+    const filesOk = mark('files', filesResult);
 
     if (roadmapOk && (results.get('roadmap')?.json?.enabled === false)) {
       sources.roadmap = { ...sources.roadmap, state: 'disabled', detail: '未启用路线治理模块（config 无 roadmap 块）' };
@@ -1598,7 +1604,7 @@ async function runServer(args) {
       intervalMs: DEFAULT_INTERVAL_MS,
       truncated,
       sources,
-      definitions: { roster: { rev, source: ctx.configPath ?? 'builtin-defaults', machines: roster } },
+      definitions: { roster: { rev, source: ctx.configPath ?? null, machines: roster } },
       state: {
         chains,
         items,
