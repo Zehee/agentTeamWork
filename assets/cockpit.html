@@ -75,7 +75,8 @@
       <div class="topbar__actions">
         <label class="search">
           <svg class="search__icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.6" fill="none" stroke="currentColor" stroke-width="1.6"></circle><path d="M10.6 10.6 L14 14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"></path></svg>
-          <input id="search" type="search" placeholder="搜索链 / agent / 里程碑" autocomplete="off" spellcheck="false">
+          <input id="search" type="search" placeholder="搜索事项 / 链 / agent / 里程碑" aria-label="搜索事项、链、agent、里程碑" autocomplete="off" spellcheck="false">
+          <span class="search__count" id="searchCount" hidden></span>
           <span class="kbd search__kbd">/</span>
         </label>
         <button class="btn btn--ghost" id="btnPause" type="button" aria-pressed="false" title="暂停 / 继续动效（空格）">
@@ -83,7 +84,7 @@
           <span id="btnPauseText">暂停</span>
         </button>
         <button class="btn btn--ghost" id="btnTheme" type="button" title="切换主题（t）">
-          <svg class="btn__icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 9.6A5.4 5.4 0 0 1 6.4 3a5.5 5.5 0 1 0 6.6 6.6Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"></path></svg>
+          <svg class="btn__icon" viewBox="0 0 16 16" aria-hidden="true"><path id="btnThemeIcon" d="M13 9.6A5.4 5.4 0 0 1 6.4 3a5.5 5.5 0 1 0 6.6 6.6Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"></path></svg>
           <span>主题</span>
         </button>
         <button class="btn btn--danger" id="btnShutdown" type="button" title="关闭驾驶舱服务">
@@ -117,7 +118,7 @@
             <span class="panel__meta" id="roadmapMeta"></span>
           </header>
           <p class="panel__desc">活路线图只记待完成目标；事项状态由信箱链推导，<strong>链归档 ≠ 事项完成</strong>。轴上每个里程碑下挂事项明细与最近事实时间。</p>
-          <div class="panel__body" id="roadmapBody"></div>
+          <div class="panel__body" id="roadmapBody" tabindex="-1"></div>
         </article>
       </section>
 
@@ -135,13 +136,14 @@
             </div>
             <span class="panel__meta">
               <span class="topo__tools">
+                <span class="topo__zoom" id="topoZoomPct" title="当前缩放">100%</span>
                 <button class="btn btn--ghost" id="topoZoomIn" type="button" title="放大">＋</button>
                 <button class="btn btn--ghost" id="topoZoomOut" type="button" title="缩小">－</button>
                 <button class="btn btn--ghost" id="topoReset" type="button" title="复位">复位</button>
               </span>
             </span>
           </header>
-          <p class="panel__desc panel__desc--tight">每台机器一个闭环：任务书沿上环落到执行者，报告沿下环回到主脑。投递时沿环走一道光，节点按 key 稳定、跨帧不重排。</p>
+          <p class="panel__desc panel__desc--tight">每台机器一个闭环：任务书沿上环落到执行者，报告沿下环回到主脑。投递时沿环走一道光。<b>在办</b> = 有指派给它且未归档的链（由链事实推演，不代表进程存活）。</p>
           <div class="panel__body panel__body--flush">
             <div class="topo" id="topoWrap">
               <svg class="topo__svg" id="topoSvg" role="img" aria-label="协作拓扑"></svg>
@@ -156,7 +158,7 @@
             <span class="panel__meta" id="stageMeta"></span>
           </header>
           <p class="panel__desc panel__desc--tight">最近的文件事实与状态跃迁，按帧成批。首帧只渲染终态、静态列出；之后只有新帧才播一次性动画。移除类事件不做结论性判断。</p>
-          <div class="panel__body" id="stageBody"></div>
+          <div class="panel__body" id="stageBody" tabindex="-1"></div>
         </article>
       </section>
 
@@ -168,7 +170,7 @@
             <span class="panel__meta" id="treesMeta"></span>
           </header>
           <p class="panel__desc">每棵执行树一组：任务书 → 报告 → 复审 / 返工，按轮次排列。点击条目读正文；状态文案一律取 <span class="mono">chain-status</span> 的实际输出。</p>
-          <div class="panel__body" id="treesBody"></div>
+          <div class="panel__body" id="treesBody" tabindex="-1"></div>
         </article>
       </section>
     </main>
@@ -251,7 +253,7 @@
     </div>
 
     <div class="drawer__backdrop" id="drawerBackdrop"></div>
-    <aside class="drawer" id="drawer" hidden aria-label="详情">
+    <aside class="drawer" id="drawer" hidden role="dialog" aria-modal="true" aria-label="详情">
       <header class="drawer__head">
         <span class="drawer__title truncate" id="drawerTitle">—</span>
         <span class="panel__meta">

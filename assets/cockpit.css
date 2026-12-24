@@ -1654,3 +1654,158 @@ body::after {
 .drawer__fm-val { color: var(--text-dim); overflow-wrap: anywhere; }
 .drawer__fm-raw { font-family: var(--mono); font-size: 11.5px; color: var(--text-mute); overflow-wrap: anywhere; }
 .drawer__toggle { margin: 0 0 10px; }
+
+/* ================= 交互清晰度 + 投递便签 ================= */
+
+/* 面板头统一高度，三列标题基线对齐 */
+.panel__head { min-height: 43px; }
+
+/* 搜索：匹配计数 + 明确焦点环 */
+.search__count { font-family: var(--mono); font-size: 10.5px; color: var(--cyan-2); padding: 0 4px; white-space: nowrap; }
+.search input:focus-visible { outline: 2px solid var(--indigo-2); outline-offset: 1px; }
+
+/* 拓扑工具：缩放读数 */
+.topo__zoom { font-family: var(--mono); font-size: 10.5px; color: var(--text-mute); min-width: 34px; text-align: right; padding-right: 2px; }
+
+/* 拓扑：标签加底衬不压线；状态文字上调一档；节点可键盘聚焦 */
+.topo__label { font-size: 11px; paint-order: stroke; stroke: var(--bg-1); stroke-width: 3px; stroke-linejoin: round; }
+.topo__node-role, .topo__node-meta { font-size: 11px; }
+.topo__node:focus-visible { outline: none; }
+.topo__node:focus-visible .topo__node-box { stroke: var(--indigo-2); stroke-width: 2.2; }
+
+/* 投递便签：谁投给谁、什么文件、什么时候，一眼读完；正文一句话逐字打出来 */
+.note {
+  position: relative;
+  display: grid;
+  gap: 5px;
+  flex: 1 1 300px;
+  min-width: 260px;
+  max-width: 100%;
+  padding: 11px 13px 10px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.07), rgba(255, 255, 255, 0.035));
+  box-shadow: 0 8px 18px rgba(0, 0, 0, 0.26);
+  --note-accent: var(--cyan-2);
+}
+.note::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 10px;
+  bottom: 10px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--note-accent);
+}
+.note--task { --note-accent: var(--indigo-2); }
+.note--report { --note-accent: var(--cyan-2); }
+.note--notice { --note-accent: var(--amber-2); }
+.note__pin {
+  position: absolute;
+  top: -4px;
+  right: 14px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--note-accent);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+}
+.note__head { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--text-mute); }
+.note__kind { font-weight: 700; letter-spacing: 0.04em; color: var(--note-accent); }
+.note__dir { display: inline-flex; align-items: center; gap: 5px; font-family: var(--mono); color: var(--text); }
+.note__dir b { font-weight: 600; }
+.note__arrow { font-style: normal; color: var(--note-accent); }
+.note__time { margin-left: auto; font-family: var(--mono); font-size: 10.5px; }
+.note__title { font-family: var(--mono); font-size: 12px; color: var(--text); overflow-wrap: anywhere; }
+.note__say { margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--text-dim); min-height: 1.5em; }
+.note__say.is-typing::after { content: '▍'; margin-left: 1px; color: var(--note-accent); animation: note-caret 0.9s steps(2) infinite; }
+.note--fresh { animation: note-in 0.45s var(--ease-out) both; }
+.note--action { cursor: pointer; }
+.note--action:hover { border-color: var(--note-accent); background: linear-gradient(180deg, rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0.05)); }
+.note--action:focus-visible { outline: 2px solid var(--note-accent); outline-offset: 2px; }
+@keyframes note-in {
+  from { opacity: 0; transform: translateY(8px) rotate(-0.8deg); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes note-caret { 50% { opacity: 0; } }
+
+/* 事件条目：只有能打开正文的才像按钮；其余是静态信息 */
+.chip-ev__time { margin-left: auto; font-family: var(--mono); font-size: 10px; color: var(--text-mute); }
+.chip-ev--static { cursor: default; }
+.chip-ev--static:hover { border-color: var(--line); background: var(--surface); }
+.chip-ev--action { cursor: pointer; }
+.chip-ev--action:hover { border-color: var(--cyan-2); background: var(--surface-2); }
+.chip-ev--action:focus-visible { outline: 2px solid var(--indigo-2); outline-offset: 2px; }
+
+/* 路线图链胶囊：真按钮（有 hover / 焦点态），与不可点的标记区分开 */
+.rmchain { appearance: none; font: inherit; text-align: left; cursor: pointer; }
+.rmchain:hover { background: rgba(34, 211, 238, 0.16); color: var(--text); }
+.rmchain:focus-visible { outline: 2px solid var(--indigo-2); outline-offset: 1px; }
+.rmchain--more { color: var(--cyan-2); }
+
+/* 折叠头：整行 hover + 键盘焦点 */
+.wt__head:hover { background: rgba(255, 255, 255, 0.035); border-radius: var(--radius-xs); }
+.wt__head:focus-visible, .rmtl__ms-head:focus-visible { outline: 2px solid var(--indigo-2); outline-offset: 2px; border-radius: var(--radius-xs); }
+.rmtl__ms-head { min-height: 24px; }
+
+/* 事项卡之间保留一条极淡分隔线，长列表不串行 */
+.rmitem { border-bottom: 1px solid rgba(255, 255, 255, 0.05); padding-bottom: 12px; }
+.rmitem:last-child { border-bottom: 0; }
+
+/* 展示区：给最小可视高度；安静模式开关做成真正的按钮 */
+.panel--stage .panel__body { min-height: 140px; }
+.stage__quiet-toggle {
+  border: 1px solid var(--line);
+  border-radius: 99px;
+  padding: 2px 10px;
+  min-height: 24px;
+  color: var(--text-dim);
+  background: transparent;
+}
+.stage__quiet-toggle:hover { border-color: var(--line-strong); color: var(--text); background: var(--surface); }
+.stage__quiet-toggle:focus-visible { outline: 2px solid var(--indigo-2); outline-offset: 1px; }
+
+/* 红项条：每条可点跳到相关面板，首见时间可见 */
+.redstrip__item { appearance: none; font: inherit; text-align: left; cursor: pointer; }
+.redstrip__item:hover { background: rgba(248, 113, 113, 0.18); border-color: rgba(248, 113, 113, 0.6); }
+.redstrip__item:focus-visible { outline: 2px solid var(--red-2); outline-offset: 1px; }
+.redstrip__item .redstrip__time { font-family: var(--mono); font-size: 10.5px; color: var(--text-mute); overflow: visible; text-overflow: clip; }
+
+/* 失败的数据源更醒目；顶栏计数在有失败时变色 */
+.srccap[data-state='error'] { background: rgba(248, 113, 113, 0.12); border-color: rgba(248, 113, 113, 0.5); color: var(--red-2); }
+.srccap[data-state='error'] .srccap__code { max-width: 180px; }
+#sourceChip:has(.dot--err) { border-color: rgba(248, 113, 113, 0.45); color: var(--red-2); }
+
+/* 右列版本列：过长省略，不挤压文件名 */
+.wtstep__ver { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 抽屉正文：沿用 README 的字号阶梯 */
+.drawer__md { font-size: 13.5px; line-height: 1.7; }
+.drawer__md h1 { font-size: 19px; }
+.drawer__md h2 { font-size: 16px; }
+.drawer__md h3, .drawer__md h4 { font-size: 14px; }
+
+/* 浅色主题：不可观测与环标签对比度补到 4.5:1 以上 */
+[data-theme='light'] { --void: #5b6495; }
+[data-theme='light'] .topo__label { stroke: #f8fcfe; }
+[data-theme='light'] .topo__label--task { fill: #0e7490; }
+
+/* 收口：展示区与拓扑的高度分配（展示区不被裁、便签能一屏看全） */
+.panel--topo { min-height: 330px; }
+.panel--stage { flex: 0 0 auto; min-height: 180px; max-height: 34%; }
+.panel--stage .panel__body { min-height: 0; }
+
+/* 红项条 / 快捷键跳转后的定位提示 */
+.panel { transition: box-shadow var(--dur-2) var(--ease); }
+.panel.is-flash { box-shadow: 0 0 0 1px var(--red-2), 0 0 18px rgba(248, 113, 113, 0.22); }
+
+/* 事项卡之间不加分隔线（与侧栏降噪口径一致），改用更大的间距 */
+.rmitem { border-bottom: 0; padding-bottom: 14px; margin-bottom: 8px; }
+
+/* 便签压紧：证据路径单行省略，卡片高度降到 ~85px，展示区可以更矮、把高度让回拓扑 */
+.note { padding: 9px 12px 8px 15px; gap: 4px; }
+.panel--stage { min-height: 160px; max-height: 30%; }
+
+/* 便签去掉证据行后更矮：展示区给到 215/33%，便签一屏看全，拓扑仍比分栏前更宽松 */
+.panel--stage { min-height: 215px; max-height: 33%; }

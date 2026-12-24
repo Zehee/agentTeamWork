@@ -22,11 +22,11 @@
   var IDS = [
     'app', 'repoLabel', 'frameId', 'capturedAt', 'pollText', 'pollRingBar',
     'sourceDot', 'sourceOk', 'sourceTotal', 'alertChip', 'alertDot', 'alertCount',
-    'search', 'btnPause', 'btnPauseText', 'btnPauseIcon', 'btnTheme', 'btnShutdown',
+    'search', 'searchCount', 'btnPause', 'btnPauseText', 'btnPauseIcon', 'btnTheme', 'btnShutdown',
     'fixtureBanner', 'offlineBanner', 'offlineText', 'offlineMeta', 'authBanner', 'authText',
     'redStrip', 'redStripItems', 'redStripMore',
     'roadmapMeta', 'roadmapBody', 'topoSvg', 'topoWrap', 'topoHint',
-    'topoZoomIn', 'topoZoomOut', 'topoReset', 'stageMeta', 'stageBody',
+    'topoZoomIn', 'topoZoomOut', 'topoReset', 'topoZoomPct', 'stageMeta', 'stageBody',
     'treesMeta', 'treesBody', 'sourcesBar', 'gateBar', 'watchersBar', 'voidToggle', 'voidPop',
     'drawer', 'drawerBackdrop', 'drawerTitle', 'drawerMeta', 'drawerBody', 'drawerClose', 'toasts',
     'panelRoadmap', 'panelTopo', 'panelStage', 'panelTrees',
@@ -46,6 +46,9 @@
     seenFrames: new Set(),
     initialFrameId: null,
     observeAt: Date.now(),
+    typedNotes: new Set(),
+    expandedRoadmapChains: new Set(),
+    drawerReturnFocus: null,
     pendingFlows: [],
     flows: new Map(),
     particles: [],
@@ -348,10 +351,18 @@
     var limit = S.redExpanded ? alerts.length : Math.min(3, alerts.length);
     for (var i = 0; i < limit; i++) {
       var item = alerts[i];
-      var el = ce('span', 'redstrip__item');
+      var el = ce('button', 'redstrip__item');
+      el.type = 'button';
       el.appendChild(ce('b', '', item.code || 'ALERT'));
-      el.appendChild(ce('span', '', item.detail || ''));
-      el.title = (item.detail || '') + (item.firstSeenAt ? ' · 首见 ' + fmtTime(item.firstSeenAt) : '') + ' · 持续 ' + (item.frames || 0) + ' 帧';
+      el.appendChild(ce('span', 'redstrip__detail', item.detail || ''));
+      if (item.firstSeenAt) el.appendChild(ce('span', 'redstrip__time', '首见 ' + fmtTime(item.firstSeenAt)));
+      el.title = (item.detail || '') + (item.firstSeenAt ? ' · 首见 ' + fmtTime(item.firstSeenAt) : '')
+        + ' · 持续 ' + (item.frames || 0) + ' 帧 · 点击跳到相关面板';
+      (function (sourceId) {
+        el.addEventListener('click', function () {
+          scrollToPanel(sourceId === 'roadmap' ? dom.panelRoadmap : dom.panelTrees);
+        });
+      })(item.sourceId);
       dom.redStripItems.appendChild(el);
     }
     if (dom.redStripMore) {
@@ -504,16 +515,23 @@
         var collapsed = S.collapsedMs.has(msKey);
         var msBox = ce('div', 'rmtl__ms' + (collapsed ? ' is-collapsed' : ''));
         var head = ce('div', 'rmtl__ms-head');
+        head.setAttribute('role', 'button');
+        head.setAttribute('tabindex', '0');
+        head.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
         head.appendChild(ce('span', 'rmtl__ms-caret', '▾'));
         head.appendChild(ce('span', '', ms.label));
         head.appendChild(ce('span', 'rmtl__ms-count', ms.items.length + ' 事项'));
-        (function (key) {
-          head.addEventListener('click', function () {
+        (function (key, headEl) {
+          var toggle = function () {
             if (S.collapsedMs.has(key)) S.collapsedMs.delete(key);
             else S.collapsedMs.add(key);
             renderRoadmap();
+          };
+          headEl.addEventListener('click', toggle);
+          headEl.addEventListener('keydown', function (ev) {
+            if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); toggle(); }
           });
-        })(msKey);
+        })(msKey, head);
         msBox.appendChild(head);
         var itemsBox = ce('div', 'rmtl__items');
         for (var k = 0; k < ms.items.length; k++) itemsBox.appendChild(buildRoadmapItem(ms.items[k]));
@@ -541,24 +559,35 @@
     var chainBox = ce('div', 'rmitem__chains');
     var cs = safeArr(it.chains);
     var lastFact = 0;
+    var itemKey = String(it.id || it.title || '');
+    var chainsExpanded = S.expandedRoadmapChains.has(itemKey);
+    var shownChains = chainsExpanded ? cs.length : Math.min(cs.length, 3);
     for (var i = 0; i < cs.length; i++) {
       var c = cs[i];
       var key = (c.machine ? c.machine : '_local') + ':' + c.base;
       var lf = S.chainLastFact.get(key);
       if (lf && lf > lastFact) lastFact = lf;
-      if (i >= 3) continue;
+      if (i >= shownChains) continue;
       var label = (c.machine ? '[' + c.machine + '] ' : '') + c.base + (c.assignee ? ' → ' + c.assignee : '') + ' · ' + c.status;
-      var chip = ce('span', 'tag tag--mono', label);
-      chip.title = '点击在工作树时间线中定位';
-      chip.style.cursor = 'pointer';
+      var chip = ce('button', 'tag tag--mono rmchain', label);
+      chip.type = 'button';
+      chip.title = '在工作树时间线中定位这条链';
       (function (base) {
         chip.addEventListener('click', function () { focusChain(base); });
       })(c.base);
       chainBox.appendChild(chip);
     }
     if (cs.length > 3) {
-      var more = ce('span', 'tag tag--mono', '+' + (cs.length - 3) + ' 条链');
-      more.title = cs.slice(3).map(function (c) { return c.base + ' · ' + c.status; }).join('\n');
+      var more = ce('button', 'tag tag--mono rmchain rmchain--more', chainsExpanded ? '收起其余链' : ('+' + (cs.length - 3) + ' 条链'));
+      more.type = 'button';
+      more.title = chainsExpanded ? '收起' : cs.slice(3).map(function (c) { return c.base + ' · ' + c.status; }).join('\n');
+      (function (id) {
+        more.addEventListener('click', function () {
+          if (S.expandedRoadmapChains.has(id)) S.expandedRoadmapChains.delete(id);
+          else S.expandedRoadmapChains.add(id);
+          renderRoadmap();
+        });
+      })(itemKey);
       chainBox.appendChild(more);
     }
     if (cs.length) card.appendChild(chainBox);
@@ -610,8 +639,8 @@
     g.wtY = g.reportBusY + TOPO_VGAP.toWt * v;
     g.laneH = g.wtY + g.wtH + TOPO_VGAP.bottom * v;
     g.nameMax = Math.max(10, Math.floor((g.nodeW - 26) / 6.9));
-    g.roleMax = Math.max(12, Math.floor((g.nodeW - 20) / 6.0));
-    g.metaMax = Math.max(12, Math.floor((g.nodeW - 26) / 6.2));
+    g.roleMax = Math.max(12, Math.floor((g.nodeW - 20) / 6.5));
+    g.metaMax = Math.max(12, Math.floor((g.nodeW - 26) / 6.5));
     return g;
   }
 
@@ -808,9 +837,9 @@
       // notice：主脑 → notice 总线 → 各执行者（同样在最后一个执行者处拐进节点）
       var pNotice = [[coordRight, coordCY], [T.mailX + T.mailW + 26, coordCY], [T.mailX + T.mailW + 26, noticeBusY], [lastNoticeStubX, noticeBusY], [lastNoticeStubX, agentY]];
       out.edges.push({ id: 'e:notice:' + mid + ':bus', type: 'notice', d: ortho(pNotice, T.radius) });
-      out.labels.push({ x: T.mailX + T.mailW + 8, y: taskBusY - 7, text: '派单环', cls: 'topo__label topo__label--task' });
-      out.labels.push({ x: T.mailX + T.mailW + 8, y: reportBusY - 7, text: '报告环', cls: 'topo__label topo__label--report' });
-      out.labels.push({ x: T.mailX + T.mailW + 34, y: noticeBusY - 7, text: 'notice', cls: 'topo__label topo__label--notice' });
+      out.labels.push({ x: T.mailX + T.mailW + 8, y: taskBusY - 10, text: '派单环', cls: 'topo__label topo__label--task' });
+      out.labels.push({ x: T.mailX + T.mailW + 8, y: reportBusY - 12, text: '报告环', cls: 'topo__label topo__label--report' });
+      out.labels.push({ x: T.mailX + T.mailW + 34, y: noticeBusY - 10, text: 'notice', cls: 'topo__label topo__label--notice' });
 
       for (var ei = 0; ei < execInfos.length; ei++) {
         var info = execInfos[ei];
@@ -944,12 +973,43 @@
     }
     for (i = 0; i < model.nodes.length; i++) {
       var nd = model.nodes[i];
-      parts.push('N' + nd.key + ':' + nd.cls + ',' + round1(nd.x) + ',' + round1(nd.y) + ',' + round1(nd.w) + ',' + round1(nd.h) + ',' + nd.name + ',' + nd.role + ',' + nd.meta);
+      // 只签结构（身份 / 类型 / 几何）；文字单独签名，文字变化走原地更新而不是整图重建
+      parts.push('N' + nd.key + ':' + nd.cls + ',' + round1(nd.x) + ',' + round1(nd.y) + ',' + round1(nd.w) + ',' + round1(nd.h));
     }
     for (i = 0; i < model.edges.length; i++) parts.push('E' + model.edges[i].id + ':' + model.edges[i].type + ',' + model.edges[i].d);
     for (i = 0; i < model.flows.length; i++) parts.push('F' + model.flows[i].id + ':' + model.flows[i].kind + ',' + model.flows[i].d);
-    for (i = 0; i < model.labels.length; i++) parts.push('T' + round1(model.labels[i].x) + ',' + round1(model.labels[i].y) + ',' + model.labels[i].text);
+    for (i = 0; i < model.labels.length; i++) parts.push('T' + round1(model.labels[i].x) + ',' + round1(model.labels[i].y));
     return parts.join('|');
+  }
+
+  function topoTextSignature(model) {
+    var parts = [];
+    var i;
+    for (i = 0; i < model.nodes.length; i++) {
+      var nd = model.nodes[i];
+      parts.push(nd.key + '|' + nd.name + '|' + nd.role + '|' + nd.meta + '|' + (nd.title || ''));
+    }
+    for (i = 0; i < model.labels.length; i++) parts.push(model.labels[i].text);
+    return parts.join('|');
+  }
+
+  // 结构没变、只有文字变了：原地改文字，不重建 DOM、不打断飞行中的投递光效
+  function applyTopoTexts(model) {
+    for (var n = 0; n < model.nodes.length; n++) {
+      var node = model.nodes[n];
+      var rec = S.topoNodes.get(node.key);
+      if (!rec || !rec.refs) continue;
+      if (rec.refs.name) rec.refs.name.textContent = node.name;
+      if (rec.refs.role) rec.refs.role.textContent = node.role;
+      if (rec.refs.meta) rec.refs.meta.textContent = node.meta;
+      if (rec.refs.title) rec.refs.title.textContent = node.title || node.name;
+      rec.name = node.name || node.key;
+      rec.el.setAttribute('aria-label', node.title || node.name);
+    }
+    for (var l = 0; l < model.labels.length; l++) {
+      var lr = S.topoLabelEls && S.topoLabelEls[l];
+      if (lr && lr.el) lr.el.textContent = model.labels[l].text;
+    }
   }
 
   function renderTopo() {
@@ -961,20 +1021,23 @@
     if (dom.topoHint) {
       var cfg = sources().config;
       var missing = cfg && cfg.state === 'error' && cfg.code === 'COCKPIT_CONFIG_MISSING';
-      dom.topoHint.textContent = (missing ? '未找到 teamwork.config.json：框架不预设名册 · ' : '')
-        + '滚轮缩放 · 拖拽平移 · 点击节点聚焦 · Esc 取消聚焦';
+      S.topoHintPrefix = missing ? '未找到 teamwork.config.json：框架不预设名册 · ' : '';
     }
     svg.style.width = Math.round(model.width * fit.scale) + 'px';
     svg.style.height = Math.round(model.height * fit.scale) + 'px';
     // 拓扑事实与几何都没变：只改尺寸，保留正在播放的投递光效与既有 DOM
     var sig = topoSignature(model);
+    var textSig = topoTextSignature(model);
     if (S.topoSig === sig && svg.firstChild) {
+      if (S.topoTextSig !== textSig) applyTopoTexts(model);
+      S.topoTextSig = textSig;
       var keepVp = currentViewport();
       if (keepVp) applyTopoView(keepVp);
       applyFocus();
       return;
     }
     S.topoSig = sig;
+    S.topoTextSig = textSig;
     cancelAllParticles();
     clear(svg);
     S.flows = new Map();
@@ -1026,11 +1089,13 @@
       edgesG.appendChild(path);
     }
 
+    S.topoLabelEls = [];
     for (var lb = 0; lb < model.labels.length; lb++) {
       var label = model.labels[lb];
       var labelEl = sv('text', { class: label.cls, x: round1(label.x), y: round1(label.y) });
       labelEl.textContent = label.text;
       edgesG.appendChild(labelEl);
+      S.topoLabelEls.push({ el: labelEl, text: label.text });
     }
 
     for (var n = 0; n < model.nodes.length; n++) {
@@ -1048,16 +1113,18 @@
       }
       g.appendChild(sv('rect', { class: 'topo__node-box', x: round1(node.x), y: round1(node.y), width: round1(node.w), height: round1(node.h), rx: 10, ry: 10 }));
       var compactNode = node.h <= 40;
+      var roleT = null;
+      var metaT = null;
       var nameT = sv('text', { class: 'topo__node-name', x: round1(node.x + 12), y: round1(node.y + (compactNode ? 17 : 20)) });
       nameT.textContent = node.name;
       g.appendChild(nameT);
       if (node.role) {
-        var roleT = sv('text', { class: 'topo__node-role', x: round1(node.x + 12), y: round1(node.y + (compactNode ? 29 : 35)) });
+        roleT = sv('text', { class: 'topo__node-role', x: round1(node.x + 12), y: round1(node.y + (compactNode ? 29 : 35)) });
         roleT.textContent = node.role;
         g.appendChild(roleT);
       }
       if (node.meta) {
-        var metaT = sv('text', { class: 'topo__node-meta', x: round1(node.x + 12), y: round1(node.y + (node.role ? 48 : (node.h <= 40 ? 30 : 36))) });
+        metaT = sv('text', { class: 'topo__node-meta', x: round1(node.x + 12), y: round1(node.y + (node.role ? 48 : (node.h <= 40 ? 30 : 36))) });
         metaT.textContent = node.meta;
         g.appendChild(metaT);
       }
@@ -1067,15 +1134,25 @@
       var titleEl = sv('title');
       titleEl.textContent = node.title || node.name;
       g.appendChild(titleEl);
-      (function (key, searchText) {
-        g.addEventListener('click', function (ev) {
-          ev.stopPropagation();
+      (function (key, searchText, nodeEl) {
+        var toggleFocus = function () {
           S.focusKey = S.focusKey === key ? null : key;
           applyFocus();
+        };
+        nodeEl.setAttribute('role', 'button');
+        nodeEl.setAttribute('tabindex', '0');
+        nodeEl.setAttribute('aria-pressed', 'false');
+        nodeEl.setAttribute('aria-label', node.title || node.name);
+        nodeEl.addEventListener('click', function (ev) { ev.stopPropagation(); toggleFocus(); });
+        nodeEl.addEventListener('keydown', function (ev) {
+          if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); ev.stopPropagation(); toggleFocus(); }
         });
-      })(node.key, node.search);
+      })(node.key, node.search, g);
       nodesG.appendChild(g);
-      S.topoNodes.set(node.key, { el: g, search: node.search || '' });
+      S.topoNodes.set(node.key, {
+        el: g, search: node.search || '', name: node.name || node.key,
+        refs: { name: nameT, role: roleT, meta: metaT, title: titleEl }
+      });
     }
 
     for (var f = 0; f < model.flows.length; f++) {
@@ -1093,6 +1170,7 @@
   function applyTopoView(viewport) {
     var v = S.view;
     viewport.setAttribute('transform', 'translate(' + round1(v.tx) + ' ' + round1(v.ty) + ') scale(' + round1(v.scale) + ')');
+    if (dom.topoZoomPct) dom.topoZoomPct.textContent = Math.round(v.scale * 100) + '%';
   }
 
   function applyFocus() {
@@ -1110,7 +1188,15 @@
       if (focus) dim = key !== focus && !isRelated(key, focus);
       el.classList.toggle('is-dim', dim);
       el.classList.toggle('is-selected', focus === key);
+      el.setAttribute('aria-pressed', focus === key ? 'true' : 'false');
     });
+    if (dom.topoHint) {
+      var focusRec = focus ? S.topoNodes.get(focus) : null;
+      dom.topoHint.textContent = (S.topoHintPrefix || '')
+        + (focusRec
+          ? ('已聚焦 ' + (focusRec.name || focus) + ' · Esc 取消聚焦 · 滚轮缩放 · 拖拽平移')
+          : '滚轮缩放 · 拖拽平移 · 点击节点聚焦 · Esc 取消聚焦');
+    }
     if (focus && S.topoFx) {
       S.flows.forEach(function (flow) {
         if (flow.from !== focus && flow.to !== focus) return;
@@ -1309,6 +1395,100 @@
     }
   }
 
+  /* ---------- 投递便签（任务书 / 报告 / notice 落箱） ---------- */
+
+  function fileFromEvent(ev) {
+    var name = eventFileName(ev);
+    if (!name) return null;
+    return fileByName(name);
+  }
+
+  function chainBaseFromFileName(name) {
+    return String(name || '')
+      .replace(/\.md$/i, '')
+      .replace(/^(task|report)-/, '')
+      .replace(/-notice\d*$/, '')
+      .replace(/-[^-@]+@[^-@]+$/, '');
+  }
+
+  function deliverySentence(kind, from, to) {
+    var a = from || '未知发送方';
+    var b = to || '未知接收方';
+    if (kind === 'task') return a + ' 把任务书投进了 ' + b + ' 的信箱';
+    if (kind === 'report') return a + ' 的报告回到了 ' + b + ' 的信箱';
+    return a + ' 给 ' + b + ' 发了一条协调通知（不构成合同变更）';
+  }
+
+  // 文字动态：一句话逐字打出来（reduced-motion / 已播过 / 静态批次直接给全文）
+  function typeInto(el, text, key) {
+    if (key) S.typedNotes.add(key);
+    el.classList.add('is-typing');
+    el.textContent = '';
+    var i = 0;
+    var step = function () {
+      i += 1;
+      el.textContent = text.slice(0, i);
+      if (i < text.length) setTimeout(step, 26);
+      else el.classList.remove('is-typing');
+    };
+    setTimeout(step, 140);
+  }
+
+  function buildDeliveryNote(ev, batch) {
+    if (!ev || String(ev.type) !== 'file_added') return null;
+    var kind = eventFileKind(ev);
+    if (kind !== 'task' && kind !== 'report' && kind !== 'notice') return null;
+    var name = eventFileName(ev);
+    var pair = parsePair(name, agentIdsOf(machines()));
+    var from = pair ? pair.from : '';
+    var to = pair ? pair.to : '';
+    var note = ce('article', 'note note--' + kind + (batch.isStatic ? '' : ' note--fresh'));
+
+    var head = ce('div', 'note__head');
+    head.appendChild(ce('span', 'note__pin'));
+    head.appendChild(ce('span', 'note__kind', kind === 'task' ? '派单' : (kind === 'report' ? '报告' : 'notice')));
+    if (from || to) {
+      var dir = ce('span', 'note__dir');
+      dir.appendChild(ce('b', '', from || '?'));
+      dir.appendChild(ce('i', 'note__arrow', '→'));
+      dir.appendChild(ce('b', '', to || '?'));
+      head.appendChild(dir);
+    }
+    head.appendChild(ce('span', 'note__time', fmtTime(ev.at)));
+    note.appendChild(head);
+
+    var base = chainBaseFromFileName(name);
+    var title = ce('div', 'note__title', base || name || '投递');
+    title.title = name || '';
+    note.appendChild(title);
+
+    var say = ce('p', 'note__say');
+    note.appendChild(say);
+    var sentence = deliverySentence(kind, from, to);
+    var key = String(batch.frameId || '') + '|' + String(ev.evidence || name);
+    if (batch.isStatic || S.reduced || S.typedNotes.has(key)) say.textContent = sentence;
+    else typeInto(say, sentence, key);
+
+    // 证据路径放在 title 里（卡片上不再单独占一行，保证一屏看全）
+    var evidence = String(ev.evidence || name || '');
+    var file = fileFromEvent(ev);
+    if (file) {
+      note.classList.add('note--action');
+      note.setAttribute('role', 'button');
+      note.setAttribute('tabindex', '0');
+      note.title = '点击查看正文 · ' + evidence;
+      (function (f, t) {
+        note.addEventListener('click', function () { openFileDrawer(f, t); });
+        note.addEventListener('keydown', function (e) {
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openFileDrawer(f, t); }
+        });
+      })(file, name);
+    } else {
+      note.title = evidence;
+    }
+    return note;
+  }
+
   function renderStage() {
     var body = dom.stageBody;
     if (!body) return;
@@ -1331,6 +1511,8 @@
       var chips = ce('div', 'stage__chips');
       for (var i = 0; i < batch.events.length; i++) {
         var ev = batch.events[i];
+        var note = buildDeliveryNote(ev, batch);
+        if (note) { chips.appendChild(note); continue; }
         var info = describeEvent(ev);
         var chip = ce('span', 'chip-ev chip-ev--' + String(ev.type || 'event') + (batch.isStatic ? '' : ' chip-ev--fresh'));
         chip.appendChild(ce('span', 'chip-ev__type', String(ev.type || 'event')));
@@ -1341,7 +1523,24 @@
           chip.appendChild(evidEl);
         }
         if (info.tag) chip.appendChild(makeTag('tag tag--fact', info.tag));
+        chip.appendChild(ce('span', 'chip-ev__time', fmtTime(ev.at)));
         chip.title = '采集于 ' + fmtTime(ev.at);
+        // 只有能打开正文的事件才做成可点；其余是静态信息，不给「像按钮」的样式
+        var file = fileFromEvent(ev);
+        if (file) {
+          chip.classList.add('chip-ev--action');
+          chip.setAttribute('role', 'button');
+          chip.setAttribute('tabindex', '0');
+          chip.title = '点击查看该文件正文';
+          (function (f, title) {
+            chip.addEventListener('click', function () { openFileDrawer(f, title); });
+            chip.addEventListener('keydown', function (e) {
+              if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openFileDrawer(f, title); }
+            });
+          })(file, eventFileName(ev) || String(ev.evidence || '文件'));
+        } else {
+          chip.classList.add('chip-ev--static');
+        }
         chips.appendChild(chip);
       }
       wrap.appendChild(chips);
@@ -1473,29 +1672,44 @@
       head.appendChild(ce('span', 'wt__caret', '▾'));
       head.appendChild(ce('span', 'wt__alias', grp.alias));
       var meta = ce('span', 'wt__meta');
+      // 先放最重要的计数，再放分支，最后放状态标记（最多 2 枚，其余收进 +N 的 title）
+      meta.appendChild(makeTag('tag tag--mono', '活跃 ' + grp.active.length + ' · 已归档 ' + grp.archived.length));
+      var flags = [];
       if (grp.row) {
-        if (grp.row.remote) meta.appendChild(makeTag('tag tag--void', '他机 · 不可观测'));
-        if (grp.row.registered === false) meta.appendChild(makeTag('tag tag--fact', '未注册'));
-        if (grp.row.missing) meta.appendChild(makeTag('tag tag--fact', '缺失'));
-        if (grp.row.conflictsMain) meta.appendChild(makeTag('tag tag--fact', '撞主树'));
-        if (grp.row.mailboxAbnormal) meta.appendChild(makeTag('tag tag--fact', '信箱异常'));
+        if (grp.row.remote) flags.push({ cls: 'tag tag--void', text: '他机 · 不可观测' });
+        if (grp.row.registered === false) flags.push({ cls: 'tag tag--fact', text: '未注册' });
+        if (grp.row.missing) flags.push({ cls: 'tag tag--fact', text: '缺失' });
+        if (grp.row.conflictsMain) flags.push({ cls: 'tag tag--fact', text: '撞主树' });
+        if (grp.row.mailboxAbnormal) flags.push({ cls: 'tag tag--fact', text: '信箱异常' });
+        if (grp.row.syncEligible === false) flags.push({ cls: 'tag tag--fact', text: '不可换基' });
         meta.appendChild(makeTag('tag tag--mono', grp.row.branch ? truncateText(String(grp.row.branch), 18) : (grp.row.detached ? 'detached' : shortHash(grp.row.head))));
         var dirtyN = safeArr(grp.row.dirty).length;
         if (dirtyN) meta.appendChild(makeTag('tag tag--mono', 'dirty ' + dirtyN));
-        if (grp.row.syncEligible === false) meta.appendChild(makeTag('tag tag--fact', '不可换基'));
       } else if (grp.isVoid) {
-        meta.appendChild(makeTag('tag tag--void', '仅信箱同步'));
+        flags.push({ cls: 'tag tag--void', text: '仅信箱同步' });
       }
-      meta.appendChild(makeTag('tag tag--mono', '活跃 ' + grp.active.length + ' · 已归档 ' + grp.archived.length));
+      for (var fi = 0; fi < Math.min(2, flags.length); fi++) meta.appendChild(makeTag(flags[fi].cls, flags[fi].text));
+      if (flags.length > 2) {
+        var moreFlags = makeTag('tag tag--mono', '+' + (flags.length - 2));
+        moreFlags.title = flags.slice(2).map(function (f) { return f.text; }).join(' · ');
+        meta.appendChild(moreFlags);
+      }
       head.appendChild(meta);
-      (function (key, hasActive) {
-        head.addEventListener('click', function () {
+      head.setAttribute('role', 'button');
+      head.setAttribute('tabindex', '0');
+      head.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+      (function (key, hasActive, headEl) {
+        var toggle = function () {
           if (S.collapsedGroups.has(key)) { S.collapsedGroups.delete(key); S.expandedGroups.add(key); }
           else if (hasActive) { S.collapsedGroups.add(key); }
           else { S.expandedGroups.delete(key); S.collapsedGroups.add(key); }
           renderTrees();
+        };
+        headEl.addEventListener('click', toggle);
+        headEl.addEventListener('keydown', function (ev) {
+          if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); toggle(); }
         });
-      })(grp.key, grp.active.length > 0);
+      })(grp.key, grp.active.length > 0, head);
       box.appendChild(head);
 
       var bodyBox = ce('div', 'wt__body');
@@ -1584,7 +1798,7 @@
       var step = ce('li', 'wtstep');
       step.setAttribute('data-kind', entry.kind);
       step.setAttribute('data-area', entry.area);
-      step.setAttribute('tabindex', '0');
+      step.setAttribute('tabindex', i === 0 ? '0' : '-1');
       step.appendChild(ce('span', 'wtstep__ver', entryLabel(entry)));
       var nameEl = ce('span', 'wtstep__name');
       appendBreakable(nameEl, entry.name);
@@ -1599,6 +1813,19 @@
       list.appendChild(step);
     }
     wrap.appendChild(list);
+    // 漫游焦点：整条链只占一个 Tab 位，↑/↓ 在步骤间移动
+    list.addEventListener('keydown', function (ev) {
+      if (ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp') return;
+      var items = Array.prototype.slice.call(list.querySelectorAll('.wtstep'));
+      var idx = items.indexOf(document.activeElement);
+      if (idx < 0) return;
+      ev.preventDefault();
+      var next = items[Math.min(items.length - 1, Math.max(0, idx + (ev.key === 'ArrowDown' ? 1 : -1)))];
+      if (!next) return;
+      for (var k = 0; k < items.length; k++) items[k].setAttribute('tabindex', '-1');
+      next.setAttribute('tabindex', '0');
+      next.focus();
+    });
     if (entries.length > cap) {
       var more = ce('button', 'wtchain__more', expanded ? '收起步骤' : ('展开其余 ' + (entries.length - cap) + ' 步（共 ' + entries.length + ' 步）'));
       more.type = 'button';
@@ -1618,6 +1845,10 @@
 
   function openDrawer(title) {
     if (!dom.drawer) return;
+    if (dom.drawer.hidden) {
+      var active = document.activeElement;
+      S.drawerReturnFocus = active && active !== document.body && document.contains(active) ? active : null;
+    }
     dom.drawer.hidden = false;
     if (dom.drawerTitle) dom.drawerTitle.textContent = title || '—';
     if (dom.drawerMeta) clear(dom.drawerMeta);
@@ -1625,6 +1856,7 @@
     requestAnimationFrame(function () {
       if (dom.drawer) dom.drawer.classList.add('is-open');
       if (dom.drawerBackdrop) dom.drawerBackdrop.classList.add('is-open');
+      if (dom.drawerClose) dom.drawerClose.focus();
     });
   }
 
@@ -1633,6 +1865,10 @@
     dom.drawer.classList.remove('is-open');
     if (dom.drawerBackdrop) dom.drawerBackdrop.classList.remove('is-open');
     setTimeout(function () { if (dom.drawer) dom.drawer.hidden = true; }, 260);
+    var back = S.drawerReturnFocus;
+    S.drawerReturnFocus = null;
+    if (back && back.focus && document.contains(back)) { try { back.focus(); } catch (e) { /* 节点可能已重绘 */ } }
+    else if (dom.search && dom.search.focus) { try { dom.search.focus(); } catch (e2) { /* ignore */ } }
   }
 
   function openEntryDrawer(entry, chain) {
@@ -1644,23 +1880,30 @@
       dom.drawerMeta.appendChild(makeBadge(chain.status));
       dom.drawerMeta.appendChild(makeTag('tag tag--mono', entry.area === 'archive' ? '归档区' : '活跃区'));
     }
+    openFileDrawer(fileByName(entry.name), entry.name);
+  }
+
+  function openFileDrawer(file, title) {
     var body = dom.drawerBody;
+    if (!body) return;
+    if (dom.drawer && dom.drawer.hidden) openDrawer(title);
+    if (dom.drawerTitle && title) dom.drawerTitle.textContent = title;
+    clear(body);
     var pre = ce('pre', 'drawer__pre', '读取中…');
-    if (body) body.appendChild(pre);
-    var file = fileByName(entry.name);
+    body.appendChild(pre);
     if (!file || !S.core || !S.core.api || !S.core.api.fetchFile) {
       pre.textContent = '未在快照中找到该文件的可读路径（state.files 无匹配条目）。';
       return;
     }
     S.core.api.fetchFile(file.root, file.rootRelPath).then(function (text) {
-      if (!body) return;
       clear(body);
       var raw = String(text || '');
       var parts = splitFrontMatter(raw);
       var toggle = ce('button', 'btn btn--ghost drawer__toggle', '查看原文');
       toggle.type = 'button';
       var view = ce('div', 'drawer__view');
-      if (parts.fm) view.appendChild(renderFrontMatter(parts.fm));
+      var fmBox = parts.fm ? renderFrontMatter(parts.fm) : null;
+      if (fmBox) view.appendChild(fmBox);
       var art = ce('article', 'markdown drawer__md');
       art.appendChild(renderMarkdown(parts.body, { repoAssets: false }));
       dropUnresolvableImages(art);
@@ -1672,12 +1915,12 @@
         var showRaw = !art.hidden;
         art.hidden = showRaw;
         rawPre.hidden = !showRaw;
+        if (fmBox) fmBox.hidden = showRaw; // 原文里已含 front matter，不重复展示
         toggle.textContent = showRaw ? '查看渲染' : '查看原文';
       });
       body.appendChild(toggle);
       body.appendChild(view);
     }).catch(function (error) {
-      if (!body) return;
       clear(body);
       pre.textContent = '读取失败：' + (error && error.message ? error.message : String(error));
       body.appendChild(pre);
@@ -1945,6 +2188,7 @@
     renderTopo();
     renderTrees();
     renderStatusbar();
+    renderSearchCount();
     flushFlows();
   }
 
@@ -1982,7 +2226,9 @@
       dom.btnTheme.addEventListener('click', function () {
         var root = document.documentElement;
         root.setAttribute('data-theme', root.getAttribute('data-theme') === 'light' ? 'dark' : 'light');
+        syncThemeButton();
       });
+      syncThemeButton();
     }
     if (dom.btnPause) {
       dom.btnPause.addEventListener('click', function () { togglePause(); });
@@ -2109,7 +2355,13 @@
   }
 
   function scrollToPanel(panel) {
-    if (panel && panel.scrollIntoView) panel.scrollIntoView({ block: 'nearest', behavior: S.reduced ? 'auto' : 'smooth' });
+    if (!panel) return;
+    // 真正的滚动容器是面板内的 .panel__body：先把它滚回顶部，再闪一下提示「跳到这里了」
+    var body = panel.querySelector ? panel.querySelector('.panel__body') : null;
+    if (body) body.scrollTop = 0;
+    panel.classList.add('is-flash');
+    setTimeout(function () { panel.classList.remove('is-flash'); }, 900);
+    if (panel.scrollIntoView) panel.scrollIntoView({ block: 'nearest', behavior: S.reduced ? 'auto' : 'smooth' });
   }
 
   function currentViewport() {
@@ -2126,7 +2378,36 @@
     if (S.core && S.core.pause) S.core.pause(S.paused);
     if (dom.btnPause) dom.btnPause.setAttribute('aria-pressed', S.paused ? 'true' : 'false');
     if (dom.btnPauseText) dom.btnPauseText.textContent = S.paused ? '继续' : '暂停';
+    // 图标随状态切换：暂停态显示播放三角，运行态显示双竖线
+    if (dom.btnPauseIcon) {
+      dom.btnPauseIcon.setAttribute('d', S.paused ? 'M5.5 3.6v8.8l7-4.4z' : 'M5 3.5v9M11 3.5v9');
+      dom.btnPauseIcon.setAttribute('fill', S.paused ? 'currentColor' : 'none');
+    }
     if (S.paused) cancelAllParticles();
+  }
+
+  function syncThemeButton() {
+    if (!dom.btnTheme) return;
+    var light = document.documentElement.getAttribute('data-theme') === 'light';
+    dom.btnTheme.setAttribute('aria-pressed', light ? 'true' : 'false');
+    dom.btnTheme.title = (light ? '当前浅色 · 切换到深色' : '当前深色 · 切换到浅色') + '（t）';
+    var icon = document.getElementById('btnThemeIcon');
+    if (icon) {
+      icon.setAttribute('d', light
+        ? 'M8 5.4a2.6 2.6 0 1 0 0 5.2a2.6 2.6 0 0 0 0-5.2zM8 2.2v1.6M8 12.2v1.6M2.2 8h1.6M12.2 8h1.6M4 4l1.1 1.1M10.9 10.9L12 12M4 12l1.1-1.1M10.9 5.1L12 4'
+        : 'M13 9.6A5.4 5.4 0 0 1 6.4 3a5.5 5.5 0 1 0 6.6 6.6Z');
+    }
+  }
+
+  function renderSearchCount() {
+    if (!dom.searchCount) return;
+    if (!S.search) { dom.searchCount.textContent = ''; dom.searchCount.hidden = true; return; }
+    var itemN = items().filter(function (it) {
+      return matchesSearch([it.title, it.id, it.initiative, it.milestone, it.execution].join(' '));
+    }).length;
+    var chainN = chains().filter(function (c) { return matchesSearch(chainSearchText(c)); }).length;
+    dom.searchCount.hidden = false;
+    dom.searchCount.textContent = '匹配 ' + itemN + ' 事项 · ' + chainN + ' 链';
   }
 
   /* ---------- 计时器（真实连续量） ---------- */
