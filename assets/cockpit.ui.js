@@ -1038,11 +1038,12 @@
       var g = sv('g', { class: node.cls });
       g.setAttribute('data-key', node.key);
       if (node.working) {
-        // 在办态：呼吸光环（由链事实推演，不是存活探测）
+        // 在办态：沿节点边框走的一道光（pathLength 归一化，由链事实推演，不是存活探测）
         g.appendChild(sv('rect', {
           class: 'topo__node-halo',
-          x: round1(node.x - 5), y: round1(node.y - 5),
-          width: round1(node.w + 10), height: round1(node.h + 10), rx: 14, ry: 14
+          x: round1(node.x), y: round1(node.y),
+          width: round1(node.w), height: round1(node.h), rx: 10, ry: 10,
+          pathLength: 1
         }));
       }
       g.appendChild(sv('rect', { class: 'topo__node-box', x: round1(node.x), y: round1(node.y), width: round1(node.w), height: round1(node.h), rx: 10, ry: 10 }));
@@ -1061,7 +1062,7 @@
         g.appendChild(metaT);
       }
       if (node.working) {
-        g.appendChild(sv('circle', { class: 'topo__node-pulse', cx: round1(node.x + node.w - 11), cy: round1(node.y + 11), r: 3 }));
+        g.appendChild(sv('circle', { class: 'topo__node-pulse', cx: round1(node.x + node.w - 11), cy: round1(node.y + 11), r: 2.4 }));
       }
       var titleEl = sv('title');
       titleEl.textContent = node.title || node.name;
@@ -1643,18 +1644,76 @@
       dom.drawerMeta.appendChild(makeBadge(chain.status));
       dom.drawerMeta.appendChild(makeTag('tag tag--mono', entry.area === 'archive' ? '归档区' : '活跃区'));
     }
+    var body = dom.drawerBody;
     var pre = ce('pre', 'drawer__pre', '读取中…');
-    if (dom.drawerBody) dom.drawerBody.appendChild(pre);
+    if (body) body.appendChild(pre);
     var file = fileByName(entry.name);
     if (!file || !S.core || !S.core.api || !S.core.api.fetchFile) {
       pre.textContent = '未在快照中找到该文件的可读路径（state.files 无匹配条目）。';
       return;
     }
     S.core.api.fetchFile(file.root, file.rootRelPath).then(function (text) {
-      pre.textContent = text;
+      if (!body) return;
+      clear(body);
+      var raw = String(text || '');
+      var parts = splitFrontMatter(raw);
+      var toggle = ce('button', 'btn btn--ghost drawer__toggle', '查看原文');
+      toggle.type = 'button';
+      var view = ce('div', 'drawer__view');
+      if (parts.fm) view.appendChild(renderFrontMatter(parts.fm));
+      var art = ce('article', 'markdown drawer__md');
+      art.appendChild(renderMarkdown(parts.body, { repoAssets: false }));
+      dropUnresolvableImages(art);
+      var rawPre = ce('pre', 'drawer__pre', raw);
+      rawPre.hidden = true;
+      view.appendChild(art);
+      view.appendChild(rawPre);
+      toggle.addEventListener('click', function () {
+        var showRaw = !art.hidden;
+        art.hidden = showRaw;
+        rawPre.hidden = !showRaw;
+        toggle.textContent = showRaw ? '查看渲染' : '查看原文';
+      });
+      body.appendChild(toggle);
+      body.appendChild(view);
     }).catch(function (error) {
+      if (!body) return;
+      clear(body);
       pre.textContent = '读取失败：' + (error && error.message ? error.message : String(error));
+      body.appendChild(pre);
     });
+  }
+
+  /* 任务书 / 报告正文：front matter 单独成块，正文走与 README 同一套安全 Markdown 渲染 */
+  function splitFrontMatter(text) {
+    var src = String(text || '');
+    var m = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(src);
+    if (!m) return { fm: null, body: src };
+    return { fm: m[1], body: src.slice(m[0].length) };
+  }
+
+  function renderFrontMatter(fm) {
+    var box = ce('div', 'drawer__fm');
+    var lines = String(fm).split(/\r?\n/);
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i];
+      if (!line.trim()) continue;
+      var at = line.indexOf(':');
+      if (at <= 0) { box.appendChild(ce('div', 'drawer__fm-raw', line)); continue; }
+      var row = ce('div', 'drawer__fm-row');
+      row.appendChild(ce('span', 'drawer__fm-key', line.slice(0, at).trim()));
+      row.appendChild(ce('span', 'drawer__fm-val', line.slice(at + 1).trim()));
+      box.appendChild(row);
+    }
+    return box;
+  }
+
+  function dropUnresolvableImages(root) {
+    var imgs = root.querySelectorAll('img');
+    for (var i = 0; i < imgs.length; i++) {
+      var src = imgs[i].getAttribute('src') || '';
+      if (!/^(https?:|data:|\/)/i.test(src) && imgs[i].parentNode) imgs[i].parentNode.removeChild(imgs[i]);
+    }
   }
 
   /* ---------- 项目介绍：Markdown → 安全 DOM ----------
@@ -1773,14 +1832,14 @@
     return null;
   }
 
-  function sanitizeInto(target, node) {
+  function sanitizeInto(target, node, opts) {
     var kids = node.childNodes;
     for (var i = 0; i < kids.length; i++) {
       var c = kids[i];
       if (c.nodeType === 3) { target.appendChild(document.createTextNode(c.nodeValue)); continue; }
       if (c.nodeType !== 1) continue;
       var tag = c.tagName.toLowerCase();
-      if (!ALLOW_TAGS[tag]) { sanitizeInto(target, c); continue; }
+      if (!ALLOW_TAGS[tag]) { sanitizeInto(target, c, opts); continue; }
       var el = document.createElement(tag);
       for (var a = 0; a < c.attributes.length; a++) {
         var at = c.attributes[a];
@@ -1791,6 +1850,8 @@
           var u = safeUrl(val, tag === 'img');
           if (!u) continue;
           val = u;
+          // 抽屉正文：相对路径图片不设 src（否则即使节点不挂载也会发一次失败请求）
+          if (name === 'src' && tag === 'img' && opts && opts.repoAssets === false && !/^(https?:|data:|\/)/i.test(val)) continue;
         }
         if (name === 'id') val = 'rm-' + val;
         el.setAttribute(name, val);
@@ -1803,7 +1864,8 @@
       }
       if (tag === 'img') {
         var srcAttr = el.getAttribute('src');
-        if (srcAttr && !/^(https?:|data:|\/)/i.test(srcAttr)) {
+        if (!srcAttr) continue; // 相对路径图片在抽屉正文里已被跳过：不建节点、不发请求
+        if (!/^(https?:|data:|\/)/i.test(srcAttr)) {
           var rel = srcAttr.replace(/^\.\//, '');
           var m = /^assets\/([A-Za-z0-9._-]+)$/i.exec(rel);
           if (m) el.setAttribute('src', '/repo-assets/' + m[1]);
@@ -1811,15 +1873,15 @@
         el.setAttribute('loading', 'lazy');
         el.setAttribute('referrerpolicy', 'no-referrer');
       }
-      sanitizeInto(el, c);
+      sanitizeInto(el, c, opts);
       target.appendChild(el);
     }
   }
 
-  function renderMarkdown(text) {
+  function renderMarkdown(text, opts) {
     var doc = new DOMParser().parseFromString('<body>' + mdToHtml(text) + '</body>', 'text/html');
     var frag = document.createDocumentFragment();
-    sanitizeInto(frag, doc.body);
+    sanitizeInto(frag, doc.body, opts);
     return frag;
   }
 

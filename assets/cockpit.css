@@ -1576,28 +1576,29 @@ body::after {
 .wt__archived { border-color: var(--line); }
 
 /* ================= 在办态（拓扑节点） =================
-   由链事实推演：存在指派给该 agent 且未归档的链。不代表进程存活，reduced-motion 时退化为静态标记。 */
+   由链事实推演：存在指派给该 agent 且未归档的链。不代表进程存活，reduced-motion 时退化为静态标记。
+   视觉：沿节点边框走的一道光（pathLength 归一化）+ 静态柔光 + 右上角一个呼吸小点。不用外扩方框。 */
 .topo__node-halo {
   fill: none;
   stroke: var(--cyan-2);
-  stroke-width: 1.2;
-  opacity: 0.18;
-  transform-box: fill-box;
-  transform-origin: center;
-  /* 呼吸而不是闪一下：任何一帧截下来都能看出「在办」，不是只在峰值可见 */
-  animation: topo-halo 1.9s var(--ease) infinite alternate;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-dasharray: 0.16 0.84;
+  opacity: 0.9;
+  filter: drop-shadow(0 0 4px currentColor);
+  animation: topo-halo-run 2.6s linear infinite;
   pointer-events: none;
 }
-.topo__node.is-working .topo__node-box { stroke-width: 1.6; }
+.topo__node.is-working .topo__node-box { filter: drop-shadow(0 0 9px rgba(34, 211, 238, 0.28)); }
 .topo__node-pulse { fill: var(--cyan-2); animation: topo-pulse 1.7s ease-in-out infinite; pointer-events: none; }
 .topo__node.is-dim .topo__node-halo,
 .topo__node.is-dim .topo__node-pulse { animation: none; opacity: 0.12; }
-@keyframes topo-halo {
-  0% { opacity: 0.16; transform: scale(0.99); }
-  100% { opacity: 0.62; transform: scale(1.04); }
+@keyframes topo-halo-run {
+  from { stroke-dashoffset: 0; }
+  to { stroke-dashoffset: -1; }
 }
 @keyframes topo-pulse {
-  0%, 100% { opacity: 0.3; }
+  0%, 100% { opacity: 0.4; }
   50% { opacity: 1; }
 }
 .topo__legend .lg--working {
@@ -1609,7 +1610,7 @@ body::after {
   animation: topo-pulse 1.7s ease-in-out infinite;
 }
 @media (prefers-reduced-motion: reduce) {
-  .topo__node-halo { animation: none; opacity: 0.32; transform: none; }
+  .topo__node-halo { animation: none; opacity: 0.55; }
   .topo__node-pulse { animation: none; opacity: 0.85; }
   .topo__legend .lg--working { animation: none; }
 }
@@ -1634,3 +1635,22 @@ body::after {
 /* 浅色主题：柔色块回到主题自身的 surface，保证小字对比度 */
 [data-theme='light'] .tag { background: var(--surface); }
 [data-theme='light'] .tag--fact { background: transparent; }
+
+/* ================= 任务详情抽屉：front matter + Markdown 正文 ================= */
+.drawer__md { padding: 2px 2px 10px; font-size: 13px; line-height: 1.65; }
+.drawer__md h1, .drawer__md h2 { font-size: 15px; margin: 16px 0 8px; }
+.drawer__md h3, .drawer__md h4 { font-size: 13.5px; margin: 14px 0 6px; }
+.drawer__fm {
+  display: grid;
+  gap: 3px;
+  margin: 0 0 14px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.drawer__fm-row { display: grid; grid-template-columns: 92px 1fr; gap: 10px; font-family: var(--mono); font-size: 11.5px; }
+.drawer__fm-key { color: var(--text-mute); }
+.drawer__fm-val { color: var(--text-dim); overflow-wrap: anywhere; }
+.drawer__fm-raw { font-family: var(--mono); font-size: 11.5px; color: var(--text-mute); overflow-wrap: anywhere; }
+.drawer__toggle { margin: 0 0 10px; }
