@@ -10,7 +10,6 @@
 <body>
   <div class="app" id="app" data-state="booting">
 
-    <!-- 横幅：仅在对应状态出现 -->
     <div class="banner banner--fixture" id="fixtureBanner" hidden>
       <span>FIXTURE · 非实时数据</span>
       <span class="banner__spacer"></span>
@@ -27,7 +26,7 @@
       <span class="dot dot--warn"></span>
       <span id="authText">需要凭据：请通过主仓 launcher 打开驾驶舱</span>
       <span class="banner__spacer"></span>
-      <span class="mono">node scripts/cockpit.mjs --serve --open</span>
+      <span class="mono">node scripts/cockpit.mjs --launch</span>
     </div>
 
     <header class="topbar">
@@ -52,7 +51,7 @@
       </div>
 
       <div class="topbar__meta">
-        <div class="chip" id="frameChip" title="当前帧">
+        <div class="chip" id="frameChip" title="当前帧与采集时间">
           <span>帧</span><b id="frameId">–</b>
           <span class="dim" id="capturedAt">–</span>
         </div>
@@ -63,7 +62,7 @@
           </svg>
           <span class="mono" id="pollText">–</span>
         </div>
-        <div class="chip" id="sourceChip" title="数据源健康度">
+        <div class="chip" id="sourceChip" title="数据源健康度（明细见底部状态条）">
           <span class="dot" id="sourceDot"></span>
           <span>数据源</span><b id="sourceOk">–</b><span class="dim">/</span><span class="mono" id="sourceTotal">–</span>
         </div>
@@ -76,7 +75,7 @@
       <div class="topbar__actions">
         <label class="search">
           <svg class="search__icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.6" fill="none" stroke="currentColor" stroke-width="1.6"></circle><path d="M10.6 10.6 L14 14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"></path></svg>
-          <input id="search" type="search" placeholder="搜索链 / agent / 状态" autocomplete="off" spellcheck="false">
+          <input id="search" type="search" placeholder="搜索链 / agent / 里程碑" autocomplete="off" spellcheck="false">
           <span class="kbd search__kbd">/</span>
         </label>
         <button class="btn btn--ghost" id="btnPause" type="button" aria-pressed="false" title="暂停 / 继续动效（空格）">
@@ -94,42 +93,43 @@
       </div>
     </header>
 
+    <nav class="viewbar" id="viewbar" aria-label="板块">
+      <button class="viewtab is-active" type="button" role="tab" aria-selected="true" data-view="runtime" id="viewTabRuntime">运行状态</button>
+      <button class="viewtab" type="button" role="tab" aria-selected="false" data-view="console" id="viewTabConsole">控制台</button>
+      <button class="viewtab" type="button" role="tab" aria-selected="false" data-view="readme" id="viewTabReadme">项目介绍</button>
+      <span class="viewbar__meta" id="viewMeta">只读观测面 · 零持久化 · 不写任何文件</span>
+    </nav>
+
+    <div class="view" id="viewRuntime" data-view="runtime">
+    <!-- 机检红项条：仅在有红项时出现，常亮不折叠 -->
+    <div class="redstrip" id="redStrip" hidden>
+      <span class="redstrip__label"><span class="dot dot--err"></span>机检红项</span>
+      <div class="redstrip__items" id="redStripItems"></div>
+      <button class="btn btn--ghost redstrip__more" id="redStripMore" type="button" hidden>展开全部</button>
+    </div>
+
     <main class="grid" id="grid">
-      <!-- 左列：健康度 / 红项 / 事件 -->
+      <!-- 左：路线图时间轴 -->
       <section class="col col--left">
-        <article class="panel" id="panelSources" data-panel="sources">
+        <article class="panel" id="panelRoadmap">
           <header class="panel__head">
-            <h2>数据源健康度</h2>
-            <span class="panel__meta" id="sourcesMeta"></span>
+            <h2>路线图时间轴</h2>
+            <span class="panel__meta" id="roadmapMeta"></span>
           </header>
-          <div class="panel__body" id="sourcesBody"></div>
-        </article>
-
-        <article class="panel panel--grow" id="panelAlerts" data-panel="alerts">
-          <header class="panel__head">
-            <h2>协议红项</h2>
-            <span class="panel__meta" id="alertsMeta"></span>
-          </header>
-          <div class="panel__body" id="alertsBody"></div>
-        </article>
-
-        <article class="panel panel--grow" id="panelTimeline" data-panel="timeline">
-          <header class="panel__head">
-            <h2>事件批次</h2>
-            <span class="panel__meta" id="timelineMeta"></span>
-          </header>
-          <div class="panel__body" id="timelineBody"></div>
+          <p class="panel__desc">活路线图只记待完成目标；事项状态由信箱链推导，<strong>链归档 ≠ 事项完成</strong>。轴上每个里程碑下挂事项明细与最近事实时间。</p>
+          <div class="panel__body" id="roadmapBody"></div>
         </article>
       </section>
 
-      <!-- 中列：拓扑 / 任务链 -->
+      <!-- 中：拓扑 + 投递动画展示区 -->
       <section class="col col--center">
-        <article class="panel panel--topo" id="panelTopo" data-panel="topo">
+        <article class="panel panel--topo" id="panelTopo">
           <header class="panel__head">
-            <h2>拓扑</h2>
+            <h2>拓扑 · 派单与报告闭环</h2>
             <div class="topo__legend" aria-label="图例">
-              <span><i class="lg--task"></i>任务书</span>
-              <span><i class="lg--report"></i>报告</span>
+              <span><i class="lg--task"></i>派单环</span>
+              <span><i class="lg--report"></i>报告环</span>
+              <span><i class="lg--notice"></i>notice</span>
               <span><i class="lg--void"></i>不可观测</span>
             </div>
             <span class="panel__meta">
@@ -140,6 +140,7 @@
               </span>
             </span>
           </header>
+          <p class="panel__desc panel__desc--tight">每台机器一个闭环：任务书沿上环落到执行者，报告沿下环回到主脑。投递时沿环走一道光，节点按 key 稳定、跨帧不重排。</p>
           <div class="panel__body panel__body--flush">
             <div class="topo" id="topoWrap">
               <svg class="topo__svg" id="topoSvg" role="img" aria-label="协作拓扑"></svg>
@@ -148,53 +149,104 @@
           </div>
         </article>
 
-        <article class="panel panel--grow" id="panelChains" data-panel="chains">
+        <article class="panel panel--stage" id="panelStage">
           <header class="panel__head">
-            <h2>任务链矩阵</h2>
-            <span class="panel__meta" id="chainsMeta"></span>
+            <h2>投递动画展示区</h2>
+            <span class="panel__meta" id="stageMeta"></span>
           </header>
-          <div class="panel__body" id="chainsBody"></div>
+          <p class="panel__desc panel__desc--tight">最近的文件事实与状态跃迁，按帧成批。首帧只渲染终态、静态列出；之后只有新帧才播一次性动画。移除类事件不做结论性判断。</p>
+          <div class="panel__body" id="stageBody"></div>
         </article>
       </section>
 
-      <!-- 右列：路线图 / 本机运行态 / 不可观测 -->
+      <!-- 右：按工作树切分的任务时间线 -->
       <section class="col col--right">
-        <article class="panel panel--grow" id="panelRoadmap" data-panel="roadmap">
+        <article class="panel" id="panelTrees">
           <header class="panel__head">
-            <h2>路线图</h2>
-            <span class="panel__meta" id="roadmapMeta"></span>
+            <h2>工作树任务时间线</h2>
+            <span class="panel__meta" id="treesMeta"></span>
           </header>
-          <div class="panel__body" id="roadmapBody"></div>
-        </article>
-
-        <article class="panel panel--grow" id="panelLocal" data-panel="local">
-          <header class="panel__head">
-            <h2>本机运行态</h2>
-            <span class="panel__meta" id="localMeta"></span>
-          </header>
-          <div class="panel__body" id="localBody"></div>
-        </article>
-
-        <article class="panel panel--void" id="panelVoid" data-panel="void">
-          <header class="panel__head">
-            <h2>框架不可观测</h2>
-            <span class="panel__meta">不以绿色暗示正常</span>
-          </header>
-          <div class="panel__body">
-            <ul class="void-list">
-              <li>Agent 会话 / 是否在思考 / 是否卡住</li>
-              <li>Goal 状态 / 权限模式 / 模型</li>
-              <li>门禁锁持有者是否存活</li>
-              <li>他机运行态（仅信箱同步）</li>
-              <li>notice 列表（<span class="mono">chain-status</span> 不输出）</li>
-              <li>时间轴与历史（重放仅文件层）</li>
-            </ul>
-          </div>
+          <p class="panel__desc">每棵执行树一组：任务书 → 报告 → 复审 / 返工，按轮次排列。点击条目读正文；状态文案一律取 <span class="mono">chain-status</span> 的实际输出。</p>
+          <div class="panel__body" id="treesBody"></div>
         </article>
       </section>
     </main>
+    </div>
 
-    <!-- 抽屉：链详情 / 正文查看 -->
+    <div class="view" id="viewConsole" data-view="console" hidden>
+      <article class="panel panel--console">
+        <header class="panel__head">
+          <h2>控制台 · 控制面（尚未实现）</h2>
+          <span class="panel__meta">预留板块 · 当前无任何写操作</span>
+        </header>
+        <div class="panel__body">
+          <p class="console__lead">驾驶舱当前是<strong>只读观测面</strong>：不写任何文件、不取门禁锁、不触发收信、不启动 watcher。这一板块是未来控制面的落点，现在只有边界说明，没有任何可执行动作。</p>
+          <div class="console__grid">
+            <section class="console__card">
+              <h3>现在已经具备</h3>
+              <ul>
+                <li>快照里的三类定义与状态：名册（花名 / 角色 / 机器域 / 工作树）、路线图事项、任务链与文件事实。</li>
+                <li>定义带 <span class="mono">rev</span>（规范化内容哈希）与来源，结构变更可被检测并以一次性动画提示。</li>
+                <li>绑定层已按可写性分层：<span class="mono">ui</span> 可写、<span class="mono">definition</span> 只读、<span class="mono">fact</span> 永远只读。</li>
+              </ul>
+            </section>
+            <section class="console__card">
+              <h3>规划中的控制面</h3>
+              <ul>
+                <li>提案制：范围白名单 → 配置校验 → 原子写 → 主脑在主树应用、验证、提交。</li>
+                <li>读写进程与能力分离：观测服务不持有写能力，控制服务单独授权。</li>
+                <li>提交信息 trailer 作审计线索（不是状态正本）。</li>
+                <li>第一版只允许写视图定义，名册仍由主脑或 <span class="mono">init.mjs</span> 变更。</li>
+              </ul>
+            </section>
+            <section class="console__card">
+              <h3>不会做的事</h3>
+              <ul>
+                <li>不在网页里直接编辑已派发任务书（协议要求变更必须走新 <span class="mono">v</span> 文件）。</li>
+                <li>不提供绕过复审与门禁的一键合并 / 归档。</li>
+                <li>不做无保护的强制清锁、删状态文件。</li>
+                <li>不做“输入即写”的隐式回写：定义变更必须显式提交。</li>
+              </ul>
+            </section>
+          </div>
+          <p class="console__note">设计契约见 <span class="mono">docs/cockpit-design.md</span> §10「后续议题」。</p>
+        </div>
+      </article>
+    </div>
+
+    <div class="view" id="viewReadme" data-view="readme" hidden>
+      <article class="panel panel--readme">
+        <header class="panel__head">
+          <h2>项目介绍</h2>
+          <span class="panel__meta" id="readmeMeta">主仓根 README.md</span>
+        </header>
+        <div class="panel__body markdown" id="readmeBody"></div>
+      </article>
+    </div>
+
+    <!-- 底部状态条：数据源健康度 / 门禁锁 / watcher / 不可观测 -->
+    <footer class="statusbar" id="statusbar">
+      <div class="statusbar__group" id="sourcesBar" title="每个只读数据源的采集结果；失败显示错误码并抑制该区域事件"></div>
+      <div class="statusbar__group" id="gateBar" title="门禁锁只给记录，不做握手，证明不了持有者存活"></div>
+      <div class="statusbar__group" id="watchersBar" title="每身份 watcher 的只读快照"></div>
+      <div class="statusbar__spacer"></div>
+      <button class="statusbar__void" id="voidToggle" type="button" aria-expanded="false" title="框架无法证明的东西">
+        <span class="dot dot--void"></span>框架不可观测 <span class="kbd">?</span>
+      </button>
+    </footer>
+    <div class="voidpop" id="voidPop" hidden>
+      <p class="voidpop__title">框架不可观测（不以绿色暗示正常）</p>
+      <ul class="void-list">
+        <li>Agent 会话 / 是否在思考 / 是否卡住</li>
+        <li>Goal 状态 / 权限模式 / 模型</li>
+        <li>门禁锁持有者是否存活</li>
+        <li>他机运行态（仅信箱同步）</li>
+        <li>notice 列表（<span class="mono">chain-status</span> 不输出）</li>
+        <li>时间轴与历史（重放仅文件层）</li>
+      </ul>
+      <p class="voidpop__note">驾驶舱不做“活跃 / 工作中 / 卡住”一类推断。</p>
+    </div>
+
     <div class="drawer__backdrop" id="drawerBackdrop"></div>
     <aside class="drawer" id="drawer" hidden aria-label="详情">
       <header class="drawer__head">

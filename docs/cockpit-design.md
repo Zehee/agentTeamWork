@@ -439,16 +439,18 @@
 
   其余路径与方法一律 405/404（先鉴权后判定）；请求体上限 1 KB；
   设置 `headersTimeout` / `requestTimeout` / `keepAliveTimeout` / URL 长度与连接数上限。
-- **响应头**：CSP `default-src 'self'; script-src 'self'; connect-src 'self'; object-src 'none';
-  base-uri 'none'; form-action 'none'; frame-ancestors 'none'`，另加 `X-Content-Type-Options: nosniff`、
+- **响应头**：CSP `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https: data:;
+  connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`
+  （`img-src` 放宽到 `https:` 只为「项目介绍」板块渲染 README 徽章；图片统一加 `referrerpolicy="no-referrer"` 与 `loading="lazy"`），
+  另加 `X-Content-Type-Options: nosniff`、
   `Referrer-Policy: no-referrer`、`Cross-Origin-Opener-Policy: same-origin`、
   `Cross-Origin-Resource-Policy: same-origin`。骨架 = `assets/cockpit.html` + 同源 `cockpit.css` +
   `cockpit.core.js`（数据层）+ `cockpit.ui.js`（渲染与动效），
   无内联脚本/样式（动画用 Web Animations API 与 CSSOM，不用 `setAttribute('style',…)`）。
 - **文件内容端点 `/api/file?root=<id>&path=<rootRelPath>`**：
   - 启动时解析并 `realpath` 各白名单根并编号：`mailbox`（主仓 `mailboxDir`）、`delegations`（主仓 `delegations/`）、
-    `design`（路线图 `designDir`，**可在仓外**）；**拒绝过宽根**（文件系统根、盘符根、用户 home）；
-    未知 `root` 一律 404；
+    `design`（路线图 `designDir`，**可在仓外**）、`repo`（主仓根，**仅允许 `README*.md`**，供「项目介绍」板块使用）；
+    **拒绝过宽根**（文件系统根、盘符根、用户 home）；未知 `root` 一律 404；`repo` 根的其它路径一律 403；
   - `path` 只接受**相对该 root 的路径**，解码一次后按平台分隔符拆段：拒绝空段、`..`、绝对路径、盘符、UNC、`\\?\`、
     含 `:` / NUL / 控制字符的段、8.3 短名与 Windows 保留设备名；
   - 目标先 `lstat`（须为普通文件、非符号链接/reparse point），`realpath` 后用 `path.relative` 做包含判断
@@ -468,6 +470,18 @@
 - 可写性：协议事实与定义**只读**；仅 **UI 状态**（搜索/过滤、选中聚焦、主题、缩放平移、播放暂停）可写；
   定义写回留待控制面（§10），v1 不预留 `definitions.view`。
 - 动画由字段变化钩子触发 Web Animations API，播一次后静止；keyed reconcile 保证节点不被重建（轨迹动画依赖 DOM 连续性）。
+
+### 7.6 三大板块
+
+顶部三个板块，切换只改变可见容器，不改变采集与状态：
+
+- **运行状态**：当前全部观测面（红项条、路线图时间轴、拓扑闭环 + 投递动画展示区、工作树任务时间线、底部状态条）。
+- **控制台**：控制面的预留落点。**当前不提供任何写操作**，只展示边界说明（已具备 / 规划中 / 不会做的事）；
+  写能力与进程分离的约定见 §10。
+- **项目介绍**：读取主仓根 `README.md`（经 `/api/file?root=repo&path=README.md`，其它路径 403）并渲染。
+  渲染安全边界：Markdown 先转 HTML 字符串，交 `DOMParser` 解析为惰性文档，再按**标签 / 属性 / URL scheme 白名单**重建节点，
+  全程不使用 `innerHTML`；`id` 加 `rm-` 前缀并同步改写页内锚点，外链强制 `target=_blank` + `rel=noopener noreferrer`，
+  事件属性与 `style` 属性一律丢弃。
 
 ## 8. v1 范围
 

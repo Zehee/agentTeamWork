@@ -932,7 +932,7 @@ async function runServer(args) {
   });
 
   function sendCommonHeaders(res) {
-    res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+    res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https: data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
@@ -1051,6 +1051,35 @@ async function runServer(args) {
 
     if (pathname === '/favicon.ico') { sendCommonHeaders(res); res.statusCode = 204; res.end(); return; }
 
+    // 项目介绍板块的仓内图片：只放行 <mainRoot>/assets/ 下的图片文件（basename，不含路径分隔符）
+    if (pathname.startsWith('/repo-assets/') && req.method === 'GET') {
+      let name = '';
+      try { name = decodeURIComponent(pathname.slice('/repo-assets/'.length)); } catch { name = ''; }
+      if (!/^[A-Za-z0-9._-]+\.(svg|png|jpe?g|webp|gif)$/i.test(name)) { sendText(res, 404, 'not found'); return; }
+      const assetsDir = path.join(ctx.mainRoot, 'assets');
+      let real = null;
+      let realDir = assetsDir;
+      try { real = await fsp.realpath(path.join(assetsDir, name)); } catch { real = null; }
+      try { realDir = await fsp.realpath(assetsDir); } catch { realDir = assetsDir; }
+      if (!real || !real.toLowerCase().startsWith(realDir.toLowerCase() + path.sep)) { sendText(res, 404, 'not found'); return; }
+      let stat = null;
+      try { stat = await fsp.stat(real); } catch { stat = null; }
+      if (!stat || !stat.isFile() || stat.size > API_FILE_MAX) { sendText(res, 404, 'not found'); return; }
+      const buffer = await fsp.readFile(real);
+      const type = /\.svg$/i.test(name) ? 'image/svg+xml'
+        : /\.png$/i.test(name) ? 'image/png'
+        : /\.jpe?g$/i.test(name) ? 'image/jpeg'
+        : /\.webp$/i.test(name) ? 'image/webp' : 'image/gif';
+      sendCommonHeaders(res);
+      // SVG 作为独立文档打开时也禁止脚本执行
+      res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox");
+      res.setHeader('Content-Type', type);
+      res.setHeader('Content-Length', String(buffer.length));
+      res.statusCode = 200;
+      res.end(buffer);
+      return;
+    }
+
     if (!pathname.startsWith('/api/')) { sendText(res, 404, 'not found'); return; }
 
     if (pathname === '/api/session' && req.method === 'POST') {
@@ -1125,14 +1154,18 @@ async function runServer(args) {
     const relPath = url.searchParams.get('path');
     if (!rootId || !relPath) { sendText(res, 400, 'bad request'); return; }
     const config = ctx.config;
-    if (!config) { sendText(res, 503, 'config unavailable'); return; }
-    const roots = {
-      mailbox: path.join(ctx.mainRoot, config.mailboxDir),
-      delegations: path.join(ctx.mainRoot, 'delegations'),
-      design: config.roadmap ? path.resolve(ctx.mainRoot, config.roadmap.designDir) : null,
-    };
+    const roots = { repo: ctx.mainRoot };
+    if (config) {
+      roots.mailbox = path.join(ctx.mainRoot, config.mailboxDir);
+      roots.delegations = path.join(ctx.mainRoot, 'delegations');
+      roots.design = config.roadmap ? path.resolve(ctx.mainRoot, config.roadmap.designDir) : null;
+    }
     const root = roots[rootId];
-    if (!root) { sendText(res, 404, 'unknown root'); return; }
+    if (!root) { sendText(res, config ? 404 : 503, config ? 'unknown root' : 'config unavailable'); return; }
+    if (rootId === 'repo') {
+      // 仓根只允许读 README（项目介绍板块），不允许借此读任意仓内文件
+      if (!/^(readme)(\.[A-Za-z0-9_-]+)?\.md$/i.test(String(relPath).trim())) { sendText(res, 403, 'only root README is readable'); return; }
+    }
     let realRoot;
     try { realRoot = await fsp.realpath(root); } catch { sendText(res, 404, 'root unavailable'); return; }
     const parsed = path.parse(realRoot);

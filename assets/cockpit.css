@@ -797,3 +797,636 @@ body::after {
 /* ---------- 第三轮：基础虚线对比再抬一档 ---------- */
 .topo__edge { stroke: rgba(255, 255, 255, 0.36); }
 [data-theme='light'] .topo__edge { stroke: rgba(20, 26, 69, 0.55); }
+
+/* ---------- tab 收敛：左列（数据源/红项/事件）与右列（路线图/运行态/不可观测） ---------- */
+.panel--tabs { display: flex; flex-direction: column; min-height: 0; }
+.panel__head--tabs { padding: 6px 8px; }
+.tabs { display: flex; gap: 4px; width: 100%; }
+.tab {
+  flex: 1 1 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-mute);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--dur-1) var(--ease), color var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease);
+}
+.tab:hover { color: var(--text); background: var(--surface); }
+.tab.is-active { color: var(--text); background: var(--surface-2); border-color: var(--line-strong); }
+.tab__count {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  padding: 0 5px;
+  border-radius: 99px;
+  background: var(--surface-3);
+  color: var(--text-dim);
+}
+.tab.is-active .tab__count { background: var(--indigo); color: #fff; }
+.tabpanel { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.tabpanel[hidden] { display: none; }
+.panel__meta--row { padding: 6px 12px 0; margin: 0; }
+
+/* ---------- 模块说明 ---------- */
+.panel__desc {
+  margin: 0;
+  padding: 8px 12px 6px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-mute);
+  border-bottom: 1px dashed var(--line);
+}
+.panel__desc strong { color: var(--text-dim); font-weight: 600; }
+.panel__desc--tight { padding: 6px 12px; }
+
+/* ---------- 拓扑闭环：圆角折线 + 投递光效 ---------- */
+.topo__edge { fill: none; stroke-linecap: round; stroke-linejoin: round; }
+.topo__edge--notice { stroke: rgba(251, 191, 36, 0.55); stroke-dasharray: 4 6; }
+.topo__legend .lg--notice { background: transparent; border-top: 2px dashed var(--amber); height: 0; border-radius: 0; }
+
+.topo__light { fill: none; stroke-linecap: round; stroke-width: 2.6; filter: drop-shadow(0 0 6px currentColor); }
+.topo__light--task { color: var(--indigo-2); stroke: var(--indigo-2); }
+.topo__light--report { color: var(--cyan-2); stroke: var(--cyan-2); }
+.topo__light--notice { color: var(--amber-2); stroke: var(--amber-2); }
+
+.topo__particle { filter: drop-shadow(0 0 8px currentColor); }
+.topo__particle--task { color: var(--indigo-2); fill: var(--indigo-2); }
+.topo__particle--report { color: var(--cyan-2); fill: var(--cyan-2); }
+.topo__particle--notice { color: var(--amber-2); fill: var(--amber-2); }
+
+.topo__node.is-arrive .topo__node-box { animation: node-arrive var(--dur-3) var(--ease-out) both; }
+@keyframes node-arrive {
+  0% { filter: drop-shadow(0 0 0 rgba(255, 255, 255, 0)); }
+  30% { filter: drop-shadow(0 0 18px rgba(255, 255, 255, 0.75)); }
+  100% { filter: drop-shadow(0 0 0 rgba(255, 255, 255, 0)); }
+}
+
+/* ================= 新布局：左路线图时间轴 / 中拓扑+动画区 / 右工作树任务时间线 ================= */
+.grid { grid-template-columns: 340px minmax(0, 1fr) 400px; }
+.panel--topo { flex: 1 1 auto; min-height: 0; }
+.panel--stage { flex: 0 0 auto; max-height: 36%; }
+.panel--stage .panel__body { padding: 8px 12px 10px; }
+
+/* ---------- 顶部机检红项条（常亮） ---------- */
+.redstrip {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 16px;
+  border-bottom: 1px solid rgba(248, 113, 113, 0.35);
+  background: linear-gradient(90deg, rgba(248, 113, 113, 0.16), rgba(248, 113, 113, 0.05));
+}
+.redstrip[hidden] { display: none; }
+.redstrip__label { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 700; color: var(--red-2); white-space: nowrap; }
+.redstrip__items { display: flex; gap: 8px; flex: 1; min-width: 0; overflow: hidden; }
+.redstrip__item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  padding: 2px 8px;
+  border-radius: 99px;
+  border: 1px solid rgba(248, 113, 113, 0.38);
+  background: rgba(248, 113, 113, 0.10);
+  font-size: 11.5px;
+  color: var(--text-dim);
+}
+.redstrip__item b { font-family: var(--mono); font-size: 10.5px; color: var(--red-2); white-space: nowrap; }
+.redstrip__item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.redstrip__more { height: 24px; font-size: 11px; }
+
+/* ---------- 底部状态条 ---------- */
+.statusbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  height: 38px;
+  padding: 0 14px;
+  border-top: 1px solid var(--line);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.03), rgba(255, 255, 255, 0.06));
+  font-size: 11.5px;
+  color: var(--text-dim);
+}
+.statusbar__group { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; }
+.statusbar__spacer { margin-left: auto; }
+.statusbar__void {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 99px;
+  border: 1px dashed var(--line-strong);
+  background: transparent;
+  color: var(--void);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.statusbar__void:hover { color: var(--text-dim); border-color: var(--text-mute); }
+.srccap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 99px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+.srccap[data-state='error'] { border-color: rgba(248, 113, 113, 0.45); color: var(--red-2); }
+.srccap[data-state='timeout'] { border-color: rgba(251, 191, 36, 0.45); color: var(--amber-2); }
+.srccap[data-state='disabled'] { color: var(--text-mute); border-style: dashed; }
+.srccap__code { max-width: 180px; overflow: hidden; text-overflow: ellipsis; }
+.barsep { width: 1px; height: 16px; background: var(--line); }
+
+.voidpop {
+  position: fixed;
+  right: 14px;
+  bottom: 46px;
+  width: 320px;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  border: 1px dashed var(--line-strong);
+  background: rgba(12, 17, 48, 0.96);
+  box-shadow: var(--shadow);
+  z-index: 25;
+}
+[data-theme='light'] .voidpop { background: #ffffff; }
+.voidpop[hidden] { display: none; }
+.voidpop__title { margin: 0 0 8px; font-size: 12px; font-weight: 700; color: var(--text-dim); }
+.voidpop__note { margin: 8px 0 0; font-size: 11px; color: var(--text-mute); }
+
+/* ---------- 左：路线图时间轴 ---------- */
+.rmtl { position: relative; padding-left: 18px; }
+.rmtl::before {
+  content: '';
+  position: absolute;
+  left: 5px;
+  top: 6px;
+  bottom: 6px;
+  width: 2px;
+  border-radius: 2px;
+  background: linear-gradient(180deg, var(--indigo), rgba(34, 211, 238, 0.35), transparent);
+}
+.rmtl__init { margin: 0 0 6px; font-family: var(--mono); font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-mute); }
+.rmtl__ms { position: relative; margin: 10px 0 6px; }
+.rmtl__ms::before {
+  content: '';
+  position: absolute;
+  left: -16px;
+  top: 5px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--bg-1);
+  border: 2px solid var(--indigo-2);
+  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.18);
+}
+.rmtl__ms-head { display: flex; align-items: baseline; gap: 8px; font-family: var(--mono); font-size: 11.5px; color: var(--text-dim); }
+.rmtl__ms-count { margin-left: auto; font-size: 10.5px; color: var(--text-mute); }
+.rmitem {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 4px 8px;
+  padding: 8px 9px;
+  margin: 6px 0;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.rmitem::before {
+  content: '';
+  position: absolute;
+  left: -14px;
+  top: 14px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--line-strong);
+}
+.rmitem[data-execution='异常'] { border-color: rgba(248, 113, 113, 0.42); background: rgba(248, 113, 113, 0.07); }
+.rmitem[data-execution='异常']::before { background: var(--red); }
+.rmitem[data-execution='待出口验收'] { border-color: rgba(251, 191, 36, 0.32); }
+.rmitem[data-execution='待出口验收']::before { background: var(--amber); }
+.rmitem[data-execution='实施中']::before { background: var(--cyan); }
+.rmitem__title { font-size: 12.5px; font-weight: 600; color: var(--text); }
+.rmitem__id { font-family: var(--mono); font-size: 10.5px; color: var(--text-mute); }
+.rmitem__tags { grid-column: 1 / -1; display: flex; gap: 6px; flex-wrap: wrap; }
+.rmitem__chains { grid-column: 1 / -1; display: flex; gap: 6px; flex-wrap: wrap; font-family: var(--mono); font-size: 10.5px; color: var(--text-dim); }
+.rmitem__time { grid-column: 1 / -1; font-family: var(--mono); font-size: 10.5px; color: var(--text-mute); }
+.rmitem.is-fresh { animation: chain-flash var(--dur-3) var(--ease-out) both; }
+
+/* ---------- 右：工作树任务时间线 ---------- */
+.wt { border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface); margin-bottom: 10px; overflow: hidden; }
+.wt__head { display: flex; align-items: center; gap: 8px; padding: 8px 10px; background: var(--surface-2); border-bottom: 1px solid var(--line); }
+.wt__alias { font-family: var(--mono); font-size: 12px; font-weight: 600; color: var(--text); }
+.wt__agent { font-size: 11px; color: var(--text-mute); }
+.wt__meta { margin-left: auto; display: flex; gap: 5px; flex-wrap: wrap; justify-content: flex-end; }
+.wt__body { padding: 8px 10px 10px; }
+.wtchain { margin-bottom: 10px; }
+.wtchain:last-child { margin-bottom: 0; }
+.wtchain__head { display: flex; align-items: center; gap: 7px; margin-bottom: 4px; }
+.wtchain__base { font-family: var(--mono); font-size: 11.5px; color: var(--text); }
+.wtchain__badge { margin-left: auto; }
+.wttl { list-style: none; margin: 0; padding: 0 0 0 14px; position: relative; }
+.wttl::before { content: ''; position: absolute; left: 4px; top: 6px; bottom: 6px; width: 1px; background: var(--line-strong); }
+.wtstep { position: relative; display: grid; grid-template-columns: 62px 1fr auto; gap: 6px; align-items: center; padding: 3px 6px; border-radius: 6px; cursor: pointer; }
+.wtstep:hover { background: var(--surface-2); }
+.wtstep::before { content: ''; position: absolute; left: -13px; top: 9px; width: 6px; height: 6px; border-radius: 50%; background: var(--line-strong); }
+.wtstep[data-kind='task']::before { background: var(--indigo-2); }
+.wtstep[data-kind='report']::before { background: var(--cyan); }
+.wtstep[data-area='archive'] { opacity: 0.55; }
+.wtstep__ver { font-family: var(--mono); font-size: 10.5px; color: var(--text-dim); }
+.wtstep__name { font-family: var(--mono); font-size: 10.5px; color: var(--text-dim); word-break: normal; overflow-wrap: anywhere; }
+.wtstep__tag { font-size: 10px; }
+.wtstep:focus-visible { outline: 2px solid var(--indigo-2); outline-offset: 1px; }
+
+/* ---------- 中：投递动画展示区 ---------- */
+.stage { display: flex; flex-direction: column; gap: 8px; }
+.stage__batch { display: flex; align-items: baseline; gap: 8px; font-family: var(--mono); font-size: 10.5px; color: var(--text-mute); }
+.stage__chips { display: flex; gap: 8px; flex-wrap: wrap; }
+.chip-ev {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  padding: 5px 9px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  font-size: 11.5px;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+.chip-ev:hover { border-color: var(--line-strong); background: var(--surface-2); }
+.chip-ev__type { font-family: var(--mono); font-size: 10px; color: var(--text-mute); }
+.chip-ev__dir { font-family: var(--mono); font-size: 10.5px; color: var(--cyan-2); }
+.chip-ev__evid { font-family: var(--mono); font-size: 10px; color: var(--text-mute); word-break: normal; overflow-wrap: anywhere; }
+.chip-ev--file_added { border-left: 2px solid var(--cyan); }
+.chip-ev--file_archived { border-left: 2px solid var(--text-mute); }
+.chip-ev--file_rewritten { border-left: 2px dashed var(--amber); }
+.chip-ev--chain_status_changed, .chip-ev--roadmap_item_changed, .chip-ev--worktree_changed, .chip-ev--watcher_changed, .chip-ev--gate_lock_changed, .chip-ev--definition_changed { border-left: 2px solid var(--indigo-2); }
+.chip-ev--chain_problem_changed { border-left: 2px solid var(--red); }
+.chip-ev--fresh { animation: ev-in var(--dur-2) var(--ease-out) both; }
+
+/* ---------- 补充：不可观测分组与拖拽光标 ---------- */
+.wt--void { border-style: dashed; background: repeating-linear-gradient(135deg, rgba(255, 255, 255, 0.03) 0 6px, transparent 6px 12px); }
+.wt--void .wt__head { background: transparent; }
+.topo.is-panning .topo__svg { cursor: grabbing; }
+
+/* ================= 光效传导（参考 archify signal-flow / intent-trace 的做法） =================
+   路径统一 pathLength="1"：一小段 dash 沿路径从源跑到目标，结尾整条边保持点亮（0.58），
+   再淡出；辉光用 drop-shadow。reduced-motion 时不播放，保留静态点亮语义。 */
+.topo__light {
+  fill: none;
+  stroke-width: 3.2;
+  stroke-linecap: round;
+  stroke-dasharray: 0.085 0.915;
+  stroke-dashoffset: 0;
+  opacity: 0.96;
+  filter: drop-shadow(0 0 5px currentColor);
+  animation: topo-light-run 1.15s cubic-bezier(0.22, 1, 0.36, 1) 1 both;
+}
+.topo__light--task { color: var(--indigo-2); stroke: var(--indigo-2); }
+.topo__light--report { color: var(--cyan-2); stroke: var(--cyan-2); }
+.topo__light--notice { color: var(--amber-2); stroke: var(--amber-2); }
+.topo__light.is-fading { opacity: 0; transition: opacity 700ms var(--ease); }
+@keyframes topo-light-run {
+  0% { stroke-dashoffset: 0; opacity: 0.96; }
+  78% { stroke-dashoffset: -1; opacity: 0.96; }
+  100% { stroke-dasharray: none; stroke-dashoffset: 0; opacity: 0.58; }
+}
+
+/* 聚焦时的关系 trace：仅用户主动选中节点时出现，属于阅读辅助而非“活跃”暗示 */
+.topo__trace {
+  fill: none;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-dasharray: 0.02 0.03;
+  opacity: 0.72;
+  animation: topo-trace-march 1.6s linear infinite;
+}
+.topo__trace--task { stroke: var(--indigo-2); }
+.topo__trace--report { stroke: var(--cyan-2); }
+.topo__trace--notice { stroke: var(--amber-2); }
+@keyframes topo-trace-march { to { stroke-dashoffset: -0.05; } }
+
+/* 环路边标注 */
+.topo__label {
+  fill: var(--text-mute);
+  font-family: var(--mono);
+  font-size: 9.5px;
+  letter-spacing: 0.06em;
+  pointer-events: none;
+}
+.topo__label--task { fill: var(--indigo-2); }
+.topo__label--report { fill: var(--cyan-2); }
+.topo__label--notice { fill: var(--amber-2); }
+
+@media (prefers-reduced-motion: reduce) {
+  .topo__light { animation: none !important; stroke-dasharray: none; stroke-dashoffset: 0; opacity: 0.72; }
+  .topo__trace { animation: none !important; stroke-dasharray: none; opacity: 0.5; }
+}
+
+/* ================= 主题与拓扑视觉：参照 archify signal-flow 预设 =================
+   语义色映射：主脑 = cloud 琥珀；执行者 = frontend 青；信箱 = messagebus 橙；
+   工作树 = database 紫；不可观测 = external 灰（虚线）。边基色 = --arrow，
+   派单环用 frontend 青、报告环用 backend 绿、notice 用 cloud 琥珀虚线。 */
+:root {
+  --bg-0: #030711;
+  --bg-1: #07101e;
+  --bg-2: #0a1829;
+  --grid: #15233a;
+  --surface: rgba(6, 14, 28, 0.78);
+  --surface-2: rgba(10, 24, 43, 0.86);
+  --surface-3: rgba(29, 51, 80, 0.55);
+  --line: #1d3350;
+  --line-strong: #2c4564;
+  --text: #f5fbff;
+  --text-dim: #9eb0c7;
+  --text-mute: #7890ad;
+  --indigo: #c4b5fd;
+  --indigo-2: #ddd6fe;
+  --cyan: #67e8f9;
+  --cyan-2: #a5f3fc;
+  --amber: #fcd34d;
+  --amber-2: #fde68a;
+  --red: #fb7185;
+  --red-2: #fda4af;
+  --ok: #5eead4;
+  --void: #a5b4c7;
+  --arrow: #7890ad;
+  --arrow-emphasis: #2dd4bf;
+  --lane-fill: rgba(9, 22, 40, 0.5);
+  --lane-stroke: #2c4564;
+  --t-coord-fill: rgba(245, 158, 11, 0.13);
+  --t-coord-stroke: #fcd34d;
+  --t-exec-fill: rgba(6, 182, 212, 0.14);
+  --t-exec-stroke: #67e8f9;
+  --t-mail-fill: rgba(249, 115, 22, 0.13);
+  --t-mail-stroke: #fdba74;
+  --t-wt-fill: rgba(139, 92, 246, 0.16);
+  --t-wt-stroke: #c4b5fd;
+  --t-void-fill: rgba(71, 85, 105, 0.24);
+  --t-void-stroke: #a5b4c7;
+  --shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
+  --shadow-sm: 0 6px 18px rgba(0, 0, 0, 0.4);
+}
+
+[data-theme='light'] {
+  --bg-0: #f4f9fc;
+  --bg-1: #eaf3f8;
+  --bg-2: #dcebf3;
+  --grid: #d4e5ee;
+  --surface: rgba(255, 255, 255, 0.82);
+  --surface-2: rgba(232, 243, 248, 0.9);
+  --surface-3: rgba(191, 213, 226, 0.6);
+  --line: #bfd5e2;
+  --line-strong: #a9c5d5;
+  --text: #102638;
+  --text-dim: #587287;
+  --text-mute: #668397;
+  --indigo: #7254c7;
+  --indigo-2: #6d4fd0;
+  --cyan: #0789a1;
+  --cyan-2: #0e7490;
+  --amber: #b45309;
+  --amber-2: #92400e;
+  --red: #e11d48;
+  --red-2: #be123c;
+  --ok: #087f69;
+  --void: #668397;
+  --arrow: #668397;
+  --arrow-emphasis: #0d9488;
+  --lane-fill: rgba(232, 243, 248, 0.62);
+  --lane-stroke: #a9c5d5;
+  --t-coord-fill: rgba(217, 119, 6, 0.10);
+  --t-coord-stroke: #b45309;
+  --t-exec-fill: rgba(6, 182, 212, 0.09);
+  --t-exec-stroke: #0789a1;
+  --t-mail-fill: rgba(234, 88, 12, 0.10);
+  --t-mail-stroke: #c2410c;
+  --t-wt-fill: rgba(124, 58, 237, 0.10);
+  --t-wt-stroke: #7254c7;
+  --t-void-fill: rgba(100, 116, 139, 0.14);
+  --t-void-stroke: #668397;
+  --shadow: 0 18px 40px rgba(16, 38, 56, 0.12);
+  --shadow-sm: 0 6px 18px rgba(16, 38, 56, 0.08);
+}
+
+/* 背景：signal-flow 的深底 + 细网格 */
+body::before {
+  background:
+    radial-gradient(1000px 560px at 14% -10%, rgba(103, 232, 249, 0.10), transparent 62%),
+    radial-gradient(860px 520px at 90% 110%, rgba(94, 234, 212, 0.08), transparent 60%),
+    linear-gradient(160deg, var(--bg-2) 0%, var(--bg-1) 46%, var(--bg-0) 100%);
+}
+body::after {
+  background-image:
+    linear-gradient(var(--grid) 1px, transparent 1px),
+    linear-gradient(90deg, var(--grid) 1px, transparent 1px);
+  background-size: 32px 32px;
+  opacity: 0.42;
+  mask-image: radial-gradient(1200px 800px at 50% 30%, #000 35%, transparent 100%);
+}
+[data-theme='light'] body::after { background-image: linear-gradient(var(--grid) 1px, transparent 1px), linear-gradient(90deg, var(--grid) 1px, transparent 1px); }
+
+/* 面板：signal-flow 卡片质感 */
+.panel {
+  background: linear-gradient(145deg, rgba(10, 24, 43, 0.86), rgba(5, 12, 24, 0.92));
+  border-color: var(--line);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035), var(--shadow-sm);
+}
+[data-theme='light'] .panel {
+  background: linear-gradient(145deg, rgba(255, 255, 255, 0.92), rgba(240, 248, 252, 0.94));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8), var(--shadow-sm);
+}
+
+/* 拓扑：泳道、节点、边、箭头、标注 */
+.topo__lane { fill: var(--lane-fill); stroke: var(--lane-stroke); stroke-dasharray: none; }
+.topo__lane-label { fill: var(--text-mute); }
+.topo__node-box { fill: var(--t-wt-fill); stroke: var(--t-wt-stroke); filter: drop-shadow(0 4px 12px rgba(0, 0, 0, 0.35)); }
+.topo__node--coordinator .topo__node-box { fill: var(--t-coord-fill); stroke: var(--t-coord-stroke); }
+.topo__node--executor .topo__node-box { fill: var(--t-exec-fill); stroke: var(--t-exec-stroke); }
+.topo__node--mailbox .topo__node-box { fill: var(--t-mail-fill); stroke: var(--t-mail-stroke); }
+.topo__node--void .topo__node-box { fill: var(--t-void-fill); stroke: var(--t-void-stroke); stroke-dasharray: 4 4; }
+.topo__node-name { fill: var(--text); }
+.topo__node-role { fill: var(--text-dim); }
+.topo__node-meta { fill: var(--text-mute); }
+.topo__arrow { fill: var(--arrow); }
+.topo__edge { stroke: var(--arrow); stroke-width: 1.5; }
+.topo__edge--task { stroke: var(--t-exec-stroke); }
+.topo__edge--report { stroke: var(--ok); }
+.topo__edge--notice { stroke: var(--t-coord-stroke); stroke-dasharray: 4 6; }
+.topo__edge--wt { stroke: var(--t-void-stroke); }
+.topo__edge.is-hot { stroke-width: 2.4; }
+.topo__label--task { fill: var(--t-exec-stroke); }
+.topo__label--report { fill: var(--ok); }
+.topo__label--notice { fill: var(--t-coord-stroke); }
+[data-theme='light'] .topo__node-box { filter: drop-shadow(0 3px 8px rgba(16, 38, 56, 0.10)); }
+
+/* 光效 / trace / 粒子颜色与边保持一致（派单 = 执行者青，报告 = 绿，notice = 琥珀） */
+.topo__light--task, .topo__trace--task, .topo__particle--task { color: var(--t-exec-stroke); stroke: var(--t-exec-stroke); fill: var(--t-exec-stroke); }
+.topo__light--report, .topo__trace--report, .topo__particle--report { color: var(--ok); stroke: var(--ok); fill: var(--ok); }
+.topo__light--notice, .topo__trace--notice, .topo__particle--notice { color: var(--t-coord-stroke); stroke: var(--t-coord-stroke); fill: var(--t-coord-stroke); }
+.topo__particle { filter: drop-shadow(0 0 8px currentColor); }
+
+/* 光束点亮后的淡出：用第二段动画接管（避免被第一段的 fill-mode 覆盖） */
+.topo__light.is-fading { animation: topo-light-fade 700ms var(--ease) 1 both; }
+@keyframes topo-light-fade {
+  from { stroke-dasharray: none; stroke-dashoffset: 0; opacity: 0.58; }
+  to { stroke-dasharray: none; stroke-dashoffset: 0; opacity: 0; }
+}
+
+/* 图例色块与边色保持一致 */
+.topo__legend .lg--task { background: var(--t-exec-stroke); }
+.topo__legend .lg--report { background: var(--ok); }
+.topo__legend .lg--notice { background: transparent; border-top: 2px dashed var(--t-coord-stroke); height: 0; border-radius: 0; }
+.topo__legend .lg--void { background: transparent; border-top: 2px dashed var(--t-void-stroke); height: 0; border-radius: 0; }
+
+/* ================= 第五轮修正 ================= */
+/* 1) 光束 / trace 必须是描边，不能被填充成色块 */
+.topo__light, .topo__trace { fill: none; }
+.topo__light--task, .topo__trace--task { color: var(--t-exec-stroke); stroke: var(--t-exec-stroke); fill: none; }
+.topo__light--report, .topo__trace--report { color: var(--ok); stroke: var(--ok); fill: none; }
+.topo__light--notice, .topo__trace--notice { color: var(--t-coord-stroke); stroke: var(--t-coord-stroke); fill: none; }
+.topo__particle--task { color: var(--t-exec-stroke); fill: var(--t-exec-stroke); }
+.topo__particle--report { color: var(--ok); fill: var(--ok); }
+.topo__particle--notice { color: var(--t-coord-stroke); fill: var(--t-coord-stroke); }
+
+/* 2) 浅色主题：拓扑必须用新调色板（提高特异性，压过旧的浅色规则） */
+[data-theme='light'] { --text-mute: #587287; }
+[data-theme='light'] .topo__lane { fill: var(--lane-fill); stroke: var(--lane-stroke); }
+[data-theme='light'] .topo__lane-label { fill: var(--text-mute); }
+[data-theme='light'] .topo__node-box { fill: var(--t-wt-fill); stroke: var(--t-wt-stroke); }
+[data-theme='light'] .topo__node--coordinator .topo__node-box { fill: var(--t-coord-fill); stroke: var(--t-coord-stroke); }
+[data-theme='light'] .topo__node--executor .topo__node-box { fill: var(--t-exec-fill); stroke: var(--t-exec-stroke); }
+[data-theme='light'] .topo__node--mailbox .topo__node-box { fill: var(--t-mail-fill); stroke: var(--t-mail-stroke); }
+[data-theme='light'] .topo__node--void .topo__node-box { fill: var(--t-void-fill); stroke: var(--t-void-stroke); stroke-dasharray: 4 4; }
+[data-theme='light'] .topo__edge { stroke: var(--arrow); }
+[data-theme='light'] .topo__edge--task { stroke: var(--t-exec-stroke); }
+[data-theme='light'] .topo__edge--report { stroke: var(--ok); }
+[data-theme='light'] .topo__edge--notice { stroke: var(--t-coord-stroke); }
+[data-theme='light'] .topo__edge--wt { stroke: var(--t-void-stroke); }
+[data-theme='light'] .topo__arrow { fill: var(--arrow); }
+[data-theme='light'] .topo__label--task { fill: var(--t-exec-stroke); }
+[data-theme='light'] .topo__label--report { fill: var(--ok); }
+[data-theme='light'] .topo__label--notice { fill: var(--t-coord-stroke); }
+
+/* 3) hidden 属性必须真的隐藏（.btn 的 display 会覆盖 UA 规则） */
+[hidden] { display: none !important; }
+
+/* 4) 底部状态条：单行、可横向滚动，不换行不撑高 */
+.statusbar { overflow-x: auto; overflow-y: hidden; white-space: nowrap; }
+.statusbar__group { flex: 0 1 auto; overflow: hidden; }
+.statusbar__void { flex: none; white-space: nowrap; }
+.srccap { flex: none; }
+.srccap__code { max-width: 140px; }
+
+/* 右列步骤：版本标签不换行 */
+.wtstep { grid-template-columns: 84px 1fr auto; }
+.wtstep__ver { white-space: nowrap; }
+
+/* ================= 三大板块：运行状态 / 控制台 / 项目介绍 ================= */
+.viewbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.02);
+}
+.viewtab {
+  height: 30px;
+  padding: 0 14px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-mute);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--dur-1) var(--ease), color var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease);
+}
+.viewtab:hover { color: var(--text); background: var(--surface); }
+.viewtab.is-active { color: var(--text); background: var(--surface-2); border-color: var(--line-strong); }
+.viewbar__meta { margin-left: auto; font-size: 11.5px; color: var(--text-mute); }
+.view { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.view[hidden] { display: none; }
+.panel--console, .panel--readme { flex: 1; margin: var(--gap); min-height: 0; }
+
+/* ---------- 控制台（预留板块） ---------- */
+.console__lead { margin: 4px 0 14px; font-size: 13px; line-height: 1.6; color: var(--text-dim); }
+.console__lead strong { color: var(--text); }
+.console__grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+.console__card { border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface); padding: 12px 14px; }
+.console__card h3 { margin: 0 0 8px; font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-dim); }
+.console__card ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; line-height: 1.55; color: var(--text-dim); }
+.console__note { margin: 14px 0 0; font-size: 11.5px; color: var(--text-mute); }
+
+/* ---------- 项目介绍：README 渲染 ---------- */
+.markdown { padding: 18px 22px 28px; font-size: 13.5px; line-height: 1.7; color: var(--text-dim); }
+.markdown h1, .markdown h2, .markdown h3, .markdown h4 { color: var(--text); line-height: 1.35; margin: 22px 0 10px; }
+.markdown h1 { font-size: 22px; }
+.markdown h2 { font-size: 18px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
+.markdown h3 { font-size: 15px; }
+.markdown p { margin: 10px 0; }
+.markdown a { color: var(--cyan); text-decoration: none; }
+.markdown a:hover { text-decoration: underline; }
+.markdown code {
+  font-family: var(--mono);
+  font-size: 12px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  color: var(--text);
+}
+.markdown pre {
+  margin: 12px 0;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: rgba(3, 7, 17, 0.55);
+  overflow: auto;
+}
+.markdown pre code { padding: 0; border: 0; background: transparent; }
+.markdown blockquote {
+  margin: 12px 0;
+  padding: 6px 14px;
+  border-left: 3px solid var(--indigo);
+  background: var(--surface);
+  color: var(--text-dim);
+}
+.markdown ul, .markdown ol { margin: 10px 0; padding-left: 22px; }
+.markdown li { margin: 4px 0; }
+.markdown hr { border: 0; border-top: 1px solid var(--line); margin: 18px 0; }
+.markdown img { max-width: 100%; height: auto; border-radius: var(--radius-xs); }
+.markdown table { width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 12.5px; }
+.markdown th, .markdown td { border: 1px solid var(--line); padding: 6px 9px; text-align: left; vertical-align: top; }
+.markdown th { background: var(--surface-2); color: var(--text); }
+.markdown details { margin: 10px 0; border: 1px solid var(--line); border-radius: var(--radius-xs); padding: 8px 12px; background: var(--surface); }
+.markdown summary { cursor: pointer; color: var(--text); }
+.markdown sub, .markdown sup { font-size: 11px; color: var(--text-mute); }
+[data-theme='light'] .markdown pre { background: rgba(232, 243, 248, 0.7); }
+
+/* 状态条：让溢出真正落到状态条上横向滚动 */
+.statusbar__group { flex: none; }
