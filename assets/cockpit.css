@@ -483,8 +483,8 @@ body::after {
 }
 
 /* ---------- 拓扑 ---------- */
-.topo { position: relative; height: 100%; min-height: 0; overflow: hidden; }
-.topo__svg { width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
+.topo { position: relative; height: 100%; min-height: 0; overflow: hidden; display: flex; align-items: center; justify-content: center; }
+.topo__svg { width: 100%; height: 100%; display: block; flex: none; cursor: grab; touch-action: none; }
 .topo__svg.is-panning { cursor: grabbing; }
 .topo__legend { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; font-size: 11px; color: var(--text-mute); }
 .topo__legend i { display: inline-block; width: 16px; height: 2px; border-radius: 2px; margin-right: 5px; vertical-align: middle; }
@@ -871,8 +871,8 @@ body::after {
 
 /* ================= 新布局：左路线图时间轴 / 中拓扑+动画区 / 右工作树任务时间线 ================= */
 .grid { grid-template-columns: 340px minmax(0, 1fr) 400px; }
-.panel--topo { flex: 1 1 auto; min-height: 0; }
-.panel--stage { flex: 0 0 auto; max-height: 36%; }
+.panel--topo { flex: 1 1 auto; min-height: 360px; }
+.panel--stage { flex: 0 0 auto; max-height: 28%; }
 .panel--stage .panel__body { padding: 8px 12px 10px; }
 
 /* ---------- 顶部机检红项条（常亮） ---------- */
@@ -1332,12 +1332,22 @@ body::after {
 /* 3) hidden 属性必须真的隐藏（.btn 的 display 会覆盖 UA 规则） */
 [hidden] { display: none !important; }
 
-/* 4) 底部状态条：单行、可横向滚动，不换行不撑高 */
-.statusbar { overflow-x: auto; overflow-y: hidden; white-space: nowrap; }
+/* 4) 底部状态条：内容区单行可横向滚动，「框架不可观测」按钮固定在滚动区之外，永不遮挡内容 */
+.statusbar { white-space: nowrap; }
+.statusbar__scroll {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+}
 .statusbar__group { flex: 0 1 auto; overflow: hidden; }
 .statusbar__void { flex: none; white-space: nowrap; }
 .srccap { flex: none; }
-.srccap__code { max-width: 140px; }
+.srccap__code { max-width: 110px; }
 
 /* 右列步骤：版本标签不换行 */
 .wtstep { grid-template-columns: 84px 1fr auto; }
@@ -1430,3 +1440,95 @@ body::after {
 
 /* 状态条：让溢出真正落到状态条上横向滚动 */
 .statusbar__group { flex: none; }
+
+/* 拓扑：保持可读最小缩放，内容超出时面板内滚动（不再无限缩小到看不清） */
+.topo { overflow: auto; display: flex; }
+.topo__svg { width: auto; height: auto; margin: auto; flex: none; }
+
+/* ================= 真实数据密度优化（第二轮） ================= */
+
+/* 左列：长标题截断、徽章不再被拉伸、链胶囊折叠、里程碑可折叠 */
+.rmitem { align-items: start; }
+.rmitem__title {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  line-height: 1.45;
+  max-height: 2.9em;
+}
+.rmitem .badge { align-self: start; height: 22px; white-space: nowrap; }
+.rmitem__chains { max-height: none; }
+.rmtl__init {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 4px 0;
+  background: linear-gradient(180deg, var(--bg-1) 70%, transparent);
+}
+.rmtl__ms-head { cursor: pointer; user-select: none; }
+.rmtl__ms-head:hover { color: var(--text); }
+.rmtl__ms.is-collapsed .rmtl__items { display: none; }
+.rmtl__ms-caret { display: inline-block; width: 10px; color: var(--text-mute); transition: transform var(--dur-1) var(--ease); }
+.rmtl__ms.is-collapsed .rmtl__ms-caret { transform: rotate(-90deg); }
+.rmtl__items { display: flex; flex-direction: column; }
+
+/* 右列：分组可折叠、已归档链默认收起、步骤过多时截断 */
+.wt__head { cursor: pointer; user-select: none; }
+.wt__caret { display: inline-block; width: 10px; color: var(--text-mute); transition: transform var(--dur-1) var(--ease); }
+.wt.is-collapsed .wt__caret { transform: rotate(-90deg); }
+.wt.is-collapsed .wt__body { display: none; }
+.wt.is-collapsed .wt__arch { display: none; }
+.wt__foot { padding: 0 10px 10px; }
+.wt__arch { padding: 0 10px 10px; display: flex; flex-direction: column; gap: 8px; }
+.wt__summary { padding: 8px 10px; font-size: 11.5px; color: var(--text-mute); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.wt__archived {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 6px 9px;
+  border-radius: var(--radius-xs);
+  border: 1px dashed var(--line-strong);
+  background: transparent;
+  color: var(--text-mute);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  width: 100%;
+  text-align: left;
+}
+.wt__archived:hover { color: var(--text-dim); border-color: var(--text-mute); }
+.wt__archived b { font-family: var(--mono); color: var(--text-dim); }
+.wtchain__more {
+  margin-top: 4px;
+  padding: 3px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--text-mute);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.wtchain__more:hover { color: var(--text); }
+
+/* 状态条：门禁锁命令只显示摘要，「框架不可观测」常驻可见 */
+#gateBar .srccap { max-width: 220px; }
+#gateBar .srccap > span:nth-child(2) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.statusbar__void { flex: none; }
+
+/* 展示区：只有系统事件时收起为一行摘要 */
+.panel--stage.is-quiet .panel__desc { display: none; }
+.panel--stage.is-quiet .panel__body { max-height: 44px; overflow: hidden; }
+.panel--stage.is-quiet .stage__chips { display: none; }
+.panel--stage.is-quiet .stage__batch { font-size: 11px; }
+.stage__quiet-toggle {
+  margin-left: auto;
+  border: 0;
+  background: transparent;
+  color: var(--text-mute);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.stage__quiet-toggle:hover { color: var(--text); }

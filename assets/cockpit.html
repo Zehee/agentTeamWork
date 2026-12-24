@@ -226,10 +226,12 @@
 
     <!-- 底部状态条：数据源健康度 / 门禁锁 / watcher / 不可观测 -->
     <footer class="statusbar" id="statusbar">
-      <div class="statusbar__group" id="sourcesBar" title="每个只读数据源的采集结果；失败显示错误码并抑制该区域事件"></div>
-      <div class="statusbar__group" id="gateBar" title="门禁锁只给记录，不做握手，证明不了持有者存活"></div>
-      <div class="statusbar__group" id="watchersBar" title="每身份 watcher 的只读快照"></div>
-      <div class="statusbar__spacer"></div>
+      <div class="statusbar__scroll">
+        <div class="statusbar__group" id="sourcesBar" title="每个只读数据源的采集结果；失败显示错误码并抑制该区域事件"></div>
+        <div class="statusbar__group" id="gateBar" title="门禁锁只给记录，不做握手，证明不了持有者存活"></div>
+        <div class="statusbar__group" id="watchersBar" title="每身份 watcher 的只读快照"></div>
+        <div class="statusbar__spacer"></div>
+      </div>
       <button class="statusbar__void" id="voidToggle" type="button" aria-expanded="false" title="框架无法证明的东西">
         <span class="dot dot--void"></span>框架不可观测 <span class="kbd">?</span>
       </button>

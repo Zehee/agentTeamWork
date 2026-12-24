@@ -54,6 +54,12 @@
     chainLastFact: new Map(),
     view: { scale: 1, tx: 0, ty: 0 },
     redExpanded: false,
+    collapsedGroups: new Set(),
+    expandedGroups: new Set(),
+    expandedArchived: new Set(),
+    expandedSteps: new Set(),
+    collapsedMs: new Set(),
+    stageQuietExpanded: false,
     shutdownArmed: 0,
     lastSuccessAt: null,
     ticks: 0
@@ -138,6 +144,15 @@
   function truncateText(text, max) {
     var s = String(text === null || text === undefined ? '' : text);
     return s.length > max ? s.slice(0, Math.max(0, max - 1)) + '…' : s;
+  }
+
+  // 门禁锁持有者常常是一整条命令行：状态条只显示尾部摘要，完整命令放 title
+  function shortenOwner(owner) {
+    var s = fmtVal(owner);
+    if (s.length <= 44) return s;
+    var parts = s.split(/[\\/]/).filter(Boolean);
+    var tail = parts.slice(-2).join('/');
+    return (parts.length > 2 ? '…/' : '') + truncateText(tail, 42);
   }
 
   function appendBreakable(el, value) {
@@ -396,9 +411,9 @@
       var label = ce('span', 'srccap');
       label.setAttribute('data-state', 'ok');
       label.appendChild(ce('span', 'dot ' + (record ? 'dot--warn' : 'dot--ok')));
-      label.appendChild(ce('span', '', record ? ('门禁锁 ' + fmtVal(record.owner) + ' · pid ' + fmtVal(record.pid)) : '门禁锁：无锁记录'));
+      label.appendChild(ce('span', '', record ? ('门禁锁 ' + shortenOwner(record.owner) + ' · pid ' + fmtVal(record.pid)) : '门禁锁：无锁记录'));
       label.title = record
-        ? ('持锁自 ' + fmtVal(record.startedAt) + '；只给记录、不做握手，证明不了持有者存活')
+        ? ('完整命令：' + fmtVal(record.owner) + ' · 持锁自 ' + fmtVal(record.startedAt) + '；只给记录、不做握手，证明不了持有者存活')
         : 'gate-lock status 无记录';
       if (record && record.startedAt) {
         var dur = ce('span', 'mono', '· ' + fmtAge(Date.now() - toMs(record.startedAt)));
@@ -482,12 +497,24 @@
       wrap.appendChild(ce('div', 'rmtl__init', inits[ii].label));
       for (var mm = 0; mm < inits[ii].milestones.length; mm++) {
         var ms = inits[ii].milestones[mm];
-        var msBox = ce('div', 'rmtl__ms');
+        var msKey = inits[ii].label + '|' + ms.label;
+        var collapsed = S.collapsedMs.has(msKey);
+        var msBox = ce('div', 'rmtl__ms' + (collapsed ? ' is-collapsed' : ''));
         var head = ce('div', 'rmtl__ms-head');
+        head.appendChild(ce('span', 'rmtl__ms-caret', '▾'));
         head.appendChild(ce('span', '', ms.label));
         head.appendChild(ce('span', 'rmtl__ms-count', ms.items.length + ' 事项'));
+        (function (key) {
+          head.addEventListener('click', function () {
+            if (S.collapsedMs.has(key)) S.collapsedMs.delete(key);
+            else S.collapsedMs.add(key);
+            renderRoadmap();
+          });
+        })(msKey);
         msBox.appendChild(head);
-        for (var k = 0; k < ms.items.length; k++) msBox.appendChild(buildRoadmapItem(ms.items[k]));
+        var itemsBox = ce('div', 'rmtl__items');
+        for (var k = 0; k < ms.items.length; k++) itemsBox.appendChild(buildRoadmapItem(ms.items[k]));
+        msBox.appendChild(itemsBox);
         wrap.appendChild(msBox);
       }
     }
@@ -498,7 +525,9 @@
   function buildRoadmapItem(it) {
     var card = ce('div', 'rmitem');
     card.setAttribute('data-execution', String(it.execution || ''));
-    card.appendChild(ce('div', 'rmitem__title', it.title || it.id));
+    var titleEl = ce('div', 'rmitem__title', it.title || it.id);
+    titleEl.title = String(it.title || it.id);
+    card.appendChild(titleEl);
     card.appendChild(makeBadge(it.execution));
     card.appendChild(ce('div', 'rmitem__id', it.id));
     var tags = ce('div', 'rmitem__tags');
@@ -511,6 +540,10 @@
     var lastFact = 0;
     for (var i = 0; i < cs.length; i++) {
       var c = cs[i];
+      var key = (c.machine ? c.machine : '_local') + ':' + c.base;
+      var lf = S.chainLastFact.get(key);
+      if (lf && lf > lastFact) lastFact = lf;
+      if (i >= 3) continue;
       var label = (c.machine ? '[' + c.machine + '] ' : '') + c.base + (c.assignee ? ' → ' + c.assignee : '') + ' · ' + c.status;
       var chip = ce('span', 'tag tag--mono', label);
       chip.title = '点击在工作树时间线中定位';
@@ -519,9 +552,11 @@
         chip.addEventListener('click', function () { focusChain(base); });
       })(c.base);
       chainBox.appendChild(chip);
-      var key = (c.machine ? c.machine : '_local') + ':' + c.base;
-      var lf = S.chainLastFact.get(key);
-      if (lf && lf > lastFact) lastFact = lf;
+    }
+    if (cs.length > 3) {
+      var more = ce('span', 'tag tag--mono', '+' + (cs.length - 3) + ' 条链');
+      more.title = cs.slice(3).map(function (c) { return c.base + ' · ' + c.status; }).join('\n');
+      chainBox.appendChild(more);
     }
     if (cs.length) card.appendChild(chainBox);
     card.appendChild(ce('div', 'rmitem__time', lastFact ? ('最近事实 ' + fmtTime(lastFact) + ' · ' + fmtAge(Date.now() - lastFact) + '前') : '暂无文件事实'));
@@ -548,8 +583,40 @@
     mailX: 292, mailW: 100, mailH: 34,
     execX: 468, execGap: 204,
     taskBusY: 52, noticeBusY: 68, reportBusY: 164,
-    wtY: 182, wtW: 160, wtH: 34, radius: 12
+    wtY: 182, wtW: 160, wtH: 38, radius: 12
   };
+  // 横向最紧形态：只压间距与节点宽度，位置关系与基准一致（线性插值不会产生交叠）
+  var TOPO_TIGHT = { laneX: 44, coordX: 60, nodeW: 140, mailX: 240, mailW: 88, execX: 376, execGap: 158, minLaneW: 520 };
+  // 泳道内纵向间距（基准）：标签→派单环→notice→执行者→报告环→工作树→泳道底
+  var TOPO_VGAP = { head: 52, bus: 16, toAgent: 16, fromAgent: 26, toWt: 18, bottom: 6 };
+  var TOPO_READABLE = 0.86;   // 节点名字号低于 ~11px 视为不可读，优先压缩几何而不是裁切
+  var TOPO_VS_MIN = 0.8;      // 纵向间距压缩下限
+  var TOPO_VS_MAX = 1.7;      // 纵向间距拉伸上限（宽度受限时把富余高度用掉）
+  var TOPO_SCALE_MAX = 1.6;
+
+  function topoGeom(t, vs) {
+    var g = {};
+    for (var k in TOPO) g[k] = TOPO[k];
+    for (var m in TOPO_TIGHT) g[m] = TOPO[m] + (TOPO_TIGHT[m] - TOPO[m]) * t;
+    g.wtW = g.nodeW;
+    var v = vs === undefined ? 1 : vs;
+    g.taskBusY = TOPO_VGAP.head * v;
+    g.noticeBusY = g.taskBusY + TOPO_VGAP.bus * v;
+    g.agentY = g.noticeBusY + TOPO_VGAP.toAgent * v;
+    g.reportBusY = g.agentY + g.nodeH + TOPO_VGAP.fromAgent * v;
+    g.wtY = g.reportBusY + TOPO_VGAP.toWt * v;
+    g.laneH = g.wtY + g.wtH + TOPO_VGAP.bottom * v;
+    g.nameMax = Math.max(10, Math.floor((g.nodeW - 26) / 6.9));
+    g.roleMax = Math.max(12, Math.floor((g.nodeW - 26) / 6.3));
+    g.metaMax = Math.max(12, Math.floor((g.nodeW - 26) / 6.2));
+    return g;
+  }
+
+  function topoGapSum() {
+    var sum = 0;
+    for (var k in TOPO_VGAP) sum += TOPO_VGAP[k];
+    return sum;
+  }
 
   function ortho(pts, r) {
     if (!pts || pts.length < 2) return '';
@@ -625,7 +692,8 @@
     return null;
   }
 
-  function computeTopo() {
+  function computeTopo(g) {
+    var T = g || topoGeom(0, 1);
     var ms = machines();
     var out = { lanes: [], nodes: [], edges: [], flows: [], labels: [], width: 660, height: 240, empty: true };
     if (!ms.length) return out;
@@ -633,36 +701,38 @@
     var wts = safeArr(local().worktrees);
     var cs = chains();
     var chainOk = sources().chain && sources().chain.state === 'ok';
-    var maxLaneW = TOPO.minLaneW;
+    var maxLaneW = T.minLaneW;
 
     for (var mi = 0; mi < ms.length; mi++) {
       var machine = ms[mi];
       var mid = machine.id === null || machine.id === undefined ? '_local' : String(machine.id);
-      var laneTop = TOPO.top + mi * (TOPO.laneH + TOPO.laneGap);
+      var laneTop = T.top + mi * (T.laneH + T.laneGap);
       var agents = safeArr(machine.agents).filter(function (a) { return a && a.id !== undefined && a.id !== null; });
       var coord = null;
       var others = [];
       for (var ai = 0; ai < agents.length; ai++) {
-        if (!coord && agents[ai].role === 'coordinator') coord = agents[ai];
-        else others.push(agents[ai]);
+        var cand = agents[ai];
+        if (cand.role === 'subagent') continue; // subagent 不入信箱拓扑（协议 §1：不配信箱监控、不入固定执行树）
+        if (!coord && cand.role === 'coordinator') coord = cand;
+        else others.push(cand);
       }
-      var contentRight = others.length ? (TOPO.execX + (others.length - 1) * TOPO.execGap + TOPO.nodeW) : (TOPO.mailX + TOPO.mailW);
-      var laneW = Math.max(TOPO.minLaneW, contentRight - TOPO.laneX + 28);
+      var contentRight = others.length ? (T.execX + (others.length - 1) * T.execGap + T.nodeW) : (T.mailX + T.mailW);
+      var laneW = Math.max(T.minLaneW, contentRight - T.laneX + 28);
       if (laneW > maxLaneW) maxLaneW = laneW;
-      out.lanes.push({ key: 'lane|' + mid, x: TOPO.laneX, y: laneTop, w: laneW, h: TOPO.laneH, label: mid + (machine.host ? ' · ' + machine.host : '') });
+      out.lanes.push({ key: 'lane|' + mid, x: T.laneX, y: laneTop, w: laneW, h: T.laneH, label: mid + (machine.host ? ' · ' + machine.host : '') });
 
       var machineChains = cs.filter(function (c) { return c && (c.machine === mid || (c.machine === '_local' && mid === '_local')); });
-      var agentY = laneTop + TOPO.agentY;
-      var coordCY = agentY + TOPO.nodeH / 2;
-      var coordRight = TOPO.coordX + TOPO.nodeW;
-      var taskBusY = laneTop + TOPO.taskBusY;
-      var noticeBusY = laneTop + TOPO.noticeBusY;
-      var reportBusY = laneTop + TOPO.reportBusY;
+      var agentY = laneTop + T.agentY;
+      var coordCY = agentY + T.nodeH / 2;
+      var coordRight = T.coordX + T.nodeW;
+      var taskBusY = laneTop + T.taskBusY;
+      var noticeBusY = laneTop + T.noticeBusY;
+      var reportBusY = laneTop + T.reportBusY;
 
       var execInfos = [];
       for (var oi = 0; oi < others.length; oi++) {
         var agent = others[oi];
-        var x = TOPO.execX + oi * TOPO.execGap;
+        var x = T.execX + oi * T.execGap;
         var key = 'agent|' + mid + '|' + agent.id;
         var count = 0;
         if (chainOk) {
@@ -671,26 +741,26 @@
           }
         }
         out.nodes.push({
-          key: key, type: 'agent', x: x, y: agentY, w: TOPO.nodeW, h: TOPO.nodeH,
+          key: key, type: 'agent', x: x, y: agentY, w: T.nodeW, h: T.nodeH,
           cls: 'topo__node topo__node--executor',
-          name: String(agent.id), role: 'executor · ' + mid, meta: chainOk ? ('链 ' + count) : '链 —',
+          name: truncateText(String(agent.id), T.nameMax), role: truncateText('executor · ' + mid, T.roleMax), meta: chainOk ? ('链 ' + count) : '链 —',
           title: agent.id + ' · executor · 机器 ' + mid,
           search: [agent.id, 'executor', mid, agent.worktree || ''].join(' ').toLowerCase()
         });
         execInfos.push({ key: key, agent: agent, x: x });
-        addWorktreeNode(out, wts, agent, mid, x, laneTop + TOPO.wtY);
+        addWorktreeNode(out, wts, agent, mid, x, laneTop + T.wtY, T);
       }
 
       if (coord) {
         var coordKey = 'agent|' + mid + '|' + coord.id;
         out.nodes.push({
-          key: coordKey, type: 'agent', x: TOPO.coordX, y: agentY, w: TOPO.nodeW, h: TOPO.nodeH,
+          key: coordKey, type: 'agent', x: T.coordX, y: agentY, w: T.nodeW, h: T.nodeH,
           cls: 'topo__node topo__node--coordinator',
-          name: String(coord.id), role: 'coordinator · ' + mid, meta: chainOk ? ('链 ' + machineChains.length) : '链 —',
+          name: truncateText(String(coord.id), T.nameMax), role: truncateText('coordinator · ' + mid, T.roleMax), meta: chainOk ? ('链 ' + machineChains.length) : '链 —',
           title: coord.id + ' · coordinator · 机器 ' + mid,
           search: [coord.id, 'coordinator', mid, '主脑'].join(' ').toLowerCase()
         });
-        addWorktreeNode(out, wts, coord, mid, TOPO.coordX, laneTop + TOPO.wtY);
+        addWorktreeNode(out, wts, coord, mid, T.coordX, laneTop + T.wtY, T);
       } else {
         var coordKey = null;
       }
@@ -698,12 +768,12 @@
       var taskMbKey = 'mb-task|' + mid;
       var reportMbKey = 'mb-report|' + mid;
       out.nodes.push({
-        key: taskMbKey, type: 'mailbox', x: TOPO.mailX, y: taskBusY - TOPO.mailH / 2, w: TOPO.mailW, h: TOPO.mailH,
+        key: taskMbKey, type: 'mailbox', x: T.mailX, y: taskBusY - T.mailH / 2, w: T.mailW, h: T.mailH,
         cls: 'topo__node topo__node--mailbox', name: 'task/', role: '信箱', meta: '',
         title: '信箱入口 ' + mid + '/task/（任务书落箱）', search: ['task/', '信箱', mid].join(' ').toLowerCase()
       });
       out.nodes.push({
-        key: reportMbKey, type: 'mailbox', x: TOPO.mailX, y: reportBusY - TOPO.mailH / 2, w: TOPO.mailW, h: TOPO.mailH,
+        key: reportMbKey, type: 'mailbox', x: T.mailX, y: reportBusY - T.mailH / 2, w: T.mailW, h: T.mailH,
         cls: 'topo__node topo__node--mailbox', name: 'report/', role: '信箱', meta: '',
         title: '信箱入口 ' + mid + '/report/（报告落箱）', search: ['report/', '信箱', mid].join(' ').toLowerCase()
       });
@@ -711,55 +781,56 @@
       if (!coordKey || !execInfos.length) continue;
 
       var lastTaskStubX = execInfos[execInfos.length - 1].x + 40;
-      var lastReportStubX = execInfos[execInfos.length - 1].x + TOPO.nodeW - 40;
+      var lastReportStubX = execInfos[execInfos.length - 1].x + T.nodeW - 40;
       var lastNoticeStubX = execInfos[execInfos.length - 1].x + 80;
 
       // 派单环：主脑 → task/ → 上环总线 → 各执行者
-      var pTask = [[coordRight, coordCY - 14], [TOPO.mailX - 30, coordCY - 14], [TOPO.mailX - 30, taskBusY], [TOPO.mailX, taskBusY]];
-      out.edges.push({ id: 'e:task:' + mid + ':coord->mb', type: 'task', d: ortho(pTask, TOPO.radius) });
-      out.edges.push({ id: 'e:task:' + mid + ':bus', type: 'task', d: ortho([[TOPO.mailX + TOPO.mailW, taskBusY], [lastTaskStubX, taskBusY]], TOPO.radius) });
+      var pTask = [[coordRight, coordCY - 14], [T.mailX - 30, coordCY - 14], [T.mailX - 30, taskBusY], [T.mailX, taskBusY]];
+      out.edges.push({ id: 'e:task:' + mid + ':coord->mb', type: 'task', d: ortho(pTask, T.radius) });
+      out.edges.push({ id: 'e:task:' + mid + ':bus', type: 'task', d: ortho([[T.mailX + T.mailW, taskBusY], [lastTaskStubX, taskBusY]], T.radius) });
       // 报告环：各执行者 → 下环总线 → report/ → 主脑
-      out.edges.push({ id: 'e:report:' + mid + ':bus', type: 'report', d: ortho([[lastReportStubX, reportBusY], [TOPO.mailX + TOPO.mailW, reportBusY]], TOPO.radius) });
-      var pReport = [[TOPO.mailX, reportBusY], [coordRight + 30, reportBusY], [coordRight + 30, coordCY + 14], [coordRight, coordCY + 14]];
-      out.edges.push({ id: 'e:report:' + mid + ':mb->coord', type: 'report', d: ortho(pReport, TOPO.radius) });
+      out.edges.push({ id: 'e:report:' + mid + ':bus', type: 'report', d: ortho([[lastReportStubX, reportBusY], [T.mailX + T.mailW, reportBusY]], T.radius) });
+      var pReport = [[T.mailX, reportBusY], [coordRight + 30, reportBusY], [coordRight + 30, coordCY + 14], [coordRight, coordCY + 14]];
+      out.edges.push({ id: 'e:report:' + mid + ':mb->coord', type: 'report', d: ortho(pReport, T.radius) });
       // notice：主脑 → notice 总线 → 各执行者
-      var pNotice = [[coordRight, coordCY], [TOPO.mailX + TOPO.mailW + 26, coordCY], [TOPO.mailX + TOPO.mailW + 26, noticeBusY], [lastNoticeStubX, noticeBusY]];
-      out.edges.push({ id: 'e:notice:' + mid + ':bus', type: 'notice', d: ortho(pNotice, TOPO.radius) });
-      out.labels.push({ x: TOPO.mailX + TOPO.mailW + 8, y: taskBusY - 7, text: '派单环', cls: 'topo__label topo__label--task' });
-      out.labels.push({ x: TOPO.mailX + TOPO.mailW + 8, y: reportBusY - 7, text: '报告环', cls: 'topo__label topo__label--report' });
-      out.labels.push({ x: TOPO.mailX + TOPO.mailW + 34, y: noticeBusY - 7, text: 'notice', cls: 'topo__label topo__label--notice' });
+      var pNotice = [[coordRight, coordCY], [T.mailX + T.mailW + 26, coordCY], [T.mailX + T.mailW + 26, noticeBusY], [lastNoticeStubX, noticeBusY]];
+      out.edges.push({ id: 'e:notice:' + mid + ':bus', type: 'notice', d: ortho(pNotice, T.radius) });
+      out.labels.push({ x: T.mailX + T.mailW + 8, y: taskBusY - 7, text: '派单环', cls: 'topo__label topo__label--task' });
+      out.labels.push({ x: T.mailX + T.mailW + 8, y: reportBusY - 7, text: '报告环', cls: 'topo__label topo__label--report' });
+      out.labels.push({ x: T.mailX + T.mailW + 34, y: noticeBusY - 7, text: 'notice', cls: 'topo__label topo__label--notice' });
 
       for (var ei = 0; ei < execInfos.length; ei++) {
         var info = execInfos[ei];
         var taskStubX = info.x + 40;
-        var reportStubX = info.x + TOPO.nodeW - 40;
+        var reportStubX = info.x + T.nodeW - 40;
         var noticeStubX = info.x + 80;
-        out.edges.push({ id: 'e:task:' + mid + ':stub:' + info.agent.id, type: 'task', d: ortho([[taskStubX, taskBusY], [taskStubX, agentY]], TOPO.radius) });
-        out.edges.push({ id: 'e:report:' + mid + ':stub:' + info.agent.id, type: 'report', d: ortho([[reportStubX, agentY + TOPO.nodeH], [reportStubX, reportBusY]], TOPO.radius) });
-        out.edges.push({ id: 'e:notice:' + mid + ':stub:' + info.agent.id, type: 'notice', d: ortho([[noticeStubX, noticeBusY], [noticeStubX, agentY]], TOPO.radius) });
+        out.edges.push({ id: 'e:task:' + mid + ':stub:' + info.agent.id, type: 'task', d: ortho([[taskStubX, taskBusY], [taskStubX, agentY]], T.radius) });
+        out.edges.push({ id: 'e:report:' + mid + ':stub:' + info.agent.id, type: 'report', d: ortho([[reportStubX, agentY + T.nodeH], [reportStubX, reportBusY]], T.radius) });
+        out.edges.push({ id: 'e:notice:' + mid + ':stub:' + info.agent.id, type: 'notice', d: ortho([[noticeStubX, noticeBusY], [noticeStubX, agentY]], T.radius) });
 
         out.flows.push({
           id: 'flow:task:' + mid + ':' + info.agent.id, kind: 'task', from: coordKey, to: info.key,
-          d: ortho(pTask.concat([[TOPO.mailX + TOPO.mailW, taskBusY], [taskStubX, taskBusY], [taskStubX, agentY]]), TOPO.radius)
+          d: ortho(pTask.concat([[T.mailX + T.mailW, taskBusY], [taskStubX, taskBusY], [taskStubX, agentY]]), T.radius)
         });
         out.flows.push({
           id: 'flow:report:' + mid + ':' + info.agent.id, kind: 'report', from: info.key, to: coordKey,
-          d: ortho([[reportStubX, agentY + TOPO.nodeH], [reportStubX, reportBusY], [TOPO.mailX + TOPO.mailW, reportBusY], [TOPO.mailX, reportBusY]].concat(pReport.slice(1)), TOPO.radius)
+          d: ortho([[reportStubX, agentY + T.nodeH], [reportStubX, reportBusY], [T.mailX + T.mailW, reportBusY], [T.mailX, reportBusY]].concat(pReport.slice(1)), T.radius)
         });
         out.flows.push({
           id: 'flow:notice:' + mid + ':' + info.agent.id, kind: 'notice', from: coordKey, to: info.key,
-          d: ortho([[coordRight, coordCY], [TOPO.mailX + TOPO.mailW + 26, coordCY], [TOPO.mailX + TOPO.mailW + 26, noticeBusY], [noticeStubX, noticeBusY], [noticeStubX, agentY]], TOPO.radius)
+          d: ortho([[coordRight, coordCY], [T.mailX + T.mailW + 26, coordCY], [T.mailX + T.mailW + 26, noticeBusY], [noticeStubX, noticeBusY], [noticeStubX, agentY]], T.radius)
         });
       }
     }
 
     for (var lw = 0; lw < out.lanes.length; lw++) out.lanes[lw].w = maxLaneW;
-    out.width = Math.max(660, TOPO.laneX + maxLaneW + 28);
-    out.height = TOPO.top + ms.length * (TOPO.laneH + TOPO.laneGap) + 6;
+    out.width = Math.max(560, T.laneX + maxLaneW + 28);
+    out.height = T.top + ms.length * (T.laneH + T.laneGap) + 6;
     return out;
   }
 
-  function addWorktreeNode(out, wts, agent, mid, x, y) {
+  function addWorktreeNode(out, wts, agent, mid, x, y, g) {
+    var T = g || topoGeom(0, 1);
     var wt = findLocalWorktree(wts, agent);
     var hasDef = agent.worktree !== null && agent.worktree !== undefined && agent.worktree !== '';
     if (!wt && !hasDef) return;
@@ -778,34 +849,119 @@
       for (var f = 0; f < flags.length; f++) parts.push(flags[f]);
       var metaRaw = parts.join(' · ');
       out.nodes.push({
-        key: key, type: 'worktree', x: x, y: y, w: TOPO.wtW, h: TOPO.wtH, cls: 'topo__node',
-        name: truncateText(String(wt.alias || agent.worktree || 'worktree'), 18), role: '', meta: truncateText(metaRaw, 26),
+        key: key, type: 'worktree', x: x, y: y, w: T.wtW, h: T.wtH, cls: 'topo__node',
+        name: truncateText(String(wt.alias || agent.worktree || 'worktree'), T.nameMax), role: '', meta: truncateText(metaRaw, T.metaMax),
         title: '工作树 ' + String(wt.alias || agent.worktree || '') + ' · ' + metaRaw,
         search: [wt.alias || '', agent.worktree || '', 'worktree', headPart].join(' ').toLowerCase()
       });
     } else {
       var label = agent.worktree ? String(agent.worktree) : '工作树';
       out.nodes.push({
-        key: key, type: 'worktree', x: x, y: y, w: TOPO.wtW, h: TOPO.wtH, cls: 'topo__node topo__node--void',
-        name: truncateText(label, 18), role: '', meta: '不可观测',
+        key: key, type: 'worktree', x: x, y: y, w: T.wtW, h: T.wtH, cls: 'topo__node topo__node--void',
+        name: truncateText(label, T.nameMax), role: '', meta: '不可观测',
         title: label + ' · 不可观测（他机运行态仅信箱同步）',
         search: [label, '不可观测', mid, agent.id].join(' ').toLowerCase()
       });
     }
     out.edges.push({
       id: 'e:wt:' + mid + ':' + agent.id, type: 'wt',
-      d: 'M ' + round1(x + TOPO.nodeW / 2) + ' ' + round1(y - TOPO.wtY + TOPO.agentY + TOPO.nodeH) + ' L ' + round1(x + TOPO.nodeW / 2) + ' ' + round1(y)
+      d: 'M ' + round1(x + T.nodeW / 2) + ' ' + round1(y - T.wtY + T.agentY + T.nodeH) + ' L ' + round1(x + T.nodeW / 2) + ' ' + round1(y)
     });
+  }
+
+  // 默认视图必须完整看到闭环：先按面板可用尺寸选几何（横向压缩 / 纵向收放），再整体等比适配，绝不裁切。
+  // 压缩到「节点名 ≥ ~11px」为止；仍不可读时保持完整视图，由滚轮缩放补足细节。
+  function fitTopo() {
+    var wrap = dom.topoWrap;
+    var availW = wrap ? wrap.clientWidth - 8 : 0;
+    var availH = wrap ? wrap.clientHeight - 8 : 0;
+    var base = topoGeom(0, 1);
+    if (availW < 160 || availH < 120) return { g: base, model: computeTopo(base), scale: 1, t: 0, vs: 1 };
+    var T_STEPS = [0, 0.2, 0.4, 0.6, 0.8, 1];
+    var V_STEPS = [1, 0.9, TOPO_VS_MIN];
+    var best = null;
+    var found = false;
+    for (var vi = 0; vi < V_STEPS.length && !found; vi++) {
+      for (var ti = 0; ti < T_STEPS.length; ti++) {
+        var g = topoGeom(T_STEPS[ti], V_STEPS[vi]);
+        var m = computeTopo(g);
+        var s = Math.min(availW / m.width, availH / m.height);
+        var cand = { g: g, model: m, scale: s, t: T_STEPS[ti], vs: V_STEPS[vi] };
+        if (!best || s > best.scale + 0.004) best = cand;
+        if (s >= TOPO_READABLE) { best = cand; found = true; break; }
+      }
+    }
+    // 宽度受限时把富余高度用掉：纵向拉伸不改变缩放，只让泳道填满面板
+    var bm = best.model;
+    var sW = availW / bm.width;
+    if (bm.lanes.length && sW * bm.height < availH - 6) {
+      var targetH = Math.min(availH / sW, bm.height * TOPO_VS_MAX);
+      var laneH = (targetH - best.g.top - 6) / bm.lanes.length - best.g.laneGap;
+      var vs = Math.min((laneH - best.g.nodeH - best.g.wtH) / topoGapSum(), TOPO_VS_MAX);
+      if (vs > best.vs + 0.02) {
+        var g2 = topoGeom(best.t, vs);
+        var m2 = computeTopo(g2);
+        var s2 = Math.min(availW / m2.width, availH / m2.height);
+        if (s2 >= best.scale - 0.004) best = { g: g2, model: m2, scale: s2, t: best.t, vs: vs };
+      }
+    }
+    if (best.scale > TOPO_SCALE_MAX) best.scale = TOPO_SCALE_MAX;
+    return best;
+  }
+
+  // 面板尺寸变化后按实际可用尺寸校正：拓扑事实与几何都没变时只改 SVG 尺寸
+  // （不重建 DOM、不打断正在播放的投递光效），几何需要换档时由 renderTopo 整图重排。
+  function refitTopo() {
+    if (!S.snapshot || !dom.topoWrap || !dom.topoSvg) return;
+    if (dom.topoWrap.clientWidth <= 160 || dom.topoWrap.clientHeight <= 120) return;
+    renderTopo();
+  }
+
+  // 拓扑事实签名：模型（几何 + 节点/边/流/标注）完全一致时不需要重建 DOM。
+  function topoSignature(model) {
+    var parts = [round1(model.width) + 'x' + round1(model.height), model.empty ? 'empty' : 'full'];
+    var i;
+    for (i = 0; i < model.lanes.length; i++) {
+      var lane = model.lanes[i];
+      parts.push('L' + lane.key + ':' + round1(lane.x) + ',' + round1(lane.y) + ',' + round1(lane.w) + ',' + round1(lane.h) + ',' + lane.label);
+    }
+    for (i = 0; i < model.nodes.length; i++) {
+      var nd = model.nodes[i];
+      parts.push('N' + nd.key + ':' + nd.cls + ',' + round1(nd.x) + ',' + round1(nd.y) + ',' + round1(nd.w) + ',' + round1(nd.h) + ',' + nd.name + ',' + nd.role + ',' + nd.meta);
+    }
+    for (i = 0; i < model.edges.length; i++) parts.push('E' + model.edges[i].id + ':' + model.edges[i].type + ',' + model.edges[i].d);
+    for (i = 0; i < model.flows.length; i++) parts.push('F' + model.flows[i].id + ':' + model.flows[i].kind + ',' + model.flows[i].d);
+    for (i = 0; i < model.labels.length; i++) parts.push('T' + round1(model.labels[i].x) + ',' + round1(model.labels[i].y) + ',' + model.labels[i].text);
+    return parts.join('|');
   }
 
   function renderTopo() {
     var svg = dom.topoSvg;
     if (!svg) return;
+    var fit = fitTopo();
+    var model = fit.model;
+    S.topoFit = { t: fit.t, vs: fit.vs };
+    if (dom.topoHint) {
+      var cfg = sources().config;
+      var missing = cfg && cfg.state === 'error' && cfg.code === 'COCKPIT_CONFIG_MISSING';
+      dom.topoHint.textContent = (missing ? '未找到 teamwork.config.json：框架不预设名册 · ' : '')
+        + '滚轮缩放 · 拖拽平移 · 点击节点聚焦 · Esc 取消聚焦';
+    }
+    svg.style.width = Math.round(model.width * fit.scale) + 'px';
+    svg.style.height = Math.round(model.height * fit.scale) + 'px';
+    // 拓扑事实与几何都没变：只改尺寸，保留正在播放的投递光效与既有 DOM
+    var sig = topoSignature(model);
+    if (S.topoSig === sig && svg.firstChild) {
+      var keepVp = currentViewport();
+      if (keepVp) applyTopoView(keepVp);
+      applyFocus();
+      return;
+    }
+    S.topoSig = sig;
     cancelAllParticles();
     clear(svg);
     S.flows = new Map();
     S.topoNodes = new Map();
-    var model = computeTopo();
     svg.setAttribute('viewBox', '0 0 ' + round1(model.width) + ' ' + round1(model.height));
 
     var defs = sv('defs');
@@ -827,7 +983,10 @@
 
     if (model.empty) {
       var empty = sv('text', { class: 'topo__lane-label', x: 24, y: 44 });
-      empty.textContent = '名册不可观测（config 源无机器域）';
+      var cfgSrc = sources().config;
+      empty.textContent = cfgSrc && cfgSrc.code === 'COCKPIT_CONFIG_MISSING'
+        ? '未找到 teamwork.config.json —— 框架不预设名册（详见底部状态条）'
+        : '名册不可观测（config 源无机器域）';
       viewport.appendChild(empty);
       applyTopoView(viewport);
       return;
@@ -862,16 +1021,17 @@
       var g = sv('g', { class: node.cls });
       g.setAttribute('data-key', node.key);
       g.appendChild(sv('rect', { class: 'topo__node-box', x: round1(node.x), y: round1(node.y), width: round1(node.w), height: round1(node.h), rx: 10, ry: 10 }));
-      var nameT = sv('text', { class: 'topo__node-name', x: round1(node.x + 12), y: round1(node.y + 20) });
+      var compactNode = node.h <= 40;
+      var nameT = sv('text', { class: 'topo__node-name', x: round1(node.x + 12), y: round1(node.y + (compactNode ? 17 : 20)) });
       nameT.textContent = node.name;
       g.appendChild(nameT);
       if (node.role) {
-        var roleT = sv('text', { class: 'topo__node-role', x: round1(node.x + 12), y: round1(node.y + 35) });
+        var roleT = sv('text', { class: 'topo__node-role', x: round1(node.x + 12), y: round1(node.y + (compactNode ? 29 : 35)) });
         roleT.textContent = node.role;
         g.appendChild(roleT);
       }
       if (node.meta) {
-        var metaT = sv('text', { class: 'topo__node-meta', x: round1(node.x + 12), y: round1(node.y + (node.role ? 48 : 36)) });
+        var metaT = sv('text', { class: 'topo__node-meta', x: round1(node.x + 12), y: round1(node.y + (node.role ? 48 : (node.h <= 40 ? 30 : 36))) });
         metaT.textContent = node.meta;
         g.appendChild(metaT);
       }
@@ -1148,7 +1308,35 @@
       wrap.appendChild(chips);
     }
     body.appendChild(wrap);
-    if (dom.stageMeta) dom.stageMeta.textContent = S.batches.length + ' 批 · ' + total + ' 条';
+    var FLOW_EVENTS = {
+      file_added: 1, file_archived: 1, file_rewritten: 1, file_removed: 1,
+      chain_added: 1, chain_removed: 1, chain_status_changed: 1, chain_problem_changed: 1,
+      roadmap_item_added: 1, roadmap_item_removed: 1, roadmap_item_changed: 1,
+      delegation_added: 1, delegation_archived: 1
+    };
+    var recent = S.batches.slice(0, 5);
+    var hasFlow = false;
+    for (var rb = 0; rb < recent.length && !hasFlow; rb++) {
+      var evs = recent[rb].events;
+      for (var re = 0; re < evs.length; re++) {
+        if (FLOW_EVENTS[String(evs[re] && evs[re].type)]) { hasFlow = true; break; }
+      }
+    }
+    var quiet = S.batches.length > 0 && !hasFlow;
+    if (dom.panelStage) dom.panelStage.classList.toggle('is-quiet', quiet && !S.stageQuietExpanded);
+    if (dom.stageMeta) {
+      clear(dom.stageMeta);
+      dom.stageMeta.appendChild(ce('span', '', S.batches.length + ' 批 · ' + total + ' 条'));
+      if (quiet) {
+        var toggle = ce('button', 'stage__quiet-toggle', S.stageQuietExpanded ? '收起' : '展开明细');
+        toggle.type = 'button';
+        toggle.addEventListener('click', function () {
+          S.stageQuietExpanded = !S.stageQuietExpanded;
+          renderStage();
+        });
+        dom.stageMeta.appendChild(toggle);
+      }
+    }
   }
 
   /* ---------- 右：按工作树切分的任务时间线 ---------- */
@@ -1159,6 +1347,9 @@
     if (entry.lifecycle === 'cancel_requested') return kind + ' ' + ver + ' 取消';
     return kind + ' ' + ver;
   }
+
+  var ARCHIVED_STATUS = { '归档完成': 1, '已取消': 1 };
+  function isArchivedChain(chain) { return !!ARCHIVED_STATUS[String(chain && chain.status)]; }
 
   function renderTrees() {
     var body = dom.treesBody;
@@ -1172,19 +1363,25 @@
       var row = wts[w];
       if (!row) continue;
       var alias = row.alias ? String(row.alias) : (row.path ? String(row.path).split(/[\\/]/).filter(Boolean).pop() : 'worktree');
-      var group = { key: 'wt:' + alias, alias: alias, row: row, chains: [] };
+      var group = { key: 'wt:' + alias, alias: alias, row: row, chains: [], active: [], archived: [] };
       groups.push(group);
       byAgent.set(alias, group);
     }
-    var unassigned = { key: 'wt:none', alias: '未指派 / 无执行者', row: null, chains: [] };
-    var remote = { key: 'wt:void', alias: '不可观测（他机或无本机工作树）', row: null, chains: [], isVoid: true };
+    var unassigned = { key: 'wt:none', alias: '未指派 / 无执行者', row: null, chains: [], active: [], archived: [] };
+    var remote = { key: 'wt:void', alias: '不可观测（他机或无本机工作树）', row: null, chains: [], active: [], archived: [], isVoid: true };
+
+    function push(group, chain) {
+      group.chains.push(chain);
+      if (isArchivedChain(chain)) group.archived.push(chain);
+      else group.active.push(chain);
+    }
 
     for (var i = 0; i < cs.length; i++) {
       var chain = cs[i];
       var assignee = chain.assignee ? String(chain.assignee) : null;
-      if (!assignee) { unassigned.chains.push(chain); continue; }
-      var group = byAgent.get(assignee);
-      if (group) { group.chains.push(chain); continue; }
+      if (!assignee) { push(unassigned, chain); continue; }
+      var target = byAgent.get(assignee);
+      if (target) { push(target, chain); continue; }
       var declared = false;
       var ms = machines();
       for (var m = 0; m < ms.length; m++) {
@@ -1193,13 +1390,29 @@
           if (agents[a] && String(agents[a].id) === assignee && agents[a].worktree) declared = true;
         }
       }
-      if (declared) remote.chains.push(chain);
-      else unassigned.chains.push(chain);
+      push(declared ? remote : unassigned, chain);
+    }
+
+    function byRank(a, b) {
+      var ra = Object.prototype.hasOwnProperty.call(CHAIN_RANK, String(a.status)) ? CHAIN_RANK[String(a.status)] : 99;
+      var rb = Object.prototype.hasOwnProperty.call(CHAIN_RANK, String(b.status)) ? CHAIN_RANK[String(b.status)] : 99;
+      if (ra !== rb) return ra - rb;
+      return String(a.base || a.key).localeCompare(String(b.base || b.key));
     }
 
     var ordered = groups.filter(function (g) { return g.chains.length || g.row; });
     if (unassigned.chains.length) ordered.push(unassigned);
     if (remote.chains.length) ordered.push(remote);
+    // 有活跃链的组优先；虚拟组（未指派 / 不可观测）只在同档里靠后，不参与「活跃优先」的抢跑
+    ordered.sort(function (a, b) {
+      var byActive = (b.active.length ? 1 : 0) - (a.active.length ? 1 : 0);
+      if (byActive) return byActive;
+      return (a.row ? 0 : 1) - (b.row ? 0 : 1);
+    });
+    for (var o = 0; o < ordered.length; o++) {
+      ordered[o].active.sort(byRank);
+      ordered[o].archived.sort(byRank);
+    }
 
     if (!ordered.length) {
       body.appendChild(makeEmpty('暂无任务链', 'chain-status 返回 0 条链，或被搜索词过滤'));
@@ -1207,13 +1420,18 @@
       return;
     }
 
-    var totalChains = 0;
+    var activeTotal = 0;
+    var archivedTotal = 0;
     for (var g = 0; g < ordered.length; g++) {
       var grp = ordered[g];
-      totalChains += grp.chains.length;
-      var box = ce('div', 'wt');
+      activeTotal += grp.active.length;
+      archivedTotal += grp.archived.length;
+      var collapsed = S.collapsedGroups.has(grp.key)
+        || (grp.active.length === 0 && !S.expandedGroups.has(grp.key));
+      var box = ce('div', 'wt' + (collapsed ? ' is-collapsed' : ''));
       if (grp.isVoid) box.classList.add('wt--void');
       var head = ce('div', 'wt__head');
+      head.appendChild(ce('span', 'wt__caret', '▾'));
       head.appendChild(ce('span', 'wt__alias', grp.alias));
       var meta = ce('span', 'wt__meta');
       if (grp.row) {
@@ -1222,29 +1440,80 @@
         if (grp.row.missing) meta.appendChild(makeTag('tag tag--fact', '缺失'));
         if (grp.row.conflictsMain) meta.appendChild(makeTag('tag tag--fact', '撞主树'));
         if (grp.row.mailboxAbnormal) meta.appendChild(makeTag('tag tag--fact', '信箱异常'));
-        meta.appendChild(makeTag('tag tag--mono', grp.row.branch ? String(grp.row.branch) : (grp.row.detached ? 'detached' : shortHash(grp.row.head))));
+        meta.appendChild(makeTag('tag tag--mono', grp.row.branch ? truncateText(String(grp.row.branch), 18) : (grp.row.detached ? 'detached' : shortHash(grp.row.head))));
         var dirtyN = safeArr(grp.row.dirty).length;
         if (dirtyN) meta.appendChild(makeTag('tag tag--mono', 'dirty ' + dirtyN));
         if (grp.row.syncEligible === false) meta.appendChild(makeTag('tag tag--fact', '不可换基'));
       } else if (grp.isVoid) {
         meta.appendChild(makeTag('tag tag--void', '仅信箱同步'));
       }
+      meta.appendChild(makeTag('tag tag--mono', '活跃 ' + grp.active.length + ' · 已归档 ' + grp.archived.length));
       head.appendChild(meta);
+      (function (key, hasActive) {
+        head.addEventListener('click', function () {
+          if (S.collapsedGroups.has(key)) { S.collapsedGroups.delete(key); S.expandedGroups.add(key); }
+          else if (hasActive) { S.collapsedGroups.add(key); }
+          else { S.expandedGroups.delete(key); S.collapsedGroups.add(key); }
+          renderTrees();
+        });
+      })(grp.key, grp.active.length > 0);
       box.appendChild(head);
+
       var bodyBox = ce('div', 'wt__body');
-      if (!grp.chains.length) {
+      if (!grp.active.length && !grp.archived.length) {
         bodyBox.appendChild(makeEmpty('无活跃链', '该工作树当前没有指派给它的链'));
       }
-      for (var c = 0; c < grp.chains.length; c++) {
-        bodyBox.appendChild(buildChainTimeline(grp.chains[c]));
+      var ACTIVE_CAP = 50;
+      var shownActive = Math.min(grp.active.length, ACTIVE_CAP);
+      for (var c = 0; c < shownActive; c++) {
+        bodyBox.appendChild(buildChainTimeline(grp.active[c], 6));
+      }
+      if (grp.active.length > ACTIVE_CAP) {
+        bodyBox.appendChild(ce('div', 'wt__summary', '仅显示前 ' + ACTIVE_CAP + ' 条活跃链（共 ' + grp.active.length + ' 条）'));
       }
       box.appendChild(bodyBox);
+      if (grp.archived.length) {
+        var expanded = S.expandedArchived.has(grp.key);
+        var footBox = ce('div', 'wt__foot');
+        var btn = ce('button', 'wt__archived');
+        btn.type = 'button';
+        btn.appendChild(ce('span', '', expanded ? '收起已归档链' : '展开已归档链'));
+        btn.appendChild(ce('b', '', String(grp.archived.length)));
+        btn.appendChild(ce('span', '', '条（默认折叠；已归档链不占首屏）'));
+        (function (key) {
+          btn.addEventListener('click', function () {
+            if (S.expandedArchived.has(key)) { S.expandedArchived.delete(key); renderTrees(); return; }
+            // 一次点击同时展开分组与归档链：折叠的组不需要先点组头
+            S.expandedArchived.add(key);
+            S.collapsedGroups.delete(key);
+            S.expandedGroups.add(key);
+            renderTrees();
+          });
+        })(grp.key);
+        footBox.appendChild(btn);
+        box.appendChild(footBox);
+        if (expanded) {
+          var archBox = ce('div', 'wt__arch');
+          var ARCHIVED_CAP = 50;
+          var shownArchived = Math.min(grp.archived.length, ARCHIVED_CAP);
+          for (var ac = 0; ac < shownArchived; ac++) {
+            archBox.appendChild(buildChainTimeline(grp.archived[ac], 2));
+          }
+          if (grp.archived.length > ARCHIVED_CAP) {
+            archBox.appendChild(ce('div', 'wt__summary', '仅显示前 ' + ARCHIVED_CAP + ' 条已归档链（共 ' + grp.archived.length + ' 条）'));
+          }
+          box.appendChild(archBox);
+        }
+      }
       body.appendChild(box);
     }
-    if (dom.treesMeta) dom.treesMeta.textContent = ordered.length + ' 组 · ' + totalChains + ' 链';
+    if (dom.treesMeta) {
+      dom.treesMeta.textContent = ordered.length + ' 组 · 活跃 ' + activeTotal + ' · 已归档 ' + archivedTotal;
+    }
   }
 
-  function buildChainTimeline(chain) {
+  function buildChainTimeline(chain, maxSteps) {
+    var cap = Number(maxSteps) > 0 ? Number(maxSteps) : 6;
     var wrap = ce('div', 'wtchain');
     wrap.setAttribute('data-chain', chain.base || '');
     var head = ce('div', 'wtchain__head');
@@ -1268,7 +1537,9 @@
       if (la !== lb) return la - lb;
       return (a.kind === 'report' ? 1 : 0) - (b.kind === 'report' ? 1 : 0);
     });
-    for (var i = 0; i < entries.length; i++) {
+    var expanded = S.expandedSteps.has(chain.key);
+    var shown = expanded ? entries.length : Math.min(entries.length, cap);
+    for (var i = 0; i < shown; i++) {
       var entry = entries[i];
       var step = ce('li', 'wtstep');
       step.setAttribute('data-kind', entry.kind);
@@ -1288,6 +1559,18 @@
       list.appendChild(step);
     }
     wrap.appendChild(list);
+    if (entries.length > cap) {
+      var more = ce('button', 'wtchain__more', expanded ? '收起步骤' : ('展开其余 ' + (entries.length - cap) + ' 步（共 ' + entries.length + ' 步）'));
+      more.type = 'button';
+      (function (key) {
+        more.addEventListener('click', function () {
+          if (S.expandedSteps.has(key)) S.expandedSteps.delete(key);
+          else S.expandedSteps.add(key);
+          renderTrees();
+        });
+      })(chain.key);
+      wrap.appendChild(more);
+    }
     return wrap;
   }
 
@@ -1541,6 +1824,11 @@
       tabs[j].setAttribute('aria-selected', active ? 'true' : 'false');
     }
     if (name === 'readme') loadReadme();
+    // 切回运行状态时面板尺寸才可用：重新按可用尺寸排拓扑，并复位平移缩放
+    if (name === 'runtime' && S.snapshot) {
+      S.view = { scale: 1, tx: 0, ty: 0 };
+      renderTopo();
+    }
   }
 
   /* ---------- 汇总渲染 ---------- */
@@ -1551,8 +1839,9 @@
     renderTopbar();
     renderRedStrip();
     renderRoadmap();
-    renderTopo();
+    // 展示区先渲染：它的高度决定拓扑面板的可用高度，顺序反了会让拓扑按旧高度排布
     renderStage();
+    renderTopo();
     renderTrees();
     renderStatusbar();
     flushFlows();
@@ -1685,6 +1974,37 @@
       if (ev.key === '2') scrollToPanel(dom.panelTopo);
       if (ev.key === '3') scrollToPanel(dom.panelTrees);
     });
+
+    var resizeTimer = 0;
+    window.addEventListener('resize', function () {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(function () {
+        if (!S.snapshot) return;
+        S.view = { scale: 1, tx: 0, ty: 0 };
+        renderTopo();
+      }, 200);
+    });
+
+    // 面板尺寸变化（展示区增高、窗口缩放、板块切回）后必须校正拓扑尺寸：
+    // renderAll 里算好的尺寸会落后于真实布局，这里按实际尺寸补一次，避免首帧被裁切。
+    if (window.ResizeObserver && dom.topoWrap) {
+      var lastTopoW = 0;
+      var lastTopoH = 0;
+      var topoRaf = 0;
+      var ro = new ResizeObserver(function () {
+        var w = dom.topoWrap.clientWidth;
+        var h = dom.topoWrap.clientHeight;
+        if (Math.abs(w - lastTopoW) < 2 && Math.abs(h - lastTopoH) < 2) return;
+        lastTopoW = w;
+        lastTopoH = h;
+        if (topoRaf) return;
+        topoRaf = requestAnimationFrame(function () {
+          topoRaf = 0;
+          refitTopo();
+        });
+      });
+      ro.observe(dom.topoWrap);
+    }
   }
 
   function scrollToPanel(panel) {
@@ -1757,6 +2077,8 @@
       if (!msg) return;
       considerBatch(msg.frameId, msg.capturedAt, msg.since, msg.events, msg.isFirstFrame);
       renderStage();
+      // 展示区刚长高：立即按新的可用高度校正拓扑，不等 ResizeObserver 的下一帧
+      refitTopo();
       flushFlows();
     });
     core.on('status', function (msg) {
