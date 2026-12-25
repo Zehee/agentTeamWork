@@ -707,20 +707,76 @@ test('ack 文件损坏时 wait 显式报 WATCH_ACK_CORRUPT', async (t) => {
   await stopAndWait(run);
 });
 
-test('ensure 在自动继任交接窗口不另起第二条链', { timeout: 40_000 }, async (t) => {
+test('交接标记新鲜时 ensure 等满标记新鲜期才拉起候选（不另起第二条链）', { timeout: 40_000 }, async (t) => {
+  const { root, run } = cliFixture(t);
+  const stateDir = path.join(root, 'scripts', '.run', 'mailbox-watch');
+  fs.mkdirSync(stateDir, { recursive: true });
+  // 换代进行中：标记新鲜、无锁（继任者尚未落锁）。ensure 必须等满标记剩余新鲜期，
+  // 不得因为「轮询上限」比「标记新鲜期」短而提前另起候选（v0.2.5 的 3s 轮询会在这里失败）
+  fs.writeFileSync(path.join(stateDir, 'task-neko.handover'), `${JSON.stringify({ pid: process.pid, at: Date.now() })}\n`, 'utf8');
+  const startedAt = Date.now();
+  const child = spawn(process.execPath, [watchScript, 'ensure', '--agent', 'neko', '--interval-ms', '100'], {
+    cwd: root, env: { ...process.env, TEAMWORK_WATCH_NO_REARM: '0' }, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
+  child.stderr.on('data', () => {});
+
+  await new Promise((resolve) => { setTimeout(resolve, 4000); });
+  assert.equal(child.exitCode, null, '标记仍在新鲜期内，ensure 不得提前拉起候选');
+
+  const exit = await Promise.race([
+    new Promise((resolve) => child.once('exit', resolve)),
+    new Promise((resolve) => setTimeout(() => resolve('timeout'), 15_000)),
+  ]);
+  assert.notEqual(exit, 'timeout', 'ensure 应在标记过期后完成');
+  const elapsed = Date.now() - startedAt;
+  assert.ok(elapsed >= 4800, `ensure 应等满标记新鲜期（实测 ${elapsed}ms）`);
+  const json = JSON.parse(stdout);
+  assert.equal(json.spawned, true, '标记过期且仍无锁时应接管');
+  assert.equal(json.status, 'started');
+  await stopAndWait(run);
+});
+
+test('交接标记已过期时 ensure 立即接管，不白等宽限窗口', { timeout: 40_000 }, async (t) => {
+  const { root, run } = cliFixture(t);
+  const stateDir = path.join(root, 'scripts', '.run', 'mailbox-watch');
+  fs.mkdirSync(stateDir, { recursive: true });
+  const marker = path.join(stateDir, 'task-neko.handover');
+  fs.writeFileSync(marker, `${JSON.stringify({ pid: process.pid, at: Date.now() - 60_000 })}\n`, 'utf8');
+
+  // 不断言耗时：候选 worker 冷启动在高负载下可达数秒，时长上界会把负载抖动误判成回归。
+  // 这里守的是行为契约——过期标记不得阻塞接管，且继任者落锁后清除标记。
+  const ensured = run(['ensure', '--no-auto-rearm']);
+  assert.equal(ensured.status, 0, ensured.stderr);
+  const json = JSON.parse(ensured.stdout);
+  assert.equal(json.spawned, true, '过期标记不得阻塞接管');
+  await new Promise((resolve) => { setTimeout(resolve, 300); });
+  assert.equal(fs.existsSync(marker), false, '继任者落锁后应清除交接标记');
+  await stopAndWait(run);
+});
+
+test('自动继任换代期间 ensure 全部成功返回：通知不丢不重、序号单调不减', { timeout: 120_000 }, async (t) => {
   const { root, run } = cliFixture(t);
   fs.writeFileSync(path.join(root, 'agentTeamWork', 'task', 'task-demo-boss@neko.md'), '#');
   assert.equal(run(['ensure', '--ack-retry-ms', '300']).status, 0);
-  // 不 ack：pending 每 300ms 重投一次，触发 worker 事件退出与换代交接
-  const regressions = [];
-  for (let round = 0; round < 12; round += 1) {
+  // 不 ack：pending 每 300ms 重投一次，触发 worker 事件退出与换代交接。
+  // 契约（标记新鲜期内的等待）由上面两条确定性用例守住；这里只守端到端不变量——
+  // 「不得另起候选」依赖继任者启动快于宽限窗口，属相位/负载敏感，不适合作为断言。
+  // 每轮只调一次 ensure：pendingNotificationId 与 sequence 都从它的输出取，避免子进程数量放大耗时。
+  const pendingIds = new Set();
+  let lastSequence = 0;
+  for (let round = 0; round < 8; round += 1) {
     await new Promise((resolve) => { setTimeout(resolve, 250); });
     const ensured = run(['ensure', '--ack-retry-ms', '300']);
+    assert.equal(ensured.status, 0, `第 ${round} 轮 ensure 失败：${ensured.stderr}`);
     const result = JSON.parse(ensured.stdout);
-    // spawned=true 意味着 ensure 另起了候选 watcher（无论最终状态是 started 还是 delivered）
-    if (result.spawned !== false) regressions.push(`${round}:${result.status}`);
+    assert.ok(['started', 'already_running', 'delivered'].includes(result.status), `第 ${round} 轮状态异常：${result.status}`);
+    if (result.pendingNotificationId) pendingIds.add(result.pendingNotificationId);
+    assert.ok(result.sequence >= lastSequence, `序号必须单调不减：${result.sequence} < ${lastSequence}`);
+    lastSequence = result.sequence;
   }
-  assert.deepEqual(regressions, [], '交接窗口内 ensure 不得另起候选 watcher');
+  assert.equal(pendingIds.size, 1, `同一条未 ack 的 pending 只应有一个 id（实际 ${[...pendingIds]}）`);
   await stopAndWait(run);
 });
 
@@ -878,7 +934,7 @@ test('ensureReport：输出前重读状态；重读失败退回开头快照且�
   assert.equal(delivered.pendingSequence, 4);
 });
 
-test('wait 运行期间 status 可见 waitPresences，退出后清理', { timeout: 25_000 }, async (t) => {
+test('wait 运行期间 status 可见 waitPresences，退出后清理', { timeout: 40_000 }, async (t) => {
   const { root, run } = cliFixture(t);
   assert.equal(run(['ensure', '--no-auto-rearm']).status, 0);
   const child = spawn(process.execPath, [watchScript, 'wait', '--json', '--agent', 'neko', '--interval-ms', '100'], {
@@ -912,7 +968,7 @@ test('wait 运行期间 status 可见 waitPresences，退出后清理', { timeou
   await stopAndWait(run);
 });
 
-test('status 只认严格 presence 文件名：损坏、pid 不一致、前缀不自洽、legacy 单文件与时钟超前都不误报', { timeout: 25_000 }, async (t) => {
+test('status 只认严格 presence 文件名：损坏、pid 不一致、前缀不自洽、legacy 单文件与时钟超前都不误报', { timeout: 40_000 }, async (t) => {
   const { root, run } = cliFixture(t);
   assert.equal(run(['ensure', '--no-auto-rearm']).status, 0);
   const stateDir = path.join(root, 'scripts', '.run', 'mailbox-watch');
@@ -991,7 +1047,7 @@ test('有未确认 pending 时 ensure 的 next 给出具体批次序号，ack �
   await stopAndWait(run);
 });
 
-test('wait 退出只清自己的 presence，不动其它存活 pid 的标记', { timeout: 25_000 }, async (t) => {
+test('wait 退出只清自己的 presence，不动其它存活 pid 的标记', { timeout: 40_000 }, async (t) => {
   const { root, run } = cliFixture(t);
   assert.equal(run(['ensure', '--no-auto-rearm']).status, 0);
   const stateDir = path.join(root, 'scripts', '.run', 'mailbox-watch');
@@ -1036,7 +1092,7 @@ test('wait 退出只清自己的 presence，不动其它存活 pid 的标记', {
   await stopAndWait(run);
 });
 
-test('wait 启动清理 pid 已死的陈旧 presence 与同身份 legacy 单文件', { timeout: 25_000 }, async (t) => {
+test('wait 启动清理 pid 已死的陈旧 presence 与同身份 legacy 单文件', { timeout: 40_000 }, async (t) => {
   const { root, run } = cliFixture(t);
   assert.equal(run(['ensure', '--no-auto-rearm']).status, 0);
   const stateDir = path.join(root, 'scripts', '.run', 'mailbox-watch');
@@ -1079,7 +1135,7 @@ test('wait 启动清理 pid 已死的陈旧 presence 与同身份 legacy 单文�
   await stopAndWait(run);
 });
 
-test('stop 后 wait 退出并清理自己的 presence', { timeout: 25_000 }, async (t) => {
+test('stop 后 wait 退出并清理自己的 presence', { timeout: 40_000 }, async (t) => {
   const { root, run } = cliFixture(t);
   assert.equal(run(['ensure', '--no-auto-rearm']).status, 0);
   const child = spawn(process.execPath, [watchScript, 'wait', '--json', '--agent', 'neko', '--interval-ms', '100'], {

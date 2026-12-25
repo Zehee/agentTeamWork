@@ -195,10 +195,12 @@
   `ensure` → `pending`/`ack` → `wait --after-sequence <本次已 ack 或最近已处理的序号>`（有 pending 先按上文
   处理，不要用「当前最大序号」）。worker 换代时先写交接标记
   （`<mode>-<agent>.handover`，继任者落锁即清除）、再拉起继任者、最后释放锁；继任者落锁前仍有约
-  0.2–1 秒无锁窗口，`ensure` 与 `wait` 见新鲜标记（或锁文件/状态文件）会短轮询（标记在场时最长约
-  3 秒，否则约 1 秒）等继任者落锁再决定是否拉起。`ensure` 输出带 `spawned` 字段：未拉起候选时为
-  false；拉起后若落锁者不是自己拉起的进程，如实报 `already_running`（`spawned: true`）。锁仲裁保证
-  不会永久双持；锁文件半写按瞬态重试，稳定损坏才 `WATCH_LOCK_CORRUPT`。
+  0.2–1 秒无锁窗口，`ensure` 与 `wait` 见新鲜标记（或锁文件/状态文件）会短轮询等继任者落锁再决定是否
+  拉起：**标记在场且新鲜（5 秒，从写入起算）时等满这段新鲜期**（继任者落锁即清标记，等待随即结束），
+  否则约 1 秒——两套窗口必须同源，否则继任者启动稍慢就会让 `ensure` 另起第二条链。标记过期即视为
+  换代失败，直接接管。`ensure` 输出带 `spawned` 字段：未拉起候选时为 false；拉起后若落锁者不是自己
+  拉起的进程，如实报 `already_running`（`spawned: true`）。锁仲裁保证不会永久双持；锁文件半写按瞬态
+  重试，稳定损坏才 `WATCH_LOCK_CORRUPT`。
 - `ack` 定点操作幂等：已确认 id 返回 exit 0 + `already_acknowledged`；本 watcher 发出过但已被后继批次
   取代的 id 返回 exit 0 + `superseded` 与 `supersededBy`，**不会顺带 ack 后继通知**，主脑读取后继后仍须
   显式 ack 新 id。确认/取代历史在投递状态中各有界保留最近 100 条。完全未知或伪造 id 才以
@@ -209,7 +211,11 @@
 - 执行者身份解析链：CLI 参数 > `TEAMWORK_AGENT` 环境变量 > 树内 `.teamwork-identity.json`
   > 执行树目录名映射。主脑只能由身份文件或主树（强制 host 核验）解析，CLI/环境变量
   不得指定主脑。跨机器布局一律用 `identity.mjs init --agent <花名>` 写身份文件，不靠目录名猜。
-- 收信为异步可取消任务，网络等待期间继续扫描本地信箱。
+- 收信为异步可取消任务，网络等待期间继续扫描本地信箱。worker 退出前若有 pull 在跑，**最多等 2 秒**
+  让它落定（等待发生在写交接标记之前，不拉长无锁窗口）；主脑（report 模式）退出前在 stderr 打印一行
+  `pull_summary=attempts:N failures:M`——收信事实由 watcher 自己记，不依赖子进程是否来得及打印
+  `pull_warning`。`failures` 计入本轮收信**未成功**的情形（`failed` / `diverged` / `dirty-worktree` /
+  promise reject），退出时自身取消（`cancelled`）不计。
 - watcher 单实例锁是轻量 PID 活性锁，与 gate-lock 的活性通道语义不同：持有者死亡可自动
   回收；PID 被复用时 fail-closed 并给出人工核处指引，不按年龄强抢。
 

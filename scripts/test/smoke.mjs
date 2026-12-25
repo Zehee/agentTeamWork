@@ -25,6 +25,9 @@ for (const key of ['TEAMWORK_CONFIG', 'TEAMWORK_AGENT', 'TEAMWORK_HOST',
   delete BASE_ENV[key];
 }
 
+// 检查项总数正本：新增/删除检查后必须同步本常量与 README 验证表（发布一致性测试会机检二者一致）
+const EXPECTED_CHECKS = 250;
+
 let passed = 0;
 let failed = 0;
 const failures = [];
@@ -1138,8 +1141,9 @@ console.log('== 收信解耦（仅主脑 pull / 节奏独立 / 失败容错） =
     transport: { pullCommand: ['node', '-e', 'process.exit(1)'], pullIntervalMs: 200 },
   }));
   fs.writeFileSync(path.join(repo4, 'agentTeamWork', 'report', 'report-x-neko@boss.md'), '# 报告\n');
-  // watcher 收尾只等 250ms：并行高负载下 pull 子进程可能来不及产出 pull_warning 就被取消
-  // （取消按设计静默），因此最多重试 3 次（每次清掉运行态重新投递），任一次满足即通过。
+  // watcher 退出前有界等待 pull 落定并打印 pull_summary 汇总：收信失败是 watcher 自己记的事实，
+  // 不再依赖子进程是否来得及打印 pull_warning（高负载下 node 冷启动可能超过等待上限）。
+  // 仍保留重试：机器极端负载下 spawn 本身可能失败，与收信观测无关。
   let tolerant = null;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     if (attempt > 0) {
@@ -1148,10 +1152,11 @@ console.log('== 收信解耦（仅主脑 pull / 节奏独立 / 失败容错） =
     }
     tolerant = run('mailbox-watch.mjs', ['--interval-ms', '50'], { cwd: repo4 });
     if (tolerant.status === 0 && tolerant.stdout.includes('taskname=x')
-        && tolerant.stderr.includes('pull_warning')) break;
+        && /pull_summary=attempts:\d+ failures:[1-9]/.test(tolerant.stderr)) break;
   }
   check('收信失败不杀 watcher、事件仍投递', tolerant.status === 0
-    && tolerant.stdout.includes('taskname=x') && tolerant.stderr.includes('pull_warning'), tolerant.stdout + tolerant.stderr);
+    && tolerant.stdout.includes('taskname=x')
+    && /pull_summary=attempts:\d+ failures:[1-9]/.test(tolerant.stderr), tolerant.stdout + tolerant.stderr);
 }
 
 console.log('== 轻量收信 fetchAndSync（bare 远端实测） ==');
@@ -2039,8 +2044,13 @@ console.log('== 轻量收信 fetchAndSync（bare 远端实测） ==');
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);
+const drift = passed + failed !== EXPECTED_CHECKS;
+if (drift) {
+  console.log(`  - 检查项总数漂移：实际 ${passed + failed}，EXPECTED_CHECKS=${EXPECTED_CHECKS}`
+    + '（新增/删除检查后请同步本常量与 README 验证表）');
+}
 if (failed > 0) {
   for (const item of failures) console.log(`  - ${item}`);
 }
 fs.rmSync(root, { recursive: true, force: true });
-process.exit(failed > 0 ? 1 : 0);
+process.exit(failed > 0 || drift ? 1 : 0);

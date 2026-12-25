@@ -904,6 +904,12 @@ test('发布一致性：FRAMEWORK_VERSION、CHANGELOG 首个版本与 README 测
     const actual = source.split(/\r?\n/).filter((line) => line.startsWith('test(')).length;
     assert.equal(table.get(name), actual, `${name} 的 README 数字与真实用例数不一致`);
   }
+  // smoke 是脚本式检查、无法静态计数：机检它自声明的 EXPECTED_CHECKS 与 README 一致
+  // （smoke 运行末尾还会自检「实际检查数 === EXPECTED_CHECKS」，两侧夹住漂移）
+  const smoke = fs.readFileSync(path.join(repoRoot, 'scripts', 'test', 'smoke.mjs'), 'utf8');
+  const expectedChecks = Number(/const EXPECTED_CHECKS = (\d+)/.exec(smoke)?.[1]);
+  assert.ok(expectedChecks > 0, 'smoke.mjs 未声明 EXPECTED_CHECKS');
+  assert.equal(table.get('smoke.mjs'), expectedChecks, 'README 的 smoke 数字必须等于 smoke.mjs 的 EXPECTED_CHECKS');
   // 命令行注释里的数字必须与验证表一致（smoke 无法静态计数，靠表格与注释互相校验）
   for (const [, name, count] of verification.matchAll(
     /node (?:--test )?scripts\/test\/([a-z-]+\.(?:mjs|test\.mjs))[^\n]*# (\d+) 例/g,

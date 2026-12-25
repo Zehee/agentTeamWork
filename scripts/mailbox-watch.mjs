@@ -767,6 +767,9 @@ export async function ensureReport(statePath, baselineState, delivered = null) {
 }
 
 
+/** 换代交接标记的新鲜期：标记在场且未过期 = 换代进行中，ensure/wait 等满这段窗口再决定是否拉起。 */
+const HANDOVER_FRESH_MS = 5000;
+
 /** 换代交接标记：旧 worker 拉起继任者前写入，继任者落锁即清除；供 ensure/wait 识别交接空窗。 */
 function readHandoverMarker(stateDir, mode, agent) {
   try {
@@ -877,10 +880,12 @@ async function waitForSuccessor(stateDir, mode, agent, statePath) {
   let lock = await readWorkerLockWithRetry(stateDir, mode, agent);
   if (lock.running) return lock;
   const markerAt = readHandoverMarker(stateDir, mode, agent);
-  const handover = markerAt !== null && Date.now() - markerAt < 5000;
+  const handover = markerAt !== null && Date.now() - markerAt < HANDOVER_FRESH_MS;
   if (!handover && lock.record === null && !fsSync.existsSync(statePath)) return lock;
-  const attempts = handover ? 30 : 10;
-  for (let attempt = 0; !lock.running && attempt < attempts; attempt += 1) {
+  // 标记在场 = 换代进行中：等满「标记剩余新鲜期」（继任者落锁即清标记，等待随即结束），
+  // 不再用另一套固定轮询上限——两套窗口不一致时，继任者启动稍慢就会让 ensure 另起第二条链
+  const deadline = handover ? markerAt + HANDOVER_FRESH_MS : Date.now() + 1000;
+  while (!lock.running && Date.now() < deadline) {
     await sleep(100);
     lock = await readWorkerLockWithRetry(stateDir, mode, agent);
   }
@@ -938,6 +943,9 @@ async function resolveContext(args) {
     intervalMs, ackRetryMs, autoRearm, wantJson: args.includes('--json'),
   };
 }
+
+/** worker 退出前等待在跑 pull 落定的上限：收信失败必须被观测到，不能靠 250ms 竞态。 */
+const PULL_SETTLE_MS = 2000;
 
 async function main() {
   const argv = process.argv.slice(2);
@@ -1230,21 +1238,30 @@ async function main() {
   process.once('SIGINT', releaseOnSignal);
   process.once('SIGTERM', releaseOnSignal);
   let rearmAfterRelease = false;
+  const transportMode = mode === 'report' ? config.transport.mode : null;
+  const pullIntervalMs = config.transport.pullIntervalMs;
+  let lastPullAt = 0;
+  let pullAttempts = 0;
+  let pullFailures = 0;
   try {
-    const transportMode = mode === 'report' ? config.transport.mode : null;
-    const pullIntervalMs = config.transport.pullIntervalMs;
-    let lastPullAt = 0;
     while (true) {
       if (await stopRequested(stateDir, mode, agent)) return 0;
       if (transportMode && !pullTask && Date.now() - lastPullAt >= pullIntervalMs) {
         lastPullAt = Date.now();
+        pullAttempts += 1;
         pullTask = transportMode === 'custom'
           ? pullMailboxAsync(mainRoot, config.transport.pullCommand)
           : fetchAndSyncAsync(mainRoot, { watchPaths: config.transport.watchPaths });
         pullTask.then((result) => {
+          // 收信失败多数以「resolve + status」形态返回（transport 内部消化），只有少数 reject；
+          // 汇总按结果判定，否则 pull_warning 明明出现却记成 failures:0
+          if (result?.status !== 'up-to-date' && result?.status !== 'updated' && result?.status !== 'cancelled') {
+            pullFailures += 1;
+          }
           const summary = formatSyncResult(result);
           if (summary) console.error(summary);
         }).catch((error) => {
+          pullFailures += 1;
           console.error(`pull_warning=${error.message ?? error}`);
         }).finally(() => {
           pullTask = null;
@@ -1275,15 +1292,19 @@ async function main() {
   } finally {
     const task = pullTask;
     if (task) {
+      // 退出前有界等待 pull 落定：收信失败必须被观测到（否则 stderr 里既没有 pull_warning、
+      // 也没有失败计数，外部只能靠时序猜）。等待发生在写交接标记之前，不拉长无锁窗口
       const settled = await Promise.race([
         task.then(() => true).catch(() => true),
-        sleep(250).then(() => false),
+        sleep(PULL_SETTLE_MS).then(() => false),
       ]);
       if (!settled) {
         task.cancel?.();
         await task.catch(() => {});
       }
     }
+    // 收信事实汇总（仅主脑 report 模式）：不依赖子进程是否来得及打印 warning
+    if (transportMode) console.error(`pull_summary=attempts:${pullAttempts} failures:${pullFailures}`);
     // 先写交接标记、再拉起继任者、最后释放锁：继任者落锁前仍有约 0.2–1s 无锁窗口，
     // 由标记 + ensure/wait 的宽限轮询覆盖（锁仲裁保证不会永久双持）
     try {
