@@ -591,6 +591,82 @@ function handoverPathFor(stateDir, mode, agent) {
   return path.join(stateDir, `${mode}-${agent}.handover`);
 }
 
+/* ---------- wait presence（旁路观测，不参与锁仲裁） ----------
+   wait 进程落一份轻量标记，供 status 一眼看出「本机有没有 wait 在跑」。
+   只证明本机存在该进程，**无法证明它挂在哪个宿主会话下**；alive=false 或空列表则一定说明没在跑或已退出未重挂。 */
+const PRESENCE_HEARTBEAT_MS = 5000;
+const PRESENCE_STALE_MS = 15000;
+
+function presencePathFor(stateDir, mode, agent) {
+  return path.join(stateDir, `${mode}-${agent}.wait-presence.json`);
+}
+
+async function writePresence(stateDir, mode, agent, afterSequence, startedAt) {
+  const file = presencePathFor(stateDir, mode, agent);
+  const tmp = `${file}.${process.pid}.tmp`;
+  const payload = { pid: process.pid, agent, mode, startedAt, afterSequence, updatedAt: Date.now() };
+  try {
+    await fs.mkdir(stateDir, { recursive: true });
+    await fs.writeFile(tmp, `${JSON.stringify(payload)}\n`, 'utf8');
+    await fs.rename(tmp, file);
+  } catch {
+    // 观测旁路：写不进去也不能影响 wait 本身
+  }
+}
+
+function clearPresenceSync(stateDir, mode, agent) {
+  try {
+    fsSync.rmSync(presencePathFor(stateDir, mode, agent), { force: true });
+  } catch {
+    // 尽力而为
+  }
+}
+
+async function readWaitPresences(stateDir) {
+  let names = [];
+  try {
+    names = await fs.readdir(stateDir);
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const name of names) {
+    if (!name.endsWith('.wait-presence.json')) continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(await fs.readFile(path.join(stateDir, name), 'utf8'));
+    } catch {
+      continue; // 半写 / 损坏：按瞬时读失败容错，不让 status 崩
+    }
+    const pid = Number(parsed?.pid);
+    const updatedAt = Number(parsed?.updatedAt);
+    if (!Number.isInteger(pid) || pid <= 0 || !Number.isFinite(updatedAt)) continue;
+    const afterSequence = Number(parsed?.afterSequence);
+    const startedAt = Number(parsed?.startedAt);
+    const ageMs = Math.max(0, Date.now() - updatedAt);
+    out.push({
+      mode: typeof parsed?.mode === 'string' ? parsed.mode : null,
+      agent: typeof parsed?.agent === 'string' ? parsed.agent : null,
+      pid,
+      afterSequence: Number.isFinite(afterSequence) ? afterSequence : null,
+      startedAt: Number.isFinite(startedAt) ? startedAt : null,
+      ageMs,
+      alive: pidAlive(pid) && ageMs <= PRESENCE_STALE_MS,
+    });
+  }
+  return out;
+}
+
+/* ---------- ensure 防呆提示 ----------
+   ensure 只保证常驻 worker 在跑，不会唤醒会话；这里把「还差一条受跟踪 wait」写在返回里，
+   避免把 status=started/already_running 误读成「布防已完成」。 */
+function ensureNextHint(sequence) {
+  return `ensure 仅启动常驻 worker，不会直接唤醒会话。请确认当前会话已通过宿主后台任务工具启动受跟踪的 `
+    + `wait --after-sequence ${sequence}（游离 node 进程不会唤醒会话）；每次 ack 后必须以最新序号重新挂 wait，`
+    + `交报告结束回合前确认该 wait 仍在运行。`;
+}
+
+
 /** 换代交接标记：旧 worker 拉起继任者前写入，继任者落锁即清除；供 ensure/wait 识别交接空窗。 */
 function readHandoverMarker(stateDir, mode, agent) {
   try {
@@ -841,6 +917,8 @@ async function main() {
       sequence: state.sequence ?? 0,
       activeChains: Object.keys(state.notifiedSnapshot.chains).length,
       pending: state.pendingNotification,
+      // 只反映本机存在 wait 进程，无法证明它挂在哪个宿主会话下；alive=false 或空列表说明没在跑或已退出未重挂
+      waitPresences: await readWaitPresences(stateDir),
     };
     console.log(JSON.stringify(result ?? { status: 'empty' }, null, 2));
     return 0;
@@ -875,6 +953,11 @@ async function main() {
     const initialLock = await waitForSuccessor(stateDir, mode, agent, statePath);
     if (!initialLock.running) spawnWatcher(args);
     const startedAt = Date.now();
+    // 旁路观测：标记本机有 wait 在跑（不参与锁仲裁），退出时尽力清除
+    const presenceStartedAt = startedAt;
+    let lastPresenceAt = Date.now();
+    process.once('exit', () => clearPresenceSync(stateDir, mode, agent));
+    await writePresence(stateDir, mode, agent, afterSequence, presenceStartedAt);
     let sawRunning = false;
     let missingSince = null;
     let lastStateCheck = 0;
@@ -955,6 +1038,10 @@ async function main() {
           fail('WATCH_WORKER_DEAD', 'watcher 未能完成启动；请检查状态与锁');
         }
       }
+      if (Date.now() - lastPresenceAt >= PRESENCE_HEARTBEAT_MS) {
+        lastPresenceAt = Date.now();
+        await writePresence(stateDir, mode, agent, afterSequence, presenceStartedAt);
+      }
       await sleep(100);
     }
   }
@@ -989,7 +1076,11 @@ async function main() {
     const baselineSequence = baselineState.sequence ?? 0;
     const before = await waitForSuccessor(stateDir, mode, agent, statePath);
     if (before.running) {
-      console.log(JSON.stringify({ status: 'already_running', pid: before.record.pid, agent, mode, spawned: false }));
+      const sequence = baselineSequence;
+      console.log(JSON.stringify({
+        status: 'already_running', pid: before.record.pid, agent, mode, spawned: false,
+        sequence, next: ensureNextHint(sequence),
+      }));
       return 0;
     }
     const child = spawnWatcher(args);
@@ -1000,16 +1091,20 @@ async function main() {
       if (current.running) {
         // 落锁者不是自己拉起的进程（如换代中的继任者抢到锁）：如实报 already_running，不谎称 started
         const mine = ownPid !== null && current.record?.pid === ownPid;
+        const sequence = baselineSequence;
         console.log(JSON.stringify({
           status: mine ? 'started' : 'already_running',
           pid: current.record.pid, agent, mode, spawned: true,
+          sequence, next: ensureNextHint(sequence),
         }));
         return 0;
       }
       const delivered = await readNotificationAfter(statePath, baselineSequence);
       if (delivered) {
+        const sequence = Number.isInteger(delivered.event?.sequence) ? delivered.event.sequence : baselineSequence;
         console.log(JSON.stringify({
           status: 'delivered', notificationId: delivered.event.notificationId, agent, mode, spawned: true,
+          sequence, next: ensureNextHint(sequence),
         }));
         return 0;
       }

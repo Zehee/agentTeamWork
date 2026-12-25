@@ -761,3 +761,76 @@ test('交接标记路径异常不影响 worker 启动与持锁', async (t) => {
   assert.equal(status.running, true, '标记清理失败不得中断已获锁的 worker');
   await stopAndWait(run);
 });
+
+test('ensure 成功返回带 sequence 与 next 防呆提示', async (t) => {
+  const { run } = cliFixture(t);
+  const started = run(['ensure', '--no-auto-rearm']);
+  assert.equal(started.status, 0, started.stderr);
+  const startedJson = JSON.parse(started.stdout);
+  assert.equal(startedJson.status, 'started');
+  assert.equal(typeof startedJson.sequence, 'number');
+  assert.match(startedJson.next, /wait --after-sequence/);
+  assert.match(startedJson.next, /不会直接唤醒会话/);
+
+  const again = run(['ensure', '--no-auto-rearm']);
+  assert.equal(again.status, 0, again.stderr);
+  const againJson = JSON.parse(again.stdout);
+  assert.equal(againJson.status, 'already_running');
+  assert.equal(typeof againJson.sequence, 'number');
+  assert.match(againJson.next, /wait --after-sequence/);
+  await stopAndWait(run);
+});
+
+test('ensure 三个成功分支的输出都带 sequence 与 next（源码级守卫）', () => {
+  const src = fs.readFileSync(watchScript, 'utf8');
+  const hits = src.split('next: ensureNextHint(sequence)').length - 1;
+  assert.equal(hits, 3, 'started / already_running / delivered 三个分支都应附带 next 与 sequence');
+  for (const literal of ["status: 'already_running'", "status: mine ? 'started' : 'already_running'", "status: 'delivered'"]) {
+    assert.ok(src.includes(literal), literal);
+  }
+});
+
+test('wait 运行期间 status 可见 waitPresences，退出后清理', { timeout: 25_000 }, async (t) => {
+  const { root, run } = cliFixture(t);
+  assert.equal(run(['ensure', '--no-auto-rearm']).status, 0);
+  const child = spawn(process.execPath, [watchScript, 'wait', '--json', '--agent', 'neko', '--interval-ms', '100'], {
+    cwd: root, env: { ...process.env, TEAMWORK_WATCH_NO_REARM: '0' }, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  child.stdout.on('data', () => {});
+  const presenceFile = path.join(root, 'scripts', '.run', 'mailbox-watch', 'task-neko.wait-presence.json');
+
+  let seen = null;
+  for (let attempt = 0; attempt < 60 && !seen; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const status = JSON.parse(run(['status']).stdout);
+    if (Array.isArray(status.waitPresences) && status.waitPresences.length) seen = status.waitPresences[0];
+  }
+  assert.ok(seen, 'status 应看到 wait presence');
+  assert.equal(seen.agent, 'neko');
+  assert.equal(seen.mode, 'task');
+  assert.equal(seen.afterSequence, 0);
+  assert.equal(seen.alive, true);
+  assert.equal(seen.pid, child.pid);
+  assert.equal(fs.existsSync(presenceFile), true);
+
+  fs.writeFileSync(path.join(root, 'agentTeamWork', 'task', 'task-presence-boss@neko.md'), '#');
+  const exit = await Promise.race([
+    new Promise((resolve) => child.once('exit', resolve)),
+    new Promise((resolve) => setTimeout(() => resolve('timeout'), 12_000)),
+  ]);
+  assert.notEqual(exit, 'timeout', 'wait 应在通知落盘后退出');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(fs.existsSync(presenceFile), false, 'wait 退出后应清理 presence');
+  await stopAndWait(run);
+});
+
+test('presence 文件损坏不影响 status', async (t) => {
+  const { root, run } = cliFixture(t);
+  assert.equal(run(['ensure', '--no-auto-rearm']).status, 0);
+  const stateDir = path.join(root, 'scripts', '.run', 'mailbox-watch');
+  fs.writeFileSync(path.join(stateDir, 'task-neko.wait-presence.json'), '{half-written');
+  const status = run(['status']);
+  assert.equal(status.status, 0, status.stderr);
+  assert.deepEqual(JSON.parse(status.stdout).waitPresences, []);
+  await stopAndWait(run);
+});

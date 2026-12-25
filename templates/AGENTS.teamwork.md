@@ -31,11 +31,18 @@
 
 ## 监控布防
 
-- 主脑与各执行者在首次启动和会话恢复时执行
+- **布防闭环 = 常驻 worker（`ensure`）+ 当前会话受跟踪后台任务 `wait`（唤醒通道），两者缺一不可；
+  仅执行 `ensure` 不算布防完成。** `wait` 必须由当前会话的后台任务工具启动（任务列表中可见），
+  游离 node 进程不会唤醒会话。
+  主脑与各执行者在首次启动和会话恢复时执行
   `node scripts/agentTeamWork/scripts/mailbox-watch.mjs ensure`，同身份仅一份且幂等。
   watcher 正常事件退出前自动创建继任者，并将通知写入持久 outbox。Agent 将
   `mailbox-watch.mjs wait --after-sequence <已处理序号>` 作为受跟踪后台任务；新通知使 wait
   输出并退出。收到通知后先 ensure，接住整批并保存计划/TODO，再 ack，随后以本次序号重新 wait。
+- **结束回合 / 交报告前必检**：在本轮回复结束前，确认会话任务列表里有一条正在运行的
+  `mailbox-watch.mjs wait --after-sequence <最新已处理序号>`；刚处理完通知时必须先用本次已 ack 的
+  最大 `sequence` 重挂新的 `wait`，不要用旧序号重挂。交完报告而会话内没有 `wait` 在等时，后续任务
+  通知只会写进 outbox、不会唤醒会话——而 worker 进程仍然健康，外部健康检查全绿，极易误判为「布防正常」。
 - 每台机器首次参与：在各自工作树根执行
   `node scripts/agentTeamWork/scripts/identity.mjs init --agent <花名>`。
 - `wait` 必须是**当前会话的受跟踪后台任务**（游离 node 进程不会唤醒会话）；`wait` 以非零退出并把

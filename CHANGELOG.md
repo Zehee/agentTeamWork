@@ -8,6 +8,18 @@
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-25
+
+### 新增
+
+- `ensure` 成功返回（`started` / `already_running` / `delivered`）补当前 `sequence` 与 `next` 防呆提示：`ensure` 只保证常驻 worker 在跑、**不会唤醒会话**，`next` 明确要求确认会话内有受跟踪的 `wait --after-sequence <sequence>`、每次 ack 后以最新序号重挂、交报告结束回合前确认其仍在运行（来自外部项目 SGXMB 的布防假在线复盘反馈 F1）。
+- `wait` 落旁路观测标记 `<mode>-<agent>.wait-presence.json`（`pid / agent / mode / startedAt / afterSequence / updatedAt`，5s 心跳，退出时尽力清除），`status` 新增 `waitPresences` 数组（`pid / afterSequence / ageMs / alive`）。**只反映本机存在该进程，无法证明它挂在哪个宿主会话下**；`alive=false` 或空列表则一定说明没在跑或已退出未重挂。presence 不参与锁仲裁，进程被杀留下的陈旧文件按 15s 心跳超时判 stale，半写/损坏按瞬时读失败容错（反馈 F3）。
+
+### 文档与模板
+
+- `AGENTS` 模板「监控布防」首条改为闭环定义：**布防 = 常驻 worker（`ensure`）+ 当前会话受跟踪 `wait`，两者缺一不可，仅 `ensure` 不算布防完成**；新增「结束回合 / 交报告前必检」条目（反馈 F2）。
+- 协议补 `status.waitPresences` 与 `ensure` 的 `sequence` / `next` 语义说明。
+
 ## [0.2.2] - 2026-12-22
 
 ### 新增
