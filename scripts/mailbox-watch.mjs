@@ -715,7 +715,7 @@ async function readWaitPresences(stateDir) {
 /* ---------- ensure 防呆提示 ----------
    ensure 只保证常驻 worker 在跑，不会唤醒会话；这里把「还差一条受跟踪 wait」写在返回里，
    避免把 status=started/already_running 误读成「布防已完成」。 */
-const ENSURE_TAIL = '每次 ack 后必须以你刚 ack 的那一批的序号重挂 wait（不是当前最大序号），'
+const ENSURE_TAIL = '每次 ack 后必须以你刚 ack 的那一批的序号重挂 wait（不要按当前最大序号去猜），'
   + '交报告结束回合前确认该 wait 仍在运行。';
 
 /** 纯函数：按「当前是否有未确认批次」给出下一步提示。有 pending 时直接写出该批次序号。 */
@@ -738,7 +738,7 @@ export function ensureNextHint(sequence, pendingId, pendingSequence = null) {
  * 交接窗口与找锁轮询期间 worker 可能已投递新批次或消费 ack，开头快照会过时；
  * 重读失败（瞬时损坏/竞争）退回开头快照，绝不让一次观测读把已经布好防的 ensure 拖成失败。
  */
-async function ensureReport(statePath, baselineState, delivered = null) {
+export async function ensureReport(statePath, baselineState, delivered = null) {
   let state = baselineState;
   let fresh = true;
   try {

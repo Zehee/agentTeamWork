@@ -168,15 +168,19 @@
   `pid` 一致、`<mode>-<agent>` 前缀必须与内容一致，v0.2.3 的单文件 `<mode>-<agent>.wait-presence.json`
   **不再被读取**（旧 `wait` 进程退出时自行清理）。`alive` 判定：pid 不存活立即 `false`；pid 存活但心跳
   超过 15s 判 stale；`updatedAt` 超前当前时间 2s 以上按时钟异常记 `false`。被杀/异常退出留下的陈旧文件
-  会在**下一次 `wait` 启动时**按「pid 已死」清理（`status` 保持纯只读，不做清理）。
+  会在**下一次 `wait` 启动时**清理（`status` 保持纯只读，不做清理）：本 stateDir 内**所有身份**的
+  「pid 已死」按 pid 文件，以及**同身份**的 legacy 单文件（内容可解析且 pid 仍活即旧 `wait` 还在跑时保留，
+  否则——含内容不可解析——删除）。pid 复用只会让陈旧文件晚清，不会误删活进程的标记。
 - `ensure` 的成功返回（`started` / `already_running` / `delivered`）附带 `sequence`（**读取时的最大序号，
   不等于「已处理序号」**）、`pendingNotificationId`（未确认批次 id，无则 `null`）、`pendingSequence`
   （该批次序号，无 pending 时为 `null`）与条件化的 `next`：`ensure` 只保证常驻 worker 在跑，
   **不会唤醒会话**；有未确认批次时 `next` 直接给出 `ack --notification <id>` 与
-  `wait --after-sequence <该批次序号>` 的**具体数值**（直接按当前最大序号起 `wait` 会跳过这条 pending）；
-  无 pending 时才提示用「你最后已处理的序号」起 `wait`。两种情况都要求每次 ack 后以**刚 ack 的那一批**
-  的序号重挂、交报告结束回合前确认其仍在运行。这些字段在**输出前重读一次状态**后给出（重读失败退回
-  `ensure` 开头的快照），仍可能与随后发生的并发变化有偏差：拿到 pending 就先读、先 ack，再按返回的
+  `wait --after-sequence <该批次序号>` 的**具体数值**（直接按当前最大序号起 `wait` 会跳过这条 pending；
+  状态里该批次 `sequence` 缺失时退回占位符 `<该批次序号>`）；无 pending 时才提示用「你最后已处理的序号」
+  起 `wait`。两种情况都要求每次 ack 后以**刚 ack 的那一批**的序号重挂（不要按当前最大序号去猜）、
+  交报告结束回合前确认其仍在运行。这些字段在**输出前重读一次状态**后给出；重读失败退回 `ensure` 开头的
+  快照（`delivered` 分支还会并入已投递事件自身的序号与通知 id，保证不低于它），**不会**让已布好防的
+  `ensure` 变成失败。重读后的值仍可能与随后发生的并发变化有偏差：拿到 pending 就先读、先 ack，再按返回的
   `pendingSequence` 重挂；`ack` 返回 `superseded` 时改查 `pending` 取新批次。
 - `wait` 可能以非零退出并把 `watch_error=...` 写到 **stderr**（如 `WATCH_WORKER_DEAD`、
   `WATCH_STATE_CORRUPT`）；收到 `stop` 时以 exit 0 输出 `{"status":"stopped"}`。两者都不是通知：

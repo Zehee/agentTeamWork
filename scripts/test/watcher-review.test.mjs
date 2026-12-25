@@ -6,7 +6,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { ensureNextHint, formatMailboxEvent, scanMailboxOnce } from '../mailbox-watch.mjs';
+import { ensureNextHint, ensureReport, formatMailboxEvent, scanMailboxOnce } from '../mailbox-watch.mjs';
 import { readDeliveryState, writeAcknowledgement } from '../lib/mailbox-snapshot.mjs';
 
 const scriptsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -809,7 +809,73 @@ test('ensureNextHint：有 pending 给出具体批次序号，无 pending 不把
     assert.ok(text.includes('不会直接唤醒会话'), text);
     assert.equal(text.includes('以最新序号重挂'), false, '不得再引导「以最新序号重挂」');
     assert.ok(text.includes('刚 ack 的那一批'), text);
+    assert.ok(text.includes('不要按当前最大序号去猜'), text);
   }
+});
+
+test('ensureReport：输出前重读状态；重读失败退回开头快照且不抛错', async (t) => {
+  const root = temp(t);
+  const statePath = path.join(root, 'state', 'task-neko.json');
+  fs.mkdirSync(path.join(root, 'state', 'task-neko.notifications'), { recursive: true });
+  // ensure 开头的快照：序号 3、无 pending
+  const baseline = {
+    version: 2,
+    scope: 'scope-a',
+    notifiedSnapshot: { chains: {}, notices: {} },
+    pendingNotification: null,
+    legacySeen: null,
+    sequence: 3,
+    notificationHistory: [],
+    acknowledgedNotifications: [],
+  };
+  // 落盘状态已推进：序号 5、出现新 pending 批次
+  fs.writeFileSync(statePath, JSON.stringify({
+    version: 2,
+    scope: 'scope-a',
+    notifiedSnapshot: { chains: {}, notices: {} },
+    pendingNotification: {
+      id: 'n-9', sequence: 5,
+      events: [{ action: 'task_new', chain: 'demo' }],
+      nextRetryAt: Date.now() + 60_000,
+    },
+    sequence: 5,
+  }));
+
+  const fresh = await ensureReport(statePath, baseline);
+  assert.equal(fresh.sequence, 5, '应取重读后的序号，而不是开头快照');
+  assert.equal(fresh.pendingNotificationId, 'n-9');
+  assert.equal(fresh.pendingSequence, 5);
+  assert.ok(fresh.next.includes('wait --after-sequence 5'), fresh.next);
+
+  // pending 存在但序号缺失（异常/手工状态）：pendingSequence 为 null，next 退回占位符
+  fs.writeFileSync(statePath, JSON.stringify({
+    version: 2,
+    scope: 'scope-a',
+    notifiedSnapshot: { chains: {}, notices: {} },
+    pendingNotification: {
+      id: 'n-10',
+      events: [{ action: 'task_new', chain: 'demo' }],
+      nextRetryAt: Date.now() + 60_000,
+    },
+    sequence: 6,
+  }));
+  const noSequence = await ensureReport(statePath, baseline);
+  assert.equal(noSequence.pendingNotificationId, 'n-10');
+  assert.equal(noSequence.pendingSequence, null);
+  assert.ok(noSequence.next.includes('wait --after-sequence <该批次序号>'), noSequence.next);
+
+  // 重读失败（状态文件损坏）：退回开头快照，不抛错——观测读不得把已布好防的 ensure 拖成失败
+  fs.writeFileSync(statePath, '{half');
+  const fallback = await ensureReport(statePath, baseline);
+  assert.equal(fallback.sequence, 3);
+  assert.equal(fallback.pendingNotificationId, null);
+  assert.equal(fallback.pendingSequence, null);
+
+  // delivered 分支的重读失败回退：至少不低于已投递事件自身的序号与批次
+  const delivered = await ensureReport(statePath, baseline, { sequence: 4, notificationId: 'n-8' });
+  assert.equal(delivered.sequence, 4);
+  assert.equal(delivered.pendingNotificationId, 'n-8');
+  assert.equal(delivered.pendingSequence, 4);
 });
 
 test('wait 运行期间 status 可见 waitPresences，退出后清理', { timeout: 25_000 }, async (t) => {
@@ -846,7 +912,7 @@ test('wait 运行期间 status 可见 waitPresences，退出后清理', { timeou
   await stopAndWait(run);
 });
 
-test('status 只认严格 presence 文件名：损坏、pid 不一致、legacy 单文件与时钟超前都不误报', async (t) => {
+test('status 只认严格 presence 文件名：损坏、pid 不一致、前缀不自洽、legacy 单文件与时钟超前都不误报', { timeout: 25_000 }, async (t) => {
   const { root, run } = cliFixture(t);
   assert.equal(run(['ensure', '--no-auto-rearm']).status, 0);
   const stateDir = path.join(root, 'scripts', '.run', 'mailbox-watch');
@@ -862,22 +928,28 @@ test('status 只认严格 presence 文件名：损坏、pid 不一致、legacy �
   write('task-neko.wait-presence.999996.json', '{half-written');
   // 2) 文件名 pid 与内容 pid 不一致：视为改名/伪造，跳过
   write('task-neko.wait-presence.999997.json', payload(sleepers[0].pid, now));
-  // 3) v0.2.3 legacy 单文件：不再被读取
-  write('task-neko.wait-presence.json', payload(sleepers[0].pid, now));
-  // 4) 正常：新鲜心跳 + 存活 pid → alive
+  // 3) <mode>-<agent> 前缀与内容不一致：跳过（用独立 pid，避免被同名条目掩盖）
+  write('task-puma.wait-presence.999995.json', payload(999995, now));
+  // 4) 内容缺 mode/agent：跳过
+  write('task-neko.wait-presence.999994.json', JSON.stringify({ pid: 999994, startedAt: now, afterSequence: 0, updatedAt: now }));
+  // 5) v0.2.3 legacy 单文件：不再被读取（用独立 pid，被读到就会多出一条）
+  write('task-neko.wait-presence.json', payload(999993, now));
+  // 6) 正常：新鲜心跳 + 存活 pid → alive
   write(`task-neko.wait-presence.${sleepers[0].pid}.json`, payload(sleepers[0].pid, now));
-  // 5) 心跳超过 15s：stale
+  // 7) 心跳超过 15s：stale
   write(`task-neko.wait-presence.${sleepers[1].pid}.json`, payload(sleepers[1].pid, now - 20_000));
-  // 6) updatedAt 明显超前：时钟异常，不据此判活
+  // 8) updatedAt 明显超前：时钟异常，不据此判活
   write(`task-neko.wait-presence.${sleepers[2].pid}.json`, payload(sleepers[2].pid, now + 60_000));
-  // 7) pid 已死：立即 alive=false
+  // 9) pid 已死：立即 alive=false
   write('task-neko.wait-presence.999999.json', payload(999999, now));
 
   const status = run(['status']);
   assert.equal(status.status, 0, status.stderr);
   const presences = JSON.parse(status.stdout).waitPresences;
+  // 用条目总数 + pid 列表断言（不用 Map 去重）：任何多读/重复计入都会暴露
+  assert.equal(presences.length, 4, `只应列出 4 条严格匹配且自洽的 presence，实际 ${JSON.stringify(presences)}`);
   const byPid = new Map(presences.map((p) => [p.pid, p]));
-  assert.deepEqual([...byPid.keys()].sort((a, b) => a - b),
+  assert.deepEqual(presences.map((p) => p.pid).sort((a, b) => a - b),
     [sleepers[0].pid, sleepers[1].pid, sleepers[2].pid, 999999].sort((a, b) => a - b),
     '只应列出严格匹配且自洽的 presence 文件');
   assert.equal(byPid.get(sleepers[0].pid).alive, true, '新鲜心跳 + 存活 pid 应 alive');

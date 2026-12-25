@@ -32,8 +32,9 @@
 
 ### 测试
 
-- watcher 审查回归 43 → 45 例：新增 `ensureNextHint` 纯函数用例（pending 给具体序号、无 pending 不得把最大序号当游标、不得再引导「以最新序号重挂」）与「wait 启动清理已死 pid / legacy 单文件」用例；presence 用例改为覆盖严格匹配（损坏、pid 不一致、legacy 单文件、stale、时钟超前、pid 已死）；pending 用例改为断言 `pendingSequence` 与 `next` 中的具体数值；「不动其它 pid 的标记」改用真实存活 pid（旧用例的已死 pid 会被启动清理删掉）。
+- watcher 审查回归 43 → 46 例：新增 `ensureNextHint` 纯函数用例（pending 给具体序号、无 pending 不得把最大序号当游标、不得再引导「以最新序号重挂」）与 `ensureReport` 单元用例（输出前重读取新值、pending 缺序号退回占位符、状态损坏退回开头快照不抛错、`delivered` 回退不低于已投递事件）、新增「wait 启动清理已死 pid / legacy 单文件」用例；presence 用例改为覆盖严格匹配（损坏、pid 不一致、前缀不自洽、缺 mode/agent、legacy 单文件、stale、时钟超前、pid 已死）并用条目总数断言防假通过；pending 用例改为断言 `pendingSequence` 与 `next` 中的具体数值；「不动其它 pid 的标记」改用真实存活 pid（旧用例的已死 pid 会被启动清理删掉）。
 - 源码级守卫从「三处各写一份 `next`」改为「三个分支都走同一个 `ensureReport`」。
+- 提示尾部措辞从「不是当前最大序号」改为「不要按当前最大序号去猜」（常见情形下刚 ack 的那一批本就是最大序号，原措辞易被读成事实断言）。
 
 ## [0.2.4] - 2026-12-25
 
