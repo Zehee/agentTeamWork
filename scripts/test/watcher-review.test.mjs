@@ -738,7 +738,7 @@ test('交接标记新鲜时 ensure 等满标记新鲜期才拉起候选（不另
   await stopAndWait(run);
 });
 
-test('交接标记已过期时 ensure 立即接管，不白等宽限窗口', { timeout: 40_000 }, async (t) => {
+test('交接标记已过期时 ensure 不阻塞接管', { timeout: 40_000 }, async (t) => {
   const { root, run } = cliFixture(t);
   const stateDir = path.join(root, 'scripts', '.run', 'mailbox-watch');
   fs.mkdirSync(stateDir, { recursive: true });
@@ -778,6 +778,83 @@ test('自动继任换代期间 ensure 全部成功返回：通知不丢不重、
   }
   assert.equal(pendingIds.size, 1, `同一条未 ack 的 pending 只应有一个 id（实际 ${[...pendingIds]}）`);
   await stopAndWait(run);
+});
+
+test('宽限等待中途继任者落锁：ensure 不另起候选', { timeout: 40_000 }, async (t) => {
+  const { root, run } = cliFixture(t);
+  const stateDir = path.join(root, 'scripts', '.run', 'mailbox-watch');
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(path.join(stateDir, 'task-neko.handover'), `${JSON.stringify({ pid: process.pid, at: Date.now() })}\n`, 'utf8');
+  const keeper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
+  t.after(() => { try { keeper.kill(); } catch { /* 已退出 */ } });
+
+  const child = spawn(process.execPath, [watchScript, 'ensure', '--agent', 'neko', '--interval-ms', '100'], {
+    cwd: root, env: { ...process.env, TEAMWORK_WATCH_NO_REARM: '0' }, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
+  child.stderr.on('data', () => {});
+
+  // 宽限期内继任者落锁：手写一份 pid 存活的合法锁记录（readWorkerLock 只校验形态与 pid 活性）。
+  // 断言 spawned=false：只要 ensure 另起了候选，无论最终谁抢到锁，spawned 都会是 true。
+  await new Promise((resolve) => { setTimeout(resolve, 1500); });
+  const lockFile = path.join(stateDir, 'task-neko.lock');
+  fs.writeFileSync(lockFile, JSON.stringify({
+    pid: keeper.pid, startedAt: new Date().toISOString(), mode: 'task', agent: 'neko', token: 'test-successor',
+  }));
+  const exit = await Promise.race([
+    new Promise((resolve) => child.once('exit', resolve)),
+    new Promise((resolve) => setTimeout(() => resolve('timeout'), 15_000)),
+  ]);
+  assert.notEqual(exit, 'timeout', '继任者落锁后 ensure 应结束等待并返回');
+  const json = JSON.parse(stdout);
+  assert.equal(json.status, 'already_running');
+  assert.equal(json.spawned, false, '宽限期内已有继任者落锁，ensure 不得另起候选');
+  fs.rmSync(lockFile, { force: true });
+  fs.rmSync(path.join(stateDir, 'task-neko.handover'), { force: true });
+  await stopAndWait(run);
+});
+
+test('wait 在交接标记新鲜时同样等满宽限窗口才拉起 worker', { timeout: 40_000 }, async (t) => {
+  const { root, run } = cliFixture(t);
+  const stateDir = path.join(root, 'scripts', '.run', 'mailbox-watch');
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(path.join(stateDir, 'task-neko.handover'), `${JSON.stringify({ pid: process.pid, at: Date.now() })}\n`, 'utf8');
+
+  const child = spawn(process.execPath, [watchScript, 'wait', '--json', '--agent', 'neko', '--interval-ms', '100'], {
+    cwd: root, env: { ...process.env, TEAMWORK_WATCH_NO_REARM: '0' }, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  child.stdout.on('data', () => {});
+  child.stderr.on('data', () => {});
+  const presenceFile = path.join(stateDir, `task-neko.wait-presence.${child.pid}.json`);
+
+  // wait 的 presence 在宽限等待与拉起 worker 之后才落：宽限期内不得出现
+  await new Promise((resolve) => { setTimeout(resolve, 4000); });
+  assert.equal(fs.existsSync(presenceFile), false, '宽限期内 wait 不得拉起 worker');
+  let seen = false;
+  for (let attempt = 0; attempt < 120 && !seen; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    seen = fs.existsSync(presenceFile);
+  }
+  assert.equal(seen, true, '宽限期后 wait 应拉起 worker 并落下 presence');
+
+  assert.equal(run(['stop']).status, 0);
+  const exit = await Promise.race([
+    new Promise((resolve) => child.once('exit', resolve)),
+    new Promise((resolve) => setTimeout(() => resolve('timeout'), 12_000)),
+  ]);
+  assert.notEqual(exit, 'timeout', 'stop 后 wait 应退出');
+  await stopAndWait(run);
+});
+
+test('换代写入顺序守卫：先写交接标记、再拉继任者、最后释放锁', () => {
+  const src = fs.readFileSync(watchScript, 'utf8');
+  const marker = src.indexOf('await writeHandoverMarker(stateDir, mode, agent);');
+  assert.ok(marker > 0, '未找到 writeHandoverMarker 调用');
+  const spawnAt = src.indexOf('spawnWatcher(args);', marker);
+  const releaseAt = src.indexOf('lock.release();', marker);
+  assert.ok(spawnAt > marker, '应先写交接标记、再拉起继任者');
+  assert.ok(releaseAt > spawnAt, '应最后释放锁（标记与继任者都就位后才放）');
 });
 
 test('ensure 在 stop 等待期间遇到稳定损坏的锁文件报 WATCH_LOCK_CORRUPT', async (t) => {

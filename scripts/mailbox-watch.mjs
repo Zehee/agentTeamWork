@@ -883,8 +883,12 @@ async function waitForSuccessor(stateDir, mode, agent, statePath) {
   const handover = markerAt !== null && Date.now() - markerAt < HANDOVER_FRESH_MS;
   if (!handover && lock.record === null && !fsSync.existsSync(statePath)) return lock;
   // 标记在场 = 换代进行中：等满「标记剩余新鲜期」（继任者落锁即清标记，等待随即结束），
-  // 不再用另一套固定轮询上限——两套窗口不一致时，继任者启动稍慢就会让 ensure 另起第二条链
-  const deadline = handover ? markerAt + HANDOVER_FRESH_MS : Date.now() + 1000;
+  // 不再用另一套固定轮询上限——两套窗口不一致时，继任者启动稍慢就会让 ensure 另起第二条链。
+  // 标记时间戳允许最多超前 2s（时钟回拨容忍），截止时间按「从现在起最多一个新鲜期」封顶，
+  // 避免超前标记把等待拉长到 7 秒
+  const deadline = handover
+    ? Math.min(markerAt + HANDOVER_FRESH_MS, Date.now() + HANDOVER_FRESH_MS)
+    : Date.now() + 1000;
   while (!lock.running && Date.now() < deadline) {
     await sleep(100);
     lock = await readWorkerLockWithRetry(stateDir, mode, agent);
@@ -1231,18 +1235,23 @@ async function main() {
   const lock = await acquireForWorker(stateDir, mode, agent);
   // 标记清理是尽力而为：失败（路径被占用/损坏）不能中断已获锁的 worker，否则会遗留陈旧锁
   await fs.rm(handoverPathFor(stateDir, mode, agent), { force: true }).catch(() => {});
+  const transportMode = mode === 'report' ? config.transport.mode : null;
+  const pullIntervalMs = config.transport.pullIntervalMs;
+  let lastPullAt = 0;
+  let pullAttempts = 0;
+  let pullFailures = 0;
+  // 收信事实汇总（仅主脑 report 模式）：正常退出、stop 与信号退出都打印
+  const printPullSummary = () => {
+    if (transportMode) console.error(`pull_summary=attempts:${pullAttempts} failures:${pullFailures}`);
+  };
   const releaseOnSignal = () => {
+    printPullSummary();
     lock.release();
     process.exit(0);
   };
   process.once('SIGINT', releaseOnSignal);
   process.once('SIGTERM', releaseOnSignal);
   let rearmAfterRelease = false;
-  const transportMode = mode === 'report' ? config.transport.mode : null;
-  const pullIntervalMs = config.transport.pullIntervalMs;
-  let lastPullAt = 0;
-  let pullAttempts = 0;
-  let pullFailures = 0;
   try {
     while (true) {
       if (await stopRequested(stateDir, mode, agent)) return 0;
@@ -1252,16 +1261,19 @@ async function main() {
         pullTask = transportMode === 'custom'
           ? pullMailboxAsync(mainRoot, config.transport.pullCommand)
           : fetchAndSyncAsync(mainRoot, { watchPaths: config.transport.watchPaths });
+        let counted = false;
         pullTask.then((result) => {
           // 收信失败多数以「resolve + status」形态返回（transport 内部消化），只有少数 reject；
           // 汇总按结果判定，否则 pull_warning 明明出现却记成 failures:0
           if (result?.status !== 'up-to-date' && result?.status !== 'updated' && result?.status !== 'cancelled') {
             pullFailures += 1;
+            counted = true;
           }
           const summary = formatSyncResult(result);
           if (summary) console.error(summary);
         }).catch((error) => {
-          pullFailures += 1;
+          // 已在 .then 里计过数就不再重复计（格式化等处理阶段抛错不算新的收信失败）
+          if (!counted) pullFailures += 1;
           console.error(`pull_warning=${error.message ?? error}`);
         }).finally(() => {
           pullTask = null;
@@ -1293,18 +1305,23 @@ async function main() {
     const task = pullTask;
     if (task) {
       // 退出前有界等待 pull 落定：收信失败必须被观测到（否则 stderr 里既没有 pull_warning、
-      // 也没有失败计数，外部只能靠时序猜）。等待发生在写交接标记之前，不拉长无锁窗口
+      // 也没有失败计数，外部只能靠时序猜）。等待发生在写交接标记之前，不拉长无锁窗口。
+      // 定时器必须清掉：否则 race 早已返回，事件循环仍被这个 sleep 拖满 2 秒才让进程退出。
+      let settleTimer = null;
       const settled = await Promise.race([
         task.then(() => true).catch(() => true),
-        sleep(PULL_SETTLE_MS).then(() => false),
+        new Promise((resolve) => { settleTimer = setTimeout(() => resolve(false), PULL_SETTLE_MS); }),
       ]);
+      if (settleTimer) clearTimeout(settleTimer);
       if (!settled) {
+        // 取消后仍等它落定：若取消落在 fetch 的合并阶段，cancel 只置标志不 abort，
+        // 必须等当前 merge 结束（受 transport 自身超时约束），不能半途丢下工作区
         task.cancel?.();
         await task.catch(() => {});
       }
     }
     // 收信事实汇总（仅主脑 report 模式）：不依赖子进程是否来得及打印 warning
-    if (transportMode) console.error(`pull_summary=attempts:${pullAttempts} failures:${pullFailures}`);
+    printPullSummary();
     // 先写交接标记、再拉起继任者、最后释放锁：继任者落锁前仍有约 0.2–1s 无锁窗口，
     // 由标记 + ensure/wait 的宽限轮询覆盖（锁仲裁保证不会永久双持）
     try {

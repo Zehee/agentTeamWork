@@ -26,7 +26,7 @@ for (const key of ['TEAMWORK_CONFIG', 'TEAMWORK_AGENT', 'TEAMWORK_HOST',
 }
 
 // 检查项总数正本：新增/删除检查后必须同步本常量与 README 验证表（发布一致性测试会机检二者一致）
-const EXPECTED_CHECKS = 250;
+const EXPECTED_CHECKS = 251;
 
 let passed = 0;
 let failed = 0;
@@ -1161,7 +1161,16 @@ console.log('== 收信解耦（仅主脑 pull / 节奏独立 / 失败容错） =
 
 console.log('== 轻量收信 fetchAndSync（bare 远端实测） ==');
 {
-  const { fetchAndSync } = await import(new URL('../lib/transport.mjs', import.meta.url));
+  const { fetchAndSync, formatSyncResult } = await import(new URL('../lib/transport.mjs', import.meta.url));
+  // 收信日志格式化的纯函数守卫：tolerant 检查改断 pull_summary 后，pull_warning / pull_sync
+  // 的输出形态不再被任何用例覆盖，这里补一条确定性的直接断言
+  check('formatSyncResult：失败/分叉/更新/最新/取消 各自的输出形态',
+    formatSyncResult({ status: 'failed', detail: 'x' })?.startsWith('pull_warning=failed')
+    && formatSyncResult({ status: 'diverged', detail: 'y' })?.startsWith('pull_warning=diverged')
+    && formatSyncResult({ status: 'updated', behind: 1, changedFiles: ['a'], watchedChanges: ['b'] })
+      ?.startsWith('pull_sync=updated')
+    && formatSyncResult({ status: 'up-to-date' }) === null
+    && formatSyncResult({ status: 'cancelled' }) === null);
   const bare = path.join(root, 'remote.git');
   git(root, ['init', '--bare', '-b', 'master', bare]);
   const cloneA = path.join(root, 'clone-a');
