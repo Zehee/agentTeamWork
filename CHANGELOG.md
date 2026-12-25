@@ -8,6 +8,33 @@
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-25
+
+### 修复
+
+- `status` 的 presence 读取改为**严格文件名匹配**（`<mode>-<agent>.wait-presence.<pid>.json`，且文件名 pid 与内容 `pid`、`<mode>-<agent>` 前缀与内容必须一致）：v0.2.4 的宽松子串匹配会把 v0.2.3 遗留的单文件 `<mode>-<agent>.wait-presence.json` 一并读入并永久滞留，让「空列表 = 没在跑」的语义失效；半写/损坏/改名文件一律跳过。
+- `wait` 启动时顺手清理陈旧标记（观测旁路，失败不影响 `wait`）：本 stateDir 内 **pid 已死**的 per-pid 文件，以及同身份 legacy 单文件（pid 已死或内容不可解析时删除，pid 仍活即旧版本 `wait` 还在跑时保留）。`status` 保持纯只读，不做清理。
+- presence 的 `alive` 增加时钟异常防护：`updatedAt` 超前当前时间 2s 以上不再据此判活（时钟回拨 + pid 复用会让 `alive` 长期误真）。
+- `ensure` 成功返回的 `sequence` / `pendingNotificationId` 改为**输出前重读一次状态**后给出（重读失败退回开头快照，不让观测读把已布好防的 `ensure` 拖成失败）：交接窗口与找锁轮询期间 worker 可能已投递新批次或消费 ack，开头快照会过时。新增 `pendingSequence`（该批次序号，无 pending 时为 `null`），有 pending 时 `next` 直接写出 `wait --after-sequence <具体数值>`，不再只给占位符。
+- `ensure` 提示尾部从「以最新序号重挂」改为「以你刚 ack 的那一批的序号重挂」——按「最新序号」重挂会在 ack 后、重挂前又来新 pending 时跳过它。
+
+### 文档与模板
+
+- 协议补 presence 的严格匹配、清理时机、`alive` 判定细则（pid 不存活立即 `false`；心跳超 15s 判 stale；时钟超前记 `false`）与「数组含本 stateDir 全部身份，调用方须按 `mode` + `agent` 过滤」；`ensure` 字段语义改为「输出前重读」，并把「同身份多实例收敛」里的 `<最新 sequence>` 改为「本次已 ack 或最近已处理的序号」。
+- `templates/AGENTS.teamwork.md` 与 `init` 生成段的布防措辞统一为「监控布防（闭环）= 常驻 worker（`ensure`）+ 当前会话受跟踪后台任务 `wait`」（原先一处写「布防闭环 =」、一处写「布防 =」，集成测试各固化一种）。
+- 驾驶舱设计文档的 watcher `status` 行去掉会漂移的行号引用，`pending` 字段清单补 `sequence / currentAssignments / attempts`。
+
+### 兼容性
+
+- presence 读取收紧后，v0.2.3 遗留的 `<mode>-<agent>.wait-presence.json` 不再出现在 `status.waitPresences`；外部工具若直接读该旧路径，需改读新文件名或改用 `status`。
+- `ensure` 的 `next` 文案：有 pending 时从占位符 `<该批次序号>` 改为具体数值；无 pending 时仍是占位符 `<你最后已处理的序号>`（该场景本就不允许自动提取游标）。
+- `ensure` / `status` 只增字段（`ensure` 新增 `pendingSequence`），未删改既有字段。
+
+### 测试
+
+- watcher 审查回归 43 → 45 例：新增 `ensureNextHint` 纯函数用例（pending 给具体序号、无 pending 不得把最大序号当游标、不得再引导「以最新序号重挂」）与「wait 启动清理已死 pid / legacy 单文件」用例；presence 用例改为覆盖严格匹配（损坏、pid 不一致、legacy 单文件、stale、时钟超前、pid 已死）；pending 用例改为断言 `pendingSequence` 与 `next` 中的具体数值；「不动其它 pid 的标记」改用真实存活 pid（旧用例的已死 pid 会被启动清理删掉）。
+- 源码级守卫从「三处各写一份 `next`」改为「三个分支都走同一个 `ensureReport`」。
+
 ## [0.2.4] - 2026-12-25
 
 ### 修复

@@ -593,13 +593,23 @@ function handoverPathFor(stateDir, mode, agent) {
 
 /* ---------- wait presence（旁路观测，不参与锁仲裁） ----------
    wait 进程落一份轻量标记，供 status 一眼看出「本机有没有 wait 在跑」。
-   只证明本机存在该进程，**无法证明它挂在哪个宿主会话下**；alive=false 或空列表则一定说明没在跑或已退出未重挂。 */
+   只证明本机存在该进程，**无法证明它挂在哪个宿主会话下**；正常情况下 alive=false 或空列表
+   说明没在跑或已退出未重挂，但时钟回拨、pid 复用、机器休眠与并发读写都可能造成短暂误判。 */
 const PRESENCE_HEARTBEAT_MS = 5000;
 const PRESENCE_STALE_MS = 15000;
+const PRESENCE_CLOCK_SKEW_MS = 2000;
+// 严格文件名：<mode>-<agent>.wait-presence.<pid>.json，且文件名 pid 必须与内容 pid 一致。
+// v0.2.3 的单文件 <mode>-<agent>.wait-presence.json 不再被读取（旧 wait 进程退出时自行清理），
+// 否则升级遗留条目会永久混进 status，让「空列表 = 没在跑」失效。
+const PRESENCE_NAME = /^(.+)\.wait-presence\.(\d+)\.json$/;
 
 // 按 pid 分文件：同一身份挂两条 wait 时互不覆盖，退出时也只清自己那一份
 function presencePathFor(stateDir, mode, agent, pid) {
   return path.join(stateDir, `${mode}-${agent}.wait-presence.${pid}.json`);
+}
+
+function legacyPresencePathFor(stateDir, mode, agent) {
+  return path.join(stateDir, `${mode}-${agent}.wait-presence.json`);
 }
 
 async function writePresence(stateDir, mode, agent, afterSequence, startedAt) {
@@ -624,6 +634,41 @@ function clearPresenceSync(stateDir, mode, agent) {
   }
 }
 
+/**
+ * wait 启动时顺手清理陈旧标记（观测旁路，全部尽力而为，绝不影响 wait 本身）：
+ *   - pid 已死的 per-pid 文件（进程被杀/异常退出留下的），本 stateDir 内所有身份；
+ *   - 同身份的 v0.2.3 单文件：内容可解析且 pid 仍存活（旧 wait 还在跑）时保留，否则清掉。
+ * status 保持纯只读，不做清理。
+ */
+async function pruneStalePresences(stateDir, mode, agent) {
+  let names = [];
+  try {
+    names = await fs.readdir(stateDir);
+  } catch {
+    return;
+  }
+  const legacyName = path.basename(legacyPresencePathFor(stateDir, mode, agent));
+  for (const name of names) {
+    const match = PRESENCE_NAME.exec(name);
+    if (match) {
+      const pid = Number(match[2]);
+      if (pid === process.pid || pidAlive(pid)) continue;
+      await fs.rm(path.join(stateDir, name), { force: true }).catch(() => {});
+      continue;
+    }
+    if (name !== legacyName) continue;
+    let keep = false;
+    try {
+      const parsed = JSON.parse(await fs.readFile(path.join(stateDir, name), 'utf8'));
+      const pid = Number(parsed?.pid);
+      keep = Number.isInteger(pid) && pid > 0 && pid !== process.pid && pidAlive(pid);
+    } catch {
+      keep = false;
+    }
+    if (!keep) await fs.rm(path.join(stateDir, name), { force: true }).catch(() => {});
+  }
+}
+
 async function readWaitPresences(stateDir) {
   let names = [];
   try {
@@ -632,8 +677,10 @@ async function readWaitPresences(stateDir) {
     return [];
   }
   const out = [];
+  const now = Date.now();
   for (const name of names) {
-    if (!name.includes('.wait-presence.') || !name.endsWith('.json')) continue;
+    const match = PRESENCE_NAME.exec(name);
+    if (!match) continue;
     let parsed;
     try {
       parsed = JSON.parse(await fs.readFile(path.join(stateDir, name), 'utf8'));
@@ -643,17 +690,23 @@ async function readWaitPresences(stateDir) {
     const pid = Number(parsed?.pid);
     const updatedAt = Number(parsed?.updatedAt);
     if (!Number.isInteger(pid) || pid <= 0 || !Number.isFinite(updatedAt)) continue;
+    const mode = typeof parsed?.mode === 'string' ? parsed.mode : null;
+    const agent = typeof parsed?.agent === 'string' ? parsed.agent : null;
+    // 文件名与内容必须自洽：pid 一致、<mode>-<agent> 前缀一致，否则视为改名/伪造文件跳过
+    if (!mode || !agent || pid !== Number(match[2]) || match[1] !== `${mode}-${agent}`) continue;
     const afterSequence = Number(parsed?.afterSequence);
     const startedAt = Number(parsed?.startedAt);
-    const ageMs = Math.max(0, Date.now() - updatedAt);
+    const skew = updatedAt - now;
+    const ageMs = Math.max(0, -skew);
     out.push({
-      mode: typeof parsed?.mode === 'string' ? parsed.mode : null,
-      agent: typeof parsed?.agent === 'string' ? parsed.agent : null,
+      mode,
+      agent,
       pid,
       afterSequence: Number.isFinite(afterSequence) ? afterSequence : null,
       startedAt: Number.isFinite(startedAt) ? startedAt : null,
       ageMs,
-      alive: pidAlive(pid) && ageMs <= PRESENCE_STALE_MS,
+      // updatedAt 明显超前视为时钟异常：不能据此判活（pid 复用 + 时钟回拨会让 alive 长期误真）
+      alive: skew <= PRESENCE_CLOCK_SKEW_MS && pidAlive(pid) && ageMs <= PRESENCE_STALE_MS,
     });
   }
   return out;
@@ -662,18 +715,55 @@ async function readWaitPresences(stateDir) {
 /* ---------- ensure 防呆提示 ----------
    ensure 只保证常驻 worker 在跑，不会唤醒会话；这里把「还差一条受跟踪 wait」写在返回里，
    避免把 status=started/already_running 误读成「布防已完成」。 */
-const ENSURE_TAIL = '每次 ack 后必须以最新序号重挂 wait，交报告结束回合前确认该 wait 仍在运行。';
+const ENSURE_TAIL = '每次 ack 后必须以你刚 ack 的那一批的序号重挂 wait（不是当前最大序号），'
+  + '交报告结束回合前确认该 wait 仍在运行。';
 
-function ensureNextHint(sequence, pendingId) {
+/** 纯函数：按「当前是否有未确认批次」给出下一步提示。有 pending 时直接写出该批次序号。 */
+export function ensureNextHint(sequence, pendingId, pendingSequence = null) {
   if (pendingId) {
     // 有未确认批次：直接按当前序号起 wait 会跳过它（wait 只读大于游标的通知），必须先 ack 再以该批次序号重挂
-    return `ensure 仅启动常驻 worker，不会直接唤醒会话。当前有未确认批次 ${pendingId}：`
+    const cursor = Number.isInteger(pendingSequence) ? String(pendingSequence) : '<该批次序号>';
+    return `ensure 仅启动常驻 worker，不会直接唤醒会话。当前有未确认批次 ${pendingId}`
+      + `${Number.isInteger(pendingSequence) ? `（序号 ${pendingSequence}）` : ''}：`
       + `先读取任务并执行 ack --notification ${pendingId}，再以该批次的序号重挂受跟踪的 `
-      + `wait --after-sequence <该批次序号>（游离 node 进程不会唤醒会话）；${ENSURE_TAIL}`;
+      + `wait --after-sequence ${cursor}（游离 node 进程不会唤醒会话）；${ENSURE_TAIL}`;
   }
   return `ensure 仅启动常驻 worker，不会直接唤醒会话。请确认当前会话已通过宿主后台任务工具启动受跟踪的 `
-    + `wait --after-sequence <你最后已处理的序号>（status 的 sequence=${sequence} 是当前最大序号，`
+    + `wait --after-sequence <你最后已处理的序号>（本次返回的 sequence=${sequence} 是读取时的最大序号，`
     + `只有 pending 为空且你已处理到该序号时才能直接用；游离 node 进程不会唤醒会话）；${ENSURE_TAIL}`;
+}
+
+/**
+ * ensure 成功返回的观测字段：输出前重读一次状态。
+ * 交接窗口与找锁轮询期间 worker 可能已投递新批次或消费 ack，开头快照会过时；
+ * 重读失败（瞬时损坏/竞争）退回开头快照，绝不让一次观测读把已经布好防的 ensure 拖成失败。
+ */
+async function ensureReport(statePath, baselineState, delivered = null) {
+  let state = baselineState;
+  let fresh = true;
+  try {
+    state = await readDeliveryState(statePath);
+  } catch {
+    fresh = false;
+    state = baselineState;
+  }
+  let sequence = state.sequence ?? 0;
+  let pending = state.pendingNotification ?? null;
+  if (!fresh && delivered) {
+    // 重读失败时至少不低于已投递事件自身的序号与批次
+    if (Number.isInteger(delivered.sequence) && delivered.sequence > sequence) sequence = delivered.sequence;
+    if (!pending && delivered.notificationId) {
+      pending = { id: delivered.notificationId, sequence: Number.isInteger(delivered.sequence) ? delivered.sequence : null };
+    }
+  }
+  const pendingId = pending?.id ?? null;
+  const pendingSequence = Number.isInteger(pending?.sequence) ? pending.sequence : null;
+  return {
+    sequence,
+    pendingNotificationId: pendingId,
+    pendingSequence,
+    next: ensureNextHint(sequence, pendingId, pendingSequence),
+  };
 }
 
 
@@ -927,7 +1017,8 @@ async function main() {
       sequence: state.sequence ?? 0,
       activeChains: Object.keys(state.notifiedSnapshot.chains).length,
       pending: state.pendingNotification,
-      // 只反映本机存在 wait 进程，无法证明它挂在哪个宿主会话下；alive=false 或空列表说明没在跑或已退出未重挂
+      // 只反映本机存在 wait 进程，无法证明它挂在哪个宿主会话下；正常情况下 alive=false 或空列表
+      // 说明没在跑或已退出未重挂（时钟回拨、pid 复用、休眠与并发读写可能造成短暂误判）
       waitPresences: await readWaitPresences(stateDir),
     };
     console.log(JSON.stringify(result ?? { status: 'empty' }, null, 2));
@@ -967,6 +1058,7 @@ async function main() {
     const presenceStartedAt = startedAt;
     let lastPresenceAt = Date.now();
     process.once('exit', () => clearPresenceSync(stateDir, mode, agent));
+    await pruneStalePresences(stateDir, mode, agent);
     await writePresence(stateDir, mode, agent, afterSequence, presenceStartedAt);
     let sawRunning = false;
     let missingSince = null;
@@ -1084,14 +1176,11 @@ async function main() {
       fail('WATCH_STATE_CORRUPT', `${statePath}: ${error.message}`);
     }
     const baselineSequence = baselineState.sequence ?? 0;
-    const baselinePendingId = baselineState.pendingNotification?.id ?? null;
     const before = await waitForSuccessor(stateDir, mode, agent, statePath);
     if (before.running) {
-      const sequence = baselineSequence;
       console.log(JSON.stringify({
         status: 'already_running', pid: before.record.pid, agent, mode, spawned: false,
-        sequence, pendingNotificationId: baselinePendingId,
-        next: ensureNextHint(sequence, baselinePendingId),
+        ...(await ensureReport(statePath, baselineState)),
       }));
       return 0;
     }
@@ -1103,23 +1192,21 @@ async function main() {
       if (current.running) {
         // 落锁者不是自己拉起的进程（如换代中的继任者抢到锁）：如实报 already_running，不谎称 started
         const mine = ownPid !== null && current.record?.pid === ownPid;
-        const sequence = baselineSequence;
         console.log(JSON.stringify({
           status: mine ? 'started' : 'already_running',
           pid: current.record.pid, agent, mode, spawned: true,
-          sequence, pendingNotificationId: baselinePendingId,
-          next: ensureNextHint(sequence, baselinePendingId),
+          ...(await ensureReport(statePath, baselineState)),
         }));
         return 0;
       }
       const delivered = await readNotificationAfter(statePath, baselineSequence);
       if (delivered) {
-        const sequence = Number.isInteger(delivered.event?.sequence) ? delivered.event.sequence : baselineSequence;
-        const deliveredId = delivered.event.notificationId ?? baselinePendingId;
+        const deliveredSequence = Number.isInteger(delivered.event?.sequence) ? delivered.event.sequence : null;
         console.log(JSON.stringify({
           status: 'delivered', notificationId: delivered.event.notificationId, agent, mode, spawned: true,
-          sequence, pendingNotificationId: deliveredId,
-          next: ensureNextHint(sequence, deliveredId),
+          ...(await ensureReport(statePath, baselineState, {
+            sequence: deliveredSequence, notificationId: delivered.event.notificationId,
+          })),
         }));
         return 0;
       }

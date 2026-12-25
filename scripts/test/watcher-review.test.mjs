@@ -6,7 +6,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { formatMailboxEvent, scanMailboxOnce } from '../mailbox-watch.mjs';
+import { ensureNextHint, formatMailboxEvent, scanMailboxOnce } from '../mailbox-watch.mjs';
 import { readDeliveryState, writeAcknowledgement } from '../lib/mailbox-snapshot.mjs';
 
 const scriptsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -781,13 +781,34 @@ test('ensure 成功返回带 sequence 与 next 防呆提示', async (t) => {
   await stopAndWait(run);
 });
 
-test('ensure 三个成功分支的输出都带 sequence 与 next（源码级守卫）', () => {
+test('ensure 三个成功分支都走同一个「输出前重读」的观测字段（源码级守卫）', () => {
   const src = fs.readFileSync(watchScript, 'utf8');
-  const hits = src.split('next: ensureNextHint(sequence,').length - 1;
-  assert.equal(hits, 3, 'started / already_running / delivered 三个分支都应附带 next 与 sequence');
-  assert.equal(src.split('pendingNotificationId:').length - 1, 3, '三个分支都应带 pendingNotificationId');
+  const hits = src.split('...(await ensureReport(statePath, baselineState').length - 1;
+  assert.equal(hits, 3, 'started / already_running / delivered 三个分支都应附带重读后的观测字段');
+  assert.equal(src.split('next: ensureNextHint(sequence, pendingId, pendingSequence)').length - 1, 1,
+    'next 只应由 ensureReport 统一生成，避免三个分支各写一份');
   for (const literal of ["status: 'already_running'", "status: mine ? 'started' : 'already_running'", "status: 'delivered'"]) {
     assert.ok(src.includes(literal), literal);
+  }
+});
+
+test('ensureNextHint：有 pending 给出具体批次序号，无 pending 不把最大序号当游标', () => {
+  const pending = ensureNextHint(7, 'n-1', 7);
+  assert.ok(pending.includes('ack --notification n-1'), pending);
+  assert.ok(pending.includes('wait --after-sequence 7'), pending);
+  assert.equal(pending.includes('该批次序号'), false, '有具体序号时不应再给占位符');
+
+  const fallback = ensureNextHint(7, 'n-1');
+  assert.ok(fallback.includes('wait --after-sequence <该批次序号>'), fallback);
+
+  const idle = ensureNextHint(9, null, null);
+  assert.ok(idle.includes('你最后已处理的序号'), idle);
+  assert.equal(idle.includes('wait --after-sequence 9'), false, '无 pending 时不得把最大序号当成游标');
+
+  for (const text of [pending, fallback, idle]) {
+    assert.ok(text.includes('不会直接唤醒会话'), text);
+    assert.equal(text.includes('以最新序号重挂'), false, '不得再引导「以最新序号重挂」');
+    assert.ok(text.includes('刚 ack 的那一批'), text);
   }
 });
 
@@ -804,7 +825,7 @@ test('wait 运行期间 status 可见 waitPresences，退出后清理', { timeou
   for (let attempt = 0; attempt < 60 && !seen; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 100));
     const status = JSON.parse(run(['status']).stdout);
-    if (Array.isArray(status.waitPresences) && status.waitPresences.length) seen = status.waitPresences[0];
+    seen = (status.waitPresences || []).find((p) => p.pid === child.pid) ?? null;
   }
   assert.ok(seen, 'status 应看到 wait presence');
   assert.equal(seen.agent, 'neko');
@@ -825,31 +846,67 @@ test('wait 运行期间 status 可见 waitPresences，退出后清理', { timeou
   await stopAndWait(run);
 });
 
-test('presence 文件损坏不影响 status', async (t) => {
+test('status 只认严格 presence 文件名：损坏、pid 不一致、legacy 单文件与时钟超前都不误报', async (t) => {
   const { root, run } = cliFixture(t);
   assert.equal(run(['ensure', '--no-auto-rearm']).status, 0);
   const stateDir = path.join(root, 'scripts', '.run', 'mailbox-watch');
-  fs.writeFileSync(path.join(stateDir, 'task-neko.wait-presence.json'), '{half-written');
+  const sleepers = [0, 1, 2].map(() => spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' }));
+  t.after(() => { for (const child of sleepers) { try { child.kill(); } catch { /* 已退出 */ } } });
+  const now = Date.now();
+  const payload = (pid, updatedAt) => JSON.stringify({
+    pid, agent: 'neko', mode: 'task', startedAt: now, afterSequence: 0, updatedAt,
+  });
+  const write = (name, body) => fs.writeFileSync(path.join(stateDir, name), body);
+
+  // 1) 半写/损坏：容错跳过，不让 status 崩
+  write('task-neko.wait-presence.999996.json', '{half-written');
+  // 2) 文件名 pid 与内容 pid 不一致：视为改名/伪造，跳过
+  write('task-neko.wait-presence.999997.json', payload(sleepers[0].pid, now));
+  // 3) v0.2.3 legacy 单文件：不再被读取
+  write('task-neko.wait-presence.json', payload(sleepers[0].pid, now));
+  // 4) 正常：新鲜心跳 + 存活 pid → alive
+  write(`task-neko.wait-presence.${sleepers[0].pid}.json`, payload(sleepers[0].pid, now));
+  // 5) 心跳超过 15s：stale
+  write(`task-neko.wait-presence.${sleepers[1].pid}.json`, payload(sleepers[1].pid, now - 20_000));
+  // 6) updatedAt 明显超前：时钟异常，不据此判活
+  write(`task-neko.wait-presence.${sleepers[2].pid}.json`, payload(sleepers[2].pid, now + 60_000));
+  // 7) pid 已死：立即 alive=false
+  write('task-neko.wait-presence.999999.json', payload(999999, now));
+
   const status = run(['status']);
   assert.equal(status.status, 0, status.stderr);
-  assert.deepEqual(JSON.parse(status.stdout).waitPresences, []);
+  const presences = JSON.parse(status.stdout).waitPresences;
+  const byPid = new Map(presences.map((p) => [p.pid, p]));
+  assert.deepEqual([...byPid.keys()].sort((a, b) => a - b),
+    [sleepers[0].pid, sleepers[1].pid, sleepers[2].pid, 999999].sort((a, b) => a - b),
+    '只应列出严格匹配且自洽的 presence 文件');
+  assert.equal(byPid.get(sleepers[0].pid).alive, true, '新鲜心跳 + 存活 pid 应 alive');
+  assert.equal(byPid.get(sleepers[0].pid).mode, 'task');
+  assert.equal(byPid.get(sleepers[0].pid).agent, 'neko');
+  assert.equal(byPid.get(sleepers[1].pid).alive, false, '心跳超 15s 应判 stale');
+  assert.equal(byPid.get(sleepers[2].pid).alive, false, 'updatedAt 超前应按时钟异常记 alive=false');
+  assert.equal(byPid.get(999999).alive, false, 'pid 已死应立即 alive=false');
   await stopAndWait(run);
 });
 
-test('有未确认 pending 时 ensure 的 next 要求先 ack 再重挂 wait', async (t) => {
+test('有未确认 pending 时 ensure 的 next 给出具体批次序号，ack 后回到「最后已处理序号」', async (t) => {
   const { root, run } = cliFixture(t);
   fs.writeFileSync(path.join(root, 'agentTeamWork', 'task', 'task-pending-boss@neko.md'), '#');
   const scanned = run(['run', '--json', '--no-auto-rearm']);
   assert.equal(scanned.status, 0, scanned.stderr);
   const pending = JSON.parse(run(['pending']).stdout);
   assert.ok(pending && pending.id, '应存在未确认批次');
+  assert.equal(typeof pending.sequence, 'number');
 
   const ensured = run(['ensure', '--no-auto-rearm']);
   assert.equal(ensured.status, 0, ensured.stderr);
   const json = JSON.parse(ensured.stdout);
   assert.equal(json.pendingNotificationId, pending.id);
+  assert.equal(typeof json.pendingSequence, 'number', '应给出该批次序号');
+  assert.ok(json.pendingSequence >= pending.sequence, `重投会推高序号：${json.pendingSequence} < ${pending.sequence}`);
   assert.ok(json.next.includes('ack --notification ' + pending.id), json.next);
-  assert.ok(json.next.includes('该批次序号'), json.next);
+  assert.ok(json.next.includes(`wait --after-sequence ${json.pendingSequence}`), json.next);
+  assert.equal(json.next.includes('该批次序号'), false, '有具体序号时不应再给占位符');
 
   const acked = run(['ack', '--notification', pending.id]);
   assert.equal(acked.status, 0, acked.stderr);
@@ -857,18 +914,26 @@ test('有未确认 pending 时 ensure 的 next 要求先 ack 再重挂 wait', as
   assert.equal(again.status, 0, again.stderr);
   const json2 = JSON.parse(again.stdout);
   assert.equal(json2.pendingNotificationId, null);
+  assert.equal(json2.pendingSequence, null, '无 pending 时 pendingSequence 应为 null');
   assert.ok(json2.next.includes('你最后已处理的序号'), json2.next);
   await stopAndWait(run);
 });
 
-test('wait 退出只清自己的 presence，不动其它 pid 的标记', { timeout: 25_000 }, async (t) => {
+test('wait 退出只清自己的 presence，不动其它存活 pid 的标记', { timeout: 25_000 }, async (t) => {
   const { root, run } = cliFixture(t);
   assert.equal(run(['ensure', '--no-auto-rearm']).status, 0);
   const stateDir = path.join(root, 'scripts', '.run', 'mailbox-watch');
-  const foreign = path.join(stateDir, 'task-neko.wait-presence.999999.json');
-  fs.writeFileSync(foreign, JSON.stringify({
-    pid: 999999, agent: 'neko', mode: 'task', startedAt: Date.now(), afterSequence: 0, updatedAt: Date.now(),
-  }));
+  // 用真实存活 pid 模拟「另一条 wait 还在跑」：pid 已死的文件会被 wait 启动时的清理顺手删掉
+  const keeper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
+  t.after(() => { try { keeper.kill(); } catch { /* 已退出 */ } });
+  const foreign = path.join(stateDir, `task-neko.wait-presence.${keeper.pid}.json`);
+  const legacyLive = path.join(stateDir, 'task-neko.wait-presence.json');
+  const keeperPayload = JSON.stringify({
+    pid: keeper.pid, agent: 'neko', mode: 'task', startedAt: Date.now(), afterSequence: 0, updatedAt: Date.now(),
+  });
+  fs.writeFileSync(foreign, keeperPayload);
+  // 同身份 legacy 单文件、pid 仍活（旧版本 wait 还在跑）：启动清理必须保留它，只是 status 不再读取
+  fs.writeFileSync(legacyLive, keeperPayload);
   const child = spawn(process.execPath, [watchScript, 'wait', '--json', '--agent', 'neko', '--interval-ms', '100'], {
     cwd: root, env: { ...process.env, TEAMWORK_WATCH_NO_REARM: '0' }, stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -881,6 +946,8 @@ test('wait 退出只清自己的 presence，不动其它 pid 的标记', { timeo
     seen = (status.waitPresences || []).some((p) => p.pid === child.pid);
   }
   assert.equal(seen, true, 'wait 应落下自己的 presence');
+  assert.equal(fs.existsSync(foreign), true, '存活 pid 的 presence 不得被启动清理删掉');
+  assert.equal(fs.existsSync(legacyLive), true, '同身份 legacy 单文件（pid 仍活）不得被启动清理删掉');
 
   fs.writeFileSync(path.join(root, 'agentTeamWork', 'task', 'task-foreign-boss@neko.md'), '#');
   const exit = await Promise.race([
@@ -892,6 +959,51 @@ test('wait 退出只清自己的 presence，不动其它 pid 的标记', { timeo
   assert.equal(fs.existsSync(foreign), true, '其它 pid 的 presence 不得被清掉');
   const status = JSON.parse(run(['status']).stdout);
   assert.equal((status.waitPresences || []).some((p) => p.pid === child.pid), false, '已退出的 wait 不应再有 presence');
+  assert.equal((status.waitPresences || []).some((p) => p.pid === keeper.pid), true, '存活 pid 的 presence 仍应可见');
+  assert.equal((status.waitPresences || []).filter((p) => p.pid === keeper.pid).length, 1, 'legacy 单文件不得被重复计入');
+  await stopAndWait(run);
+});
+
+test('wait 启动清理 pid 已死的陈旧 presence 与同身份 legacy 单文件', { timeout: 25_000 }, async (t) => {
+  const { root, run } = cliFixture(t);
+  assert.equal(run(['ensure', '--no-auto-rearm']).status, 0);
+  const stateDir = path.join(root, 'scripts', '.run', 'mailbox-watch');
+  const now = Date.now();
+  const payload = (pid) => JSON.stringify({
+    pid, agent: 'neko', mode: 'task', startedAt: now, afterSequence: 0, updatedAt: now,
+  });
+  const deadSame = path.join(stateDir, 'task-neko.wait-presence.999999.json');
+  const deadOther = path.join(stateDir, 'report-boss.wait-presence.999998.json');
+  const legacyDead = path.join(stateDir, 'task-neko.wait-presence.json');
+  fs.writeFileSync(deadSame, payload(999999));
+  fs.writeFileSync(deadOther, JSON.stringify({
+    pid: 999998, agent: 'boss', mode: 'report', startedAt: now, afterSequence: 0, updatedAt: now,
+  }));
+  fs.writeFileSync(legacyDead, payload(999997));
+
+  const child = spawn(process.execPath, [watchScript, 'wait', '--json', '--agent', 'neko', '--interval-ms', '100'], {
+    cwd: root, env: { ...process.env, TEAMWORK_WATCH_NO_REARM: '0' }, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  child.stdout.on('data', () => {});
+  const ownFile = path.join(stateDir, `task-neko.wait-presence.${child.pid}.json`);
+  let seen = false;
+  for (let attempt = 0; attempt < 60 && !seen; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    seen = fs.existsSync(ownFile);
+  }
+  assert.equal(seen, true, 'wait 应落下 presence');
+  assert.equal(fs.existsSync(deadSame), false, '同身份已死 pid 的 presence 应被清理');
+  assert.equal(fs.existsSync(deadOther), false, '同 stateDir 其它身份已死 pid 的 presence 也应被清理');
+  assert.equal(fs.existsSync(legacyDead), false, '同身份 legacy 单文件（pid 已死）应被清理');
+  const status = JSON.parse(run(['status']).stdout);
+  assert.deepEqual(status.waitPresences.map((p) => p.pid), [child.pid], '清理后 status 只应看到当前这条 wait');
+
+  assert.equal(run(['stop']).status, 0);
+  const exit = await Promise.race([
+    new Promise((resolve) => child.once('exit', resolve)),
+    new Promise((resolve) => setTimeout(() => resolve('timeout'), 12_000)),
+  ]);
+  assert.notEqual(exit, 'timeout', 'stop 后 wait 应退出');
   await stopAndWait(run);
 });
 

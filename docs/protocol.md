@@ -162,14 +162,22 @@
   （`pid / mode / agent / afterSequence / startedAt / ageMs / alive`）：**只反映本机存在该进程，
   无法证明它挂在哪个宿主会话下**；正常情况下 `alive=false` 或空列表说明 `wait` 没在跑或已退出未重挂，
   但这不是绝对保证——时钟回拨、pid 复用、机器休眠与并发读写都可能造成短暂误判，只作排障线索。
+  数组含本 stateDir 内**全部身份**的标记，调用方必须按 `mode` + `agent` 过滤后再判断。
   presence 是旁路观测文件（`<mode>-<agent>.wait-presence.<pid>.json`，按 pid 分文件：同身份挂两条
-  `wait` 时互不覆盖，退出只清自己那一份），不参与锁仲裁；进程被杀留下的陈旧文件按心跳超时（15s）判 stale。
-- `ensure` 的成功返回（`started` / `already_running` / `delivered`）附带 `sequence`（**当前最大序号，
-  不等于「已处理序号」**）、`pendingNotificationId`（当前未确认批次 id，无则 `null`）与条件化的 `next`：
-  `ensure` 只保证常驻 worker 在跑，**不会唤醒会话**；有未确认批次时 `next` 要求先处理并
-  `ack --notification <id>`、再以**该批次序号**重挂受跟踪 `wait`（直接按当前最大序号起 `wait` 会跳过
-  这条 pending）；无 pending 时才提示用「你最后已处理的序号」起 `wait`。两种情况都要求每次 ack 后
-  以最新序号重挂、交报告结束回合前确认其仍在运行。
+  `wait` 时互不覆盖，退出只清自己那一份），不参与锁仲裁。读取是**严格匹配**：文件名 pid 必须与内容
+  `pid` 一致、`<mode>-<agent>` 前缀必须与内容一致，v0.2.3 的单文件 `<mode>-<agent>.wait-presence.json`
+  **不再被读取**（旧 `wait` 进程退出时自行清理）。`alive` 判定：pid 不存活立即 `false`；pid 存活但心跳
+  超过 15s 判 stale；`updatedAt` 超前当前时间 2s 以上按时钟异常记 `false`。被杀/异常退出留下的陈旧文件
+  会在**下一次 `wait` 启动时**按「pid 已死」清理（`status` 保持纯只读，不做清理）。
+- `ensure` 的成功返回（`started` / `already_running` / `delivered`）附带 `sequence`（**读取时的最大序号，
+  不等于「已处理序号」**）、`pendingNotificationId`（未确认批次 id，无则 `null`）、`pendingSequence`
+  （该批次序号，无 pending 时为 `null`）与条件化的 `next`：`ensure` 只保证常驻 worker 在跑，
+  **不会唤醒会话**；有未确认批次时 `next` 直接给出 `ack --notification <id>` 与
+  `wait --after-sequence <该批次序号>` 的**具体数值**（直接按当前最大序号起 `wait` 会跳过这条 pending）；
+  无 pending 时才提示用「你最后已处理的序号」起 `wait`。两种情况都要求每次 ack 后以**刚 ack 的那一批**
+  的序号重挂、交报告结束回合前确认其仍在运行。这些字段在**输出前重读一次状态**后给出（重读失败退回
+  `ensure` 开头的快照），仍可能与随后发生的并发变化有偏差：拿到 pending 就先读、先 ack，再按返回的
+  `pendingSequence` 重挂；`ack` 返回 `superseded` 时改查 `pending` 取新批次。
 - `wait` 可能以非零退出并把 `watch_error=...` 写到 **stderr**（如 `WATCH_WORKER_DEAD`、
   `WATCH_STATE_CORRUPT`）；收到 `stop` 时以 exit 0 输出 `{"status":"stopped"}`。两者都不是通知：
   消费者必须先检查退出码与 stdout 是否为通知格式再处理。
@@ -180,7 +188,8 @@
   `WATCH_BAD_ARGS` 拒绝）。从执行树调用与从主仓调用解析到的身份与默认参数可能不同，混用会形成
   同身份两条 worker 链互踢。
 - 发现同身份多实例时的标准收敛：`stop`（显式 `--state-dir`）→ 核实无同身份残留 node 进程 →
-  `ensure` → `pending`/`ack` → `wait --after-sequence <最新 sequence>`。worker 换代时先写交接标记
+  `ensure` → `pending`/`ack` → `wait --after-sequence <本次已 ack 或最近已处理的序号>`（有 pending 先按上文
+  处理，不要用「当前最大序号」）。worker 换代时先写交接标记
   （`<mode>-<agent>.handover`，继任者落锁即清除）、再拉起继任者、最后释放锁；继任者落锁前仍有约
   0.2–1 秒无锁窗口，`ensure` 与 `wait` 见新鲜标记（或锁文件/状态文件）会短轮询（标记在场时最长约
   3 秒，否则约 1 秒）等继任者落锁再决定是否拉起。`ensure` 输出带 `spawned` 字段：未拉起候选时为

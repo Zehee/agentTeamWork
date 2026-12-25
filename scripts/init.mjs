@@ -27,7 +27,7 @@ import { AGENT_ID_RE, MACHINE_ID_RE, hostKey, machineForHost, mailboxScopeDir, s
 import { resolveRoadmapPaths } from './lib/roadmap.mjs';
 
 export const FRAMEWORK_NAME = 'agentTeamWork';
-export const FRAMEWORK_VERSION = '0.2.4';
+export const FRAMEWORK_VERSION = '0.2.5';
 
 const scriptsSrc = path.dirname(fileURLToPath(import.meta.url));
 const frameworkRoot = path.resolve(scriptsSrc, '..');
@@ -284,9 +284,9 @@ function agentsSection(answers, scriptRel, scopeRel, machineId, roadmap) {
   同链非合同协调由原任务完整主名追加 -notice/-noticeN（N≥2），仅主脑在 task/ 发给执行者；
   不得修改、复用或据此放宽验收，冲突以最高 R/v 任务书为准。链终态后 notice 失效；收尾先归档
   task/report，再按序号升序归档 notices。
-- **监控布防（闭环）**：布防 = 常驻 worker（\`ensure\`）+ 当前会话受跟踪后台任务 \`wait\`（唤醒通道），
-  两者缺一不可；仅执行 \`ensure\` 不算布防完成，\`wait\` 必须由当前会话的后台任务工具启动
-  （任务列表中可见），游离 node 进程不会唤醒会话。
+- **监控布防（闭环）= 常驻 worker（\`ensure\`）+ 当前会话受跟踪后台任务 \`wait\`（唤醒通道），两者缺一不可；
+  仅执行 \`ensure\` 不算布防完成。** \`wait\` 必须由当前会话的后台任务工具启动（任务列表中可见），
+  游离 node 进程不会唤醒会话。
   主脑与执行者首次启动和会话恢复时执行 \`${run('mailbox-watch.mjs')} ensure\`，同身份仅一份且幂等；
   正常事件退出前自动创建继任者并写通知 outbox。
   Agent 将 \`${run('mailbox-watch.mjs')} wait --after-sequence <已处理序号>\` 作为受跟踪后台任务；
