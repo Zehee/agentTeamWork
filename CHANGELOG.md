@@ -8,6 +8,18 @@
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-25
+
+### 修复
+
+- `init` 生成的 `AGENTS.md`「监控布防」同步为闭环定义（v0.2.3 只改了 `templates/AGENTS.teamwork.md`，实际接入走 `init` 生成段，新项目拿不到新措辞）；`init` 的下一步提示同步改为「ensure 只拉起常驻 worker，还需在会话里挂受跟踪 wait 才算布防完成」。
+- `ensure` 的 `next` 改为条件化并新增 `pendingNotificationId`：有未确认批次时，`next` 要求先处理并 `ack --notification <id>`、再以**该批次序号**重挂 `wait`（v0.2.3 直接建议 `wait --after-sequence <当前最大序号>`，会跳过这条 pending，导致恢复旧 pending 或 ensure 期间被抢先投递时漏接）；无 pending 时才提示用「你最后已处理的序号」。`sequence` 语义在协议里明确为**当前最大序号，不等于已处理序号**。
+- `wait` presence 改为按 pid 分文件（`<mode>-<agent>.wait-presence.<pid>.json`）：同身份挂两条 `wait` 时互不覆盖，退出只清自己那一份（v0.2.3 会互相覆盖、且任一条退出都会删掉别人的标记，与「空列表说明没在跑」的语义冲突）；写失败时顺手清临时文件。
+
+### 文档
+
+- 协议补 `waitPresences` 的完整字段、按 pid 分文件与「全 stateDir 视图」说明，并把 `alive=false`/空列表的表述从「一定」改为「正常情况下」（时钟回拨、pid 复用、休眠与并发读写可能造成短暂误判）；README 与驾驶舱设计文档的 `status` 字段清单同步。
+
 ## [0.2.3] - 2026-12-25
 
 ### 新增

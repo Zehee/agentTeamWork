@@ -597,26 +597,28 @@ function handoverPathFor(stateDir, mode, agent) {
 const PRESENCE_HEARTBEAT_MS = 5000;
 const PRESENCE_STALE_MS = 15000;
 
-function presencePathFor(stateDir, mode, agent) {
-  return path.join(stateDir, `${mode}-${agent}.wait-presence.json`);
+// 按 pid 分文件：同一身份挂两条 wait 时互不覆盖，退出时也只清自己那一份
+function presencePathFor(stateDir, mode, agent, pid) {
+  return path.join(stateDir, `${mode}-${agent}.wait-presence.${pid}.json`);
 }
 
 async function writePresence(stateDir, mode, agent, afterSequence, startedAt) {
-  const file = presencePathFor(stateDir, mode, agent);
-  const tmp = `${file}.${process.pid}.tmp`;
+  const file = presencePathFor(stateDir, mode, agent, process.pid);
+  const tmp = `${file}.tmp`;
   const payload = { pid: process.pid, agent, mode, startedAt, afterSequence, updatedAt: Date.now() };
   try {
     await fs.mkdir(stateDir, { recursive: true });
-    await fs.writeFile(tmp, `${JSON.stringify(payload)}\n`, 'utf8');
+    await fs.writeFile(tmp, JSON.stringify(payload), 'utf8');
     await fs.rename(tmp, file);
   } catch {
-    // 观测旁路：写不进去也不能影响 wait 本身
+    // 观测旁路：写不进去也不能影响 wait 本身；顺手清掉可能残留的临时文件
+    await fs.rm(tmp, { force: true }).catch(() => {});
   }
 }
 
 function clearPresenceSync(stateDir, mode, agent) {
   try {
-    fsSync.rmSync(presencePathFor(stateDir, mode, agent), { force: true });
+    fsSync.rmSync(presencePathFor(stateDir, mode, agent, process.pid), { force: true });
   } catch {
     // 尽力而为
   }
@@ -631,7 +633,7 @@ async function readWaitPresences(stateDir) {
   }
   const out = [];
   for (const name of names) {
-    if (!name.endsWith('.wait-presence.json')) continue;
+    if (!name.includes('.wait-presence.') || !name.endsWith('.json')) continue;
     let parsed;
     try {
       parsed = JSON.parse(await fs.readFile(path.join(stateDir, name), 'utf8'));
@@ -660,10 +662,18 @@ async function readWaitPresences(stateDir) {
 /* ---------- ensure 防呆提示 ----------
    ensure 只保证常驻 worker 在跑，不会唤醒会话；这里把「还差一条受跟踪 wait」写在返回里，
    避免把 status=started/already_running 误读成「布防已完成」。 */
-function ensureNextHint(sequence) {
+const ENSURE_TAIL = '每次 ack 后必须以最新序号重挂 wait，交报告结束回合前确认该 wait 仍在运行。';
+
+function ensureNextHint(sequence, pendingId) {
+  if (pendingId) {
+    // 有未确认批次：直接按当前序号起 wait 会跳过它（wait 只读大于游标的通知），必须先 ack 再以该批次序号重挂
+    return `ensure 仅启动常驻 worker，不会直接唤醒会话。当前有未确认批次 ${pendingId}：`
+      + `先读取任务并执行 ack --notification ${pendingId}，再以该批次的序号重挂受跟踪的 `
+      + `wait --after-sequence <该批次序号>（游离 node 进程不会唤醒会话）；${ENSURE_TAIL}`;
+  }
   return `ensure 仅启动常驻 worker，不会直接唤醒会话。请确认当前会话已通过宿主后台任务工具启动受跟踪的 `
-    + `wait --after-sequence ${sequence}（游离 node 进程不会唤醒会话）；每次 ack 后必须以最新序号重新挂 wait，`
-    + `交报告结束回合前确认该 wait 仍在运行。`;
+    + `wait --after-sequence <你最后已处理的序号>（status 的 sequence=${sequence} 是当前最大序号，`
+    + `只有 pending 为空且你已处理到该序号时才能直接用；游离 node 进程不会唤醒会话）；${ENSURE_TAIL}`;
 }
 
 
@@ -1074,12 +1084,14 @@ async function main() {
       fail('WATCH_STATE_CORRUPT', `${statePath}: ${error.message}`);
     }
     const baselineSequence = baselineState.sequence ?? 0;
+    const baselinePendingId = baselineState.pendingNotification?.id ?? null;
     const before = await waitForSuccessor(stateDir, mode, agent, statePath);
     if (before.running) {
       const sequence = baselineSequence;
       console.log(JSON.stringify({
         status: 'already_running', pid: before.record.pid, agent, mode, spawned: false,
-        sequence, next: ensureNextHint(sequence),
+        sequence, pendingNotificationId: baselinePendingId,
+        next: ensureNextHint(sequence, baselinePendingId),
       }));
       return 0;
     }
@@ -1095,16 +1107,19 @@ async function main() {
         console.log(JSON.stringify({
           status: mine ? 'started' : 'already_running',
           pid: current.record.pid, agent, mode, spawned: true,
-          sequence, next: ensureNextHint(sequence),
+          sequence, pendingNotificationId: baselinePendingId,
+          next: ensureNextHint(sequence, baselinePendingId),
         }));
         return 0;
       }
       const delivered = await readNotificationAfter(statePath, baselineSequence);
       if (delivered) {
         const sequence = Number.isInteger(delivered.event?.sequence) ? delivered.event.sequence : baselineSequence;
+        const deliveredId = delivered.event.notificationId ?? baselinePendingId;
         console.log(JSON.stringify({
           status: 'delivered', notificationId: delivered.event.notificationId, agent, mode, spawned: true,
-          sequence, next: ensureNextHint(sequence),
+          sequence, pendingNotificationId: deliveredId,
+          next: ensureNextHint(sequence, deliveredId),
         }));
         return 0;
       }

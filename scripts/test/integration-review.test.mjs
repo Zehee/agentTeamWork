@@ -479,6 +479,10 @@ test('init AGENTS：路径统一正斜杠，flat 模式不生成 --machine 假�
   assert.equal(fedAgents.includes('\\'), false, fedAgents);
   assert.match(fedAgents, /--machine alpha/);
   assert.match(fedAgents, /`agentTeamWork\/alpha\/\{task,report\}\//);
+  // F2 防呆：init 生成的段落必须带闭环定义与「交报告前必检」，不能只改 templates/
+  assert.match(fedAgents, /布防 = 常驻 worker/);
+  assert.match(fedAgents, /仅执行 `ensure` 不算布防完成/);
+  assert.match(fedAgents, /结束回合 \/ 交报告前必检/);
 
   const flatRepo = initGitRepo(path.join(root, 'flat'));
   writeJson(path.join(flatRepo, 'teamwork.config.json'), {
@@ -611,6 +615,8 @@ test('文档与模板：task-template 报告路径含机器域并说明 flat 省
   assert.match(agentsTemplate, /任务版本（R\/v）/);
   assert.match(agentsTemplate, /修订字段/);
   assert.match(agentsTemplate, /实际执行的任务版本（R\/v）与执行批次/);
+  assert.match(agentsTemplate, /布防闭环 = 常驻 worker/);
+  assert.match(agentsTemplate, /结束回合 \/ 交报告前必检/);
 
   const readme = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
   const verificationStart = readme.indexOf('<a id="verification"></a>');

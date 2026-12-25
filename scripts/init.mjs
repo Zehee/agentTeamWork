@@ -27,7 +27,7 @@ import { AGENT_ID_RE, MACHINE_ID_RE, hostKey, machineForHost, mailboxScopeDir, s
 import { resolveRoadmapPaths } from './lib/roadmap.mjs';
 
 export const FRAMEWORK_NAME = 'agentTeamWork';
-export const FRAMEWORK_VERSION = '0.2.3';
+export const FRAMEWORK_VERSION = '0.2.4';
 
 const scriptsSrc = path.dirname(fileURLToPath(import.meta.url));
 const frameworkRoot = path.resolve(scriptsSrc, '..');
@@ -284,13 +284,20 @@ function agentsSection(answers, scriptRel, scopeRel, machineId, roadmap) {
   同链非合同协调由原任务完整主名追加 -notice/-noticeN（N≥2），仅主脑在 task/ 发给执行者；
   不得修改、复用或据此放宽验收，冲突以最高 R/v 任务书为准。链终态后 notice 失效；收尾先归档
   task/report，再按序号升序归档 notices。
-- **监控布防**：主脑与执行者首次启动和会话恢复时执行
-  \`${run('mailbox-watch.mjs')} ensure\`，同身份仅一份且幂等；正常事件退出前自动创建继任者并写通知 outbox。
+- **监控布防（闭环）**：布防 = 常驻 worker（\`ensure\`）+ 当前会话受跟踪后台任务 \`wait\`（唤醒通道），
+  两者缺一不可；仅执行 \`ensure\` 不算布防完成，\`wait\` 必须由当前会话的后台任务工具启动
+  （任务列表中可见），游离 node 进程不会唤醒会话。
+  主脑与执行者首次启动和会话恢复时执行 \`${run('mailbox-watch.mjs')} ensure\`，同身份仅一份且幂等；
+  正常事件退出前自动创建继任者并写通知 outbox。
   Agent 将 \`${run('mailbox-watch.mjs')} wait --after-sequence <已处理序号>\` 作为受跟踪后台任务；
   新通知使 wait 输出并退出。收到通知后先 ensure，接住整批并保存计划/TODO，再执行
   \`${run('mailbox-watch.mjs')} ack --notification <id>\`，随后以本次序号重新 wait。
   已确认返回 already_acknowledged；旧批次被取代返回 superseded/supersededBy 且不确认后继，
   读取后继后仍须显式 ack；只有未知/伪造 id 才报 WATCH_ACK_MISMATCH。
+- **结束回合 / 交报告前必检**：在本轮回复结束前，确认会话任务列表里有一条正在运行的
+  \`${run('mailbox-watch.mjs')} wait --after-sequence <最新已处理序号>\`；刚处理完通知时先用本次已 ack 的
+  最大序号重挂新的 wait，不要用旧序号重挂。交完报告而会话内没有 wait 在等时，后续通知只会写进 outbox、
+  不会唤醒会话——而 worker 进程仍然健康，外部健康检查全绿，极易误判为「布防正常」。
 - **各机入场**：每个工作树根执行 \`${run('identity.mjs')} init --agent <花名>\`。
 - **任务书必录**：标题、任务版本（R/v）与修订字段（替代版本、修订原因、执行影响；取消时取消原因）、
   路线坐标、执行者、工作树、基线 SHA、任务分支、先读与事实边界、目标、写入边界、实现约束、验收、
@@ -597,7 +604,7 @@ async function main() {
       const addList = [...new Set(addPaths.map(posix))].join(' ');
       return [
         `提交落地：git add ${addList} && git commit -m "chore: 接入 agentTeamWork 协作框架"`,
-        `主脑布防：node ${scriptsRel}/mailbox-watch.mjs ensure（幂等；事件退出自动继任）`,
+        `主脑布防：node ${scriptsRel}/mailbox-watch.mjs ensure（幂等；事件退出自动继任）——ensure 只拉起常驻 worker，还需在会话里挂受跟踪的 wait 才算布防完成`,
         `各机入场：在每个执行树根运行 node ${scriptsRel}/identity.mjs init --agent <花名>`,
         `他机加入：在另一台机器的本仓克隆上运行 init --coordinator <他机主脑花名>（自动登记新机器段），提交推送名册`,
         `端到端自检：node ${scriptsRel}/test/smoke.mjs`,

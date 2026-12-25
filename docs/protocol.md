@@ -130,8 +130,9 @@
 
 ## 5. 信箱监控（mailbox-watch）
 
-- 主脑与执行者在首次启动和会话恢复时执行 `mailbox-watch.mjs ensure`，**同身份仅一份**。
-  `ensure` 幂等：健康实例返回 `already_running`；缺失或陈旧实例重新布防。
+- 主脑与执行者在首次启动和会话恢复时执行 `mailbox-watch.mjs ensure` 拉起**常驻 worker**，
+  **同身份仅一份**；`ensure` 幂等：健康实例返回 `already_running`；缺失或陈旧实例重新布防。
+  注意 `ensure` 只管 worker，**布防闭环还需要会话内受跟踪的 `wait`**（见下）。
 - watcher 每次扫描分配给当前身份的任务及必要归档，比较「上一份已通知快照」推断新增、
   追加、更新、返工、取消、归档与异常消失；不维护永久 seen 名册。一次退出返回综合变化
   列表和当前任务总表，快照只保留活跃链、活跃 notice 与 pending 批次。`task_appended` 的真实含义是
@@ -157,13 +158,18 @@
   静默跳过新通知；恢复流程应先 `status` 取 `sequence`（或用 `--after-sequence 0`）再重新起 `wait`。
 - `wait` 必须作为**宿主 Agent 会话的受跟踪后台任务**运行：游离/脱管的 node 进程即使收到通知
   退出也不会唤醒会话。自检：确认 `wait` 由当前会话的后台任务工具启动、且在任务列表中可见。
-- `status` 的 `waitPresences` 数组列出本机落了 presence 的 `wait` 进程（`pid / afterSequence / ageMs / alive`）：
-  **只反映本机存在该进程，无法证明它挂在哪个宿主会话下**；`alive=false` 或空列表则一定说明 `wait`
-  没在跑或已退出未重挂。presence 是旁路观测文件（`<mode>-<agent>.wait-presence.json`），不参与锁仲裁；
-  进程被杀留下的陈旧文件按心跳超时（15s）判 stale。
-- `ensure` 的成功返回（`started` / `already_running` / `delivered`）附带当前 `sequence` 与 `next` 提示：
-  `ensure` 只保证常驻 worker 在跑，**不会唤醒会话**；`next` 明确要求确认会话内有受跟踪的
-  `wait --after-sequence <sequence>`，并在每次 ack 后以最新序号重挂、交报告结束回合前确认其仍在运行。
+- `status` 的 `waitPresences` 数组列出**本 stateDir 内**落了 presence 的 `wait` 进程
+  （`pid / mode / agent / afterSequence / startedAt / ageMs / alive`）：**只反映本机存在该进程，
+  无法证明它挂在哪个宿主会话下**；正常情况下 `alive=false` 或空列表说明 `wait` 没在跑或已退出未重挂，
+  但这不是绝对保证——时钟回拨、pid 复用、机器休眠与并发读写都可能造成短暂误判，只作排障线索。
+  presence 是旁路观测文件（`<mode>-<agent>.wait-presence.<pid>.json`，按 pid 分文件：同身份挂两条
+  `wait` 时互不覆盖，退出只清自己那一份），不参与锁仲裁；进程被杀留下的陈旧文件按心跳超时（15s）判 stale。
+- `ensure` 的成功返回（`started` / `already_running` / `delivered`）附带 `sequence`（**当前最大序号，
+  不等于「已处理序号」**）、`pendingNotificationId`（当前未确认批次 id，无则 `null`）与条件化的 `next`：
+  `ensure` 只保证常驻 worker 在跑，**不会唤醒会话**；有未确认批次时 `next` 要求先处理并
+  `ack --notification <id>`、再以**该批次序号**重挂受跟踪 `wait`（直接按当前最大序号起 `wait` 会跳过
+  这条 pending）；无 pending 时才提示用「你最后已处理的序号」起 `wait`。两种情况都要求每次 ack 后
+  以最新序号重挂、交报告结束回合前确认其仍在运行。
 - `wait` 可能以非零退出并把 `watch_error=...` 写到 **stderr**（如 `WATCH_WORKER_DEAD`、
   `WATCH_STATE_CORRUPT`）；收到 `stop` 时以 exit 0 输出 `{"status":"stopped"}`。两者都不是通知：
   消费者必须先检查退出码与 stdout 是否为通知格式再处理。

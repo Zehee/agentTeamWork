@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/badge/license-MIT-6366F1.svg?style=flat)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%E2%89%A518-22D3EE.svg?style=flat&logo=nodedotjs&logoColor=white)](#quick-start)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-FBBF24.svg?style=flat)](#features)
-[![Tests](https://img.shields.io/badge/tests-328%20passed-22C55E.svg?style=flat)](#verification)
+[![Tests](https://img.shields.io/badge/tests-331%20passed-22C55E.svg?style=flat)](#verification)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-8E9BD0.svg?style=flat)](#)
 [![Tag](https://img.shields.io/github/v/tag/Zehee/agentTeamWork?label=tag&color=6366F1&style=flat)](https://github.com/Zehee/agentTeamWork/tags)
 
@@ -45,7 +45,7 @@ agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报
 
 **适合你，如果：** 你有多个 Agent 会话、多台机器要并行改同一个仓库；你要每一次派单、每一份报告、每一条命令证据都留在 Git 里可审计；你不接受「Agent 说它做完了」这种自述。
 
-> 从一个真实电商中台项目的多 Agent 协作实践中提炼而来。全部机制经 **328 项端到端测试**实测：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次、同名工作树，预期全部被显式拒绝。
+> 从一个真实电商中台项目的多 Agent 协作实践中提炼而来。全部机制经 **331 项端到端测试**实测：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次、同名工作树，预期全部被显式拒绝。
 
 <a id="features"></a>
 
@@ -70,7 +70,7 @@ agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报
 </tr>
 <tr>
 <td>⚙️ <b>零依赖开箱即用</b><br>仅 Node ≥ 18 内置模块 + git；<code>init</code> 一条命令接入目标仓库，框架整体随仓分发、仓内自洽。</td>
-<td>🧪 <b>测试即契约</b><br>328 项端到端测试：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次，预期全部显式拒绝。</td>
+<td>🧪 <b>测试即契约</b><br>331 项端到端测试：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次，预期全部显式拒绝。</td>
 </tr>
 </table>
 
@@ -84,7 +84,7 @@ agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报
 
 1. **主脑拆解** —— 把大任务写成任务书（含验收标准与路线坐标），投入本机信箱 `task/`。
 2. **watcher 综合投递** —— 快照差分识别新增、追加、更新、取消与协调通知，通知写入有界 outbox；`wait` 作为受跟踪后台任务，在新通知落盘时输出并退出。
-3. **执行者接收调度** —— `ensure` 确认布防，被 `wait` 唤醒后接住整批并 `ack`，再以本次序号重新 `wait`；旧 id 幂等返回已确认或已被取代，不会误 ack 新通知。
+3. **执行者接收调度** —— `ensure` 拉起常驻 worker（布防还需会话内受跟踪的 `wait`），被 `wait` 唤醒后接住整批并 `ack`，再以本次序号重新 `wait`；旧 id 幂等返回已确认或已被取代，不会误 ack 新通知。
 4. **执行者实施** —— 在自己的固定工作树上干活，交回报告 + **真实命令证据**（不以自述代替证据）。
 5. **主脑复审合入** —— 看实际差异复审；通过则在 gate-lock 互斥保护下换基、合入、推送。
 6. **进度随时可查** —— `chain-status` 从信箱文件推导全局任务链；异常显式红。
@@ -285,13 +285,13 @@ node scripts/gate-lock.mjs status               # 只读查看脱敏后的锁记
 |---|---|---|
 | `smoke.mjs` | 250 | 身份 / 监控 / 锁 / 换基 / 链状态 / init / roadmap / fail-closed |
 | `lifecycle.test.mjs` | 17 | 版本更新 / notice 生命周期 / 取消 / 归档 / 快照 / ack / 自动继任 / 异步收信 |
-| `watcher-review.test.mjs` | 40 | 通知可见性 / notice 序号 / ack 幂等与竞态 / 多异常 / 扫描竞态 / stop / outbox 清理 |
+| `watcher-review.test.mjs` | 43 | 通知可见性 / notice 序号 / ack 幂等与竞态 / 多异常 / 扫描竞态 / stop / outbox 清理 |
 | `integration-review.test.mjs` | 21 | roadmap / init / chain / 换基 / 配置 / 文档集成回归 / 发布一致性 |
 
 ```bash
 node scripts/test/smoke.mjs              # 250 例端到端冒烟
 node --test scripts/test/lifecycle.test.mjs        # 17 例生命周期
-node --test scripts/test/watcher-review.test.mjs   # 40 例 watcher 审查回归
+node --test scripts/test/watcher-review.test.mjs   # 43 例 watcher 审查回归
 node --test scripts/test/integration-review.test.mjs   # 21 例集成审查回归
 ```
 
