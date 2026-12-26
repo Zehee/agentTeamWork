@@ -20,7 +20,7 @@
 ### 边界
 
 - **阶段 1 只写不读**：`ensure` / `wait` / worker 的决策仍只读 `at`（新旧格式行为一致），`state` 仅供 `status` 与驾驶舱展示；写失败 best-effort 且静默，不阻断换代。阶段 2（读者按 `state` 决策、`wait` 运行期顺延、四个警告码）见 `docs/watch-handover-design.md`，尚未实现。
-- 新归一化读函数**仅 `status` 分支调用**（有源码守卫固化：逐区间断言 `waitForSuccessor` / `wait` / `stop` / `ensure` / worker 都不调用它，旧读函数体未被改动，且全仓无阶段 2 的警告码与决策纯函数痕迹）；决策路径继续使用旧 `readHandoverMarker`。
+- 新归一化读函数**仅 `status` 分支调用**（有源码守卫固化：逐区间断言 `waitForSuccessor` / `wait` / `stop` / `ensure` / worker 都不调用它，旧读函数体未被改动，写方只有「定义 + worker 换代」两处，且 `mailbox-watch.mjs` 内无阶段 2 的警告码与决策纯函数痕迹）；决策路径继续使用旧 `readHandoverMarker`。
 
 ### 文档与测试
 

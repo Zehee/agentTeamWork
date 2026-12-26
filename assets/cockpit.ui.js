@@ -453,7 +453,7 @@
         var ho = ws[w] && ws[w].handover;
         var showHo = !!ho && !ws[w].running && !ws[w].stopRequested;
         if (showHo && ho.state === 'handing-over') {
-          // 超过换代超时（阶段 1/2 = 5000ms）仍未落锁：标为「超时未落锁」，避免长期显示「换代中」
+          // 阈值与 mailbox-watch 的 HANDOVER_FRESH_MS 一致（阶段 1/2 = 5000ms）；调整超时时需同步改这里
           if (typeof ho.ageMs === 'number' && ho.ageMs > 5000) stalled++;
           else handing++;
         }

@@ -251,7 +251,8 @@
    空时写“无协议级异常”，并注明这不等于一切正常。
    **本地运行态不判红**：watcher `running:false` / `stopRequested`、工作树 `missing` / `conflictsMain`
    在本机运行态区以中性/警示样式展示；`file_rewritten` 另列“面板侧观察”。
-   v0.3.0 起 watcher 的 `handover.state = failed`（上次换代失败）同样**只展示不判红**；展示优先级为
+   v0.3.0 起 watcher 的 `handover.state = failed`（上次换代失败）同样**只展示不判红**；`handover.state = handing-over`
+   且 `ageMs` 超过换代超时（阶段 1/2 = 5000ms）时展示为「换代超时未落锁」；展示优先级为
    `stop` 文件 > 锁 running > `handover`（锁在跑时不显示“换代中”）。
 3. **任务链矩阵 + 版本轨**：可展开任务书 / 报告路径；正文经 §7.4 白名单文件端点按需加载
    （按快照条目的 `root` + `rootRelPath` 请求）。

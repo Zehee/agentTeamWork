@@ -1273,6 +1273,7 @@ test('写方原子性守卫：先写 .tmp 再 renameWithRetry，失败清理 .tm
   assert.ok(body.includes('await fs.rm(tmp'), '失败必须清理临时文件');
   assert.ok(body.includes("state: 'handing-over'"), '阶段 1 只写 handing-over');
   assert.equal(body.includes("'failed'"), false, '阶段 1 写方不得写 failed');
+  assert.equal(src.split('writeHandoverMarker(').length - 1, 2, '写方只能有「定义 + worker 换代」两处');
 });
 
 test('交接标记写失败不阻断（best-effort，阶段 1 静默无告警）', async (t) => {
@@ -1414,9 +1415,14 @@ test('status 输出 handover / handoverCorrupt（v2 / legacy / failed / 损坏 /
   fs.writeFileSync(file, JSON.stringify({
     v: 2, state: 'failed', at: now - 9000, pid: 7, reason: 'handover-timeout', failedAt: now,
   }));
-  json = JSON.parse(status().stdout);
+  raw = status();
+  assertQuiet(raw);
+  json = JSON.parse(raw.stdout);
   assert.equal(json.handover.state, 'failed');
   assert.equal(json.handover.reason, 'handover-timeout');
+  assert.equal(json.handover.failedAt, now);
+  assert.equal(json.handover.legacy, false);
+  assert.equal(json.handoverCorrupt, false);
 
   fs.writeFileSync(file, '{half');
   raw = status();

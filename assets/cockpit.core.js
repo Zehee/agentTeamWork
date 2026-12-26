@@ -1107,8 +1107,9 @@
         machine: 'm1',
         mailboxRoot: mailboxRoot,
         stateDir: stateDir,
-        // 演示样例：step%4===3 时未运行且标记超时未落锁；step%4===2 时上次换代失败；step%5===4 时标记损坏
-        running: step % 4 !== 3,
+        // 演示样例：step%4===3 时未运行且标记超时未落锁；step%4===2 时未运行且上次换代失败；
+        // step%5===4 且 step%4===0 时标记损坏（此时 handover 必须为 null，与 status 契约一致）
+        running: step % 4 !== 3 && step % 4 !== 2,
         pid: 12003,
         stopRequested: false,
         sequence: step >= 9 ? 19 : 18,
@@ -1129,7 +1130,7 @@
           failedAt: now - 15000,
           legacy: false
         } : null),
-        handoverCorrupt: step % 5 === 4
+        handoverCorrupt: step % 5 === 4 && step % 4 === 0
       }
     ];
   }
