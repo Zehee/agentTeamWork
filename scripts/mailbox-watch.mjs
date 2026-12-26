@@ -859,8 +859,8 @@ export async function readHandoverState(stateDir, mode, agent) {
     failedAt: Number.isInteger(parsed.failedAt) ? parsed.failedAt : null,
     ageMs: Math.max(0, Date.now() - at),
   };
-  // 旧格式（无 v）：只认 at，归一化为 legacy；state / reason / failedAt 一律忽略
-  if (parsed.v === undefined) return { kind: 'legacy', ...base };
+  // 旧格式（无 v）：只认 at，归一化为 legacy；state / reason / failedAt 一律忽略（只保留 pid）
+  if (parsed.v === undefined) return { kind: 'legacy', ...base, reason: null, failedAt: null };
   if (parsed.v !== 2) return { ...HANDOVER_CORRUPT };
   if (parsed.state === 'handing-over' || parsed.state === 'failed') return { kind: parsed.state, ...base };
   return { ...HANDOVER_CORRUPT };

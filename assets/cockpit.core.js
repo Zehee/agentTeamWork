@@ -1107,14 +1107,29 @@
         machine: 'm1',
         mailboxRoot: mailboxRoot,
         stateDir: stateDir,
-        running: true,
+        // 演示样例：step%4===3 时未运行且标记超时未落锁；step%4===2 时上次换代失败；step%5===4 时标记损坏
+        running: step % 4 !== 3,
         pid: 12003,
         stopRequested: false,
         sequence: step >= 9 ? 19 : 18,
         activeChains: 3,
         pending: null,
-        handover: null,
-        handoverCorrupt: false
+        handover: step % 4 === 3 ? {
+          state: 'handing-over',
+          at: now - 9000,
+          ageMs: 9000,
+          reason: null,
+          failedAt: null,
+          legacy: false
+        } : (step % 4 === 2 ? {
+          state: 'failed',
+          at: now - 20000,
+          ageMs: 20000,
+          reason: 'handover-timeout',
+          failedAt: now - 15000,
+          legacy: false
+        } : null),
+        handoverCorrupt: step % 5 === 4
       }
     ];
   }

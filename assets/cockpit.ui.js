@@ -444,14 +444,20 @@
       var running = 0;
       var pending = 0;
       var handing = 0;
+      var stalled = 0;
       var failed = 0;
       for (var w = 0; w < ws.length; w++) {
         if (ws[w] && ws[w].running) running++;
         if (ws[w] && ws[w].pending) pending++;
-        // 换代标记只作展示：锁 running 时以 running 为准（展示优先级 stop > running > handover）
+        // 换代标记只作展示：展示优先级 stop 文件 > 锁 running > handover
         var ho = ws[w] && ws[w].handover;
-        if (ho && !ws[w].running && ho.state === 'handing-over') handing++;
-        if (ho && !ws[w].running && ho.state === 'failed') failed++;
+        var showHo = !!ho && !ws[w].running && !ws[w].stopRequested;
+        if (showHo && ho.state === 'handing-over') {
+          // 超过换代超时（阶段 1/2 = 5000ms）仍未落锁：标为「超时未落锁」，避免长期显示「换代中」
+          if (typeof ho.ageMs === 'number' && ho.ageMs > 5000) stalled++;
+          else handing++;
+        }
+        if (showHo && ho.state === 'failed') failed++;
       }
       dom.watchersBar.appendChild(ce('span', 'barsep'));
       var wl = ce('span', 'srccap');
@@ -460,9 +466,10 @@
       wl.appendChild(ce('span', '', 'watcher ' + running + '/' + ws.length + ' 运行'
         + (pending ? ' · 待接住 ' + pending : '')
         + (handing ? ' · 换代中 ' + handing : '')
+        + (stalled ? ' · 换代超时未落锁 ' + stalled : '')
         + (failed ? ' · 上次换代失败 ' + failed : '')));
       wl.title = '每身份 watcher 的只读快照（running / stopRequested / sequence / pending / handover）；'
-        + '换代失败只展示不判红';
+        + '换代标记仅在未运行且无 stop 请求时展示；换代失败只展示不判红';
       dom.watchersBar.appendChild(wl);
     }
   }

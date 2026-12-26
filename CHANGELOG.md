@@ -8,27 +8,24 @@
 
 ## [Unreleased]
 
-### 文档
-
-- 新增 `docs/watch-handover-design.md`：换代交接状态机实现契约（handover state）。把「换代进行中 / 换代失败」从锁 + 标记 + 状态文件的迹象推断升级为标记里的显式状态（复用现有 `<mode>-<agent>.handover`，只加 `v` / `state` / `reason` / `failedAt`），锁语义与投递语义不变。经四轮独立审查收敛（v1 的独立 `.phase` 四态文件 + `generation` 假 CAS 被判定过度设计并废弃；v2–v5 逐轮收敛契约精度）。分三阶段落地：0.3.0 只增字段不改决策、0.3.1 读者按状态决策（含 `wait` 运行期顺延）、阶段 3 默认不做。
-
 ## [0.3.0] - 2026-12-26
 
 ### 新增
 
-- 交接标记写 **v2 格式**（`{v:2, state:'handing-over', at, pid, reason:null, failedAt:null}`，tmp + rename 原子替换，`rename` 对 `EPERM` / `EBUSY` / `EACCES` 短退避重试）；v0.2.x 写者的 `{pid, at}` 被新读者归一化为「旧格式」。
-- `status` 新增两个**只读**字段：`handover`（`{state, at, ageMs, reason, failedAt, legacy}`，无标记或损坏时为 `null`）与 `handoverCorrupt`；读取对半写做短重试（旧写者用非原子 `writeFile`），**不写 stderr**。
-- 驾驶舱投影 `handover` / `handoverCorrupt`，`watcher_changed` 事件纳入 `handover.state` 变化，状态条显示「换代中 / 上次换代失败」（只展示不判红；展示优先级 `stop` 文件 > 锁 running > `handover`）。只增可选字段，`snapshotSchemaVersion` 不升版。
+- 新增 `docs/watch-handover-design.md`：换代交接状态机实现契约（handover state）。把「换代进行中 / 换代失败」从锁 + 标记 + 状态文件的迹象推断升级为标记里的显式状态（复用现有 `<mode>-<agent>.handover`，只加 `v` / `state` / `reason` / `failedAt`），锁语义与投递语义不变。经四轮独立审查收敛（v1 的独立 `.phase` 四态文件 + `generation` 假 CAS 被判定过度设计并废弃；v2–v5 逐轮收敛契约精度）。分三阶段落地：0.3.0 只增字段不改决策、0.3.1 读者按状态决策（含 `wait` 运行期顺延）、阶段 3 默认不做。
+- 交接标记写 **v2 格式**（`{v:2, state:'handing-over', at, pid, reason:null, failedAt:null}`，tmp + rename 原子替换，`rename` 对 `EPERM` / `EBUSY` / `EACCES` 短退避重试）；v0.2.x 写者的 `{pid, at}` 被新读者归一化为「旧格式」（**忽略其 `state` / `reason` / `failedAt`，只保留 `pid`**）。
+- `status` 新增两个**只读**字段：`handover`（`{state, at, ageMs, reason, failedAt, legacy}`，无标记或损坏时为 `null`）与 `handoverCorrupt`；读取对半写做短重试（旧写者用非原子 `writeFile`）、读取错误（如标记路径被建成目录）按损坏处理且**不崩溃**，**不写 stderr**。
+- 驾驶舱投影 `handover` / `handoverCorrupt`，`watcher_changed` 事件纳入 `handover.state` 变化，状态条显示「换代中 / 换代超时未落锁 / 上次换代失败」（只展示不判红；展示优先级 `stop` 文件 > 锁 running > `handover`，即未运行且无 stop 请求时才展示）。只增可选字段，`snapshotSchemaVersion` 不升版。
 
 ### 边界
 
 - **阶段 1 只写不读**：`ensure` / `wait` / worker 的决策仍只读 `at`（新旧格式行为一致），`state` 仅供 `status` 与驾驶舱展示；写失败 best-effort 且静默，不阻断换代。阶段 2（读者按 `state` 决策、`wait` 运行期顺延、四个警告码）见 `docs/watch-handover-design.md`，尚未实现。
-- 新归一化读函数**仅 `status` 分支调用**（有源码守卫固化）；决策路径继续使用旧 `readHandoverMarker`。
+- 新归一化读函数**仅 `status` 分支调用**（有源码守卫固化：逐区间断言 `waitForSuccessor` / `wait` / `stop` / `ensure` / worker 都不调用它，旧读函数体未被改动，且全仓无阶段 2 的警告码与决策纯函数痕迹）；决策路径继续使用旧 `readHandoverMarker`。
 
 ### 文档与测试
 
 - 协议 §5 补标记 v2 格式、`status` 新字段与阶段 1 边界；`docs/cockpit-design.md` 同步 status 字段表、`watcher_changed` 触发字段、本地运行态不判红与 schema 版本结论。
-- watcher 审查回归 51 → 58 例：写方 v2 字段与原子性、写失败 best-effort、读侧归一化矩阵（none / legacy / handing-over / failed / corrupt / 可选字段容忍）、半写重试、`status` 输出映射且不写 stderr、函数边界源码守卫、v2 标记下决策不变（仍等满 `at` 新鲜期）。
+- watcher 审查回归 51 → 60 例：写方 v2 字段与原子性（含 `.tmp` + `renameWithRetry` 源码守卫）、写失败 best-effort、读侧归一化矩阵（none / legacy / handing-over / failed / corrupt / 可选字段容忍 / `at` 边界 / 库级读取错误）、半写重试、`status` 输出映射（含 `failed` 与目录读取错误，且不写 stderr）、阶段 1 验收（`pending` 不受影响、运行中原样输出、`stop` 后无残留标记）、函数边界守卫、v2 标记下决策不变（仍等满 `at` 新鲜期、不写 `failed`、不发警告）。
 
 ## [0.2.6] - 2026-12-25
 
