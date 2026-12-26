@@ -770,6 +770,9 @@ export async function ensureReport(statePath, baselineState, delivered = null) {
 /** 换代交接标记的新鲜期：标记在场且未过期 = 换代进行中，ensure/wait 等满这段窗口再决定是否拉起。 */
 const HANDOVER_FRESH_MS = 5000;
 
+/** 换代等待超时（阶段 1/2 必须 = HANDOVER_FRESH_MS：旧读者只认 `at` 且只等 5s）。 */
+export const HANDOVER_TIMEOUT_MS = HANDOVER_FRESH_MS;
+
 /** Windows 上 rename 覆盖可能因目标被占用（杀毒 / 索引 / 并发读者）瞬态失败：短退避重试。 */
 async function renameWithRetry(from, to, attempts = 5) {
   for (let attempt = 1; ; attempt += 1) {
@@ -783,23 +786,10 @@ async function renameWithRetry(from, to, attempts = 5) {
   }
 }
 
-/** 换代交接标记：旧 worker 拉起继任者前写入，继任者落锁即清除；供 ensure/wait 识别交接空窗。 */
-function readHandoverMarker(stateDir, mode, agent) {
-  try {
-    const parsed = JSON.parse(fsSync.readFileSync(handoverPathFor(stateDir, mode, agent), 'utf8'));
-    const at = parsed?.at;
-    // 未来时间戳（时钟回拨或异常）不视为新鲜，避免 ensure/wait 每次白等宽限窗口
-    if (!Number.isInteger(at) || at > Date.now() + 2000) return null;
-    return at;
-  } catch {
-    return null;
-  }
-}
-
 /**
- * 写换代交接标记（v2 格式，原子替换）。
- * 阶段 1（0.3.0）：只写 handing-over；全程 best-effort 且**静默**——写失败不阻断换代、不发告警。
- * 决策路径（ensure / wait / worker）仍只读 `at`（readHandoverMarker），不消费 state。
+ * 写换代交接标记（v2 格式，原子替换）——转移 #1：worker 换代前写 `handing-over`。
+ * 全程 best-effort：写失败不阻断换代；阶段 1 静默，阶段 2 起由 `writeHandoverFailed` 之外的路径
+ * 各自发警告（`WATCH_HANDOVER_WRITE_FAILED` 只在写 `failed` 失败时发，见设计稿 §1）。
  */
 export async function writeHandoverMarker(stateDir, mode, agent) {
   const file = handoverPathFor(stateDir, mode, agent);
@@ -820,10 +810,11 @@ const HANDOVER_NONE = { kind: 'none', at: null, pid: null, reason: null, failedA
 const HANDOVER_CORRUPT = { kind: 'corrupt', at: null, pid: null, reason: null, failedAt: null, ageMs: null };
 
 /**
- * 读换代标记并归一化——**仅 `status` 分支调用**（决策路径继续用 readHandoverMarker，只读 `at`）。
+ * 读换代标记并归一化——`status` 与决策路径（`awaitSuccessor` / `wait` 运行期）共用。
  * 返回 `{ kind: 'none' | 'legacy' | 'handing-over' | 'failed' | 'corrupt', at, pid, reason, failedAt, ageMs }`。
- * 半写重试：解析失败时短重试（旧写者用非原子 writeFile，可能读到半截 JSON）；ENOENT 不重试。
- * 不写 stderr、不发告警（status 保持纯只读 + 纯 JSON）。
+ * 半写重试：解析失败时短重试（旧写者用非原子 writeFile，可能读到半截 JSON）；ENOENT 不重试；
+ * 读取错误（如标记路径被建成目录）按 `corrupt` 处理，绝不抛（status 不得崩溃）。
+ * 本身不写 stderr、不发告警（警告由决策层按 §3.4 发）。
  */
 export async function readHandoverState(stateDir, mode, agent) {
   const file = handoverPathFor(stateDir, mode, agent);
@@ -944,27 +935,201 @@ async function readWorkerLockWithRetry(stateDir, mode, agent) {
 
 /**
  * 换代空窗：旧 worker 释放锁后、继任者落锁前会有约 0.2–1s 无锁窗口。
- * 有换代迹象（新鲜交接标记 / 锁文件 / 状态文件存在）时短轮询等继任者，避免 ensure/wait 另起
- * 候选 watcher；冷启动（无标记、无锁、无状态）不轮询，直接返回。
+ * 阶段 2 起由 `awaitSuccessor` 按标记 `state` 决策（见设计稿 §3.1）；旧的「迹象推断 + 固定轮询」
+ * 实现（waitForSuccessor）已移除。
  */
-async function waitForSuccessor(stateDir, mode, agent, statePath) {
-  let lock = await readWorkerLockWithRetry(stateDir, mode, agent);
-  if (lock.running) return lock;
-  const markerAt = readHandoverMarker(stateDir, mode, agent);
-  const handover = markerAt !== null && Date.now() - markerAt < HANDOVER_FRESH_MS;
-  if (!handover && lock.record === null && !fsSync.existsSync(statePath)) return lock;
-  // 标记在场 = 换代进行中：等满「标记剩余新鲜期」（继任者落锁即清标记，等待随即结束），
-  // 不再用另一套固定轮询上限——两套窗口不一致时，继任者启动稍慢就会让 ensure 另起第二条链。
-  // 标记时间戳允许最多超前 2s（时钟回拨容忍），截止时间按「从现在起最多一个新鲜期」封顶，
-  // 避免超前标记把等待拉长到 7 秒
-  const deadline = handover
-    ? Math.min(markerAt + HANDOVER_FRESH_MS, Date.now() + HANDOVER_FRESH_MS)
-    : Date.now() + 1000;
-  while (!lock.running && Date.now() < deadline) {
-    await sleep(100);
-    lock = await readWorkerLockWithRetry(stateDir, mode, agent);
+
+/* ---------- 换代决策（阶段 2：纯函数 + 警告） ---------- */
+
+const emittedWarnings = new Set();
+
+/** 换代相关警告：一律 stderr、进程内按 (code, detail) 去重（摘要变化可再打）。 */
+function warnOnce(code, detail) {
+  const key = `${code}|${detail}`;
+  if (emittedWarnings.has(key)) return;
+  emittedWarnings.add(key);
+  console.error(`watch_warning=${code}:${detail}`);
+}
+
+function emitWarnings(warnings) {
+  for (const item of warnings ?? []) warnOnce(item.code, item.detail);
+}
+
+/** 把 readWorkerLockWithRetry 的结果映射成决策入参（损坏由调用方 fail-closed，不进纯函数）。 */
+function lockView(lock) {
+  if (!lock || lock.record === null || lock.record === undefined) return { kind: 'none', pid: null };
+  return { kind: lock.running ? 'running' : 'stale', pid: lock.record.pid ?? null };
+}
+
+/**
+ * 启动路径决策（设计稿 §3.1）。纯函数：入参由调用方采集，输出动作与警告，不做 IO。
+ * 优先级：stop > 锁 running > 锁损坏（fail-closed）> 标记 state > 冷启动迹象。
+ * 返回 `{ action, code?, warnings, writeMarker, waitMs, deadline, branch }`；
+ * `action` ∈ already_running / wait / takeover / fail / exit / noop；
+ * `branch` ∈ 4a（v2 handing-over）/ 4b（legacy 新鲜）/ 7（现有迹象）；`deadline` 供调用方固定分支。
+ */
+export function decideHandoverStart({
+  caller = 'ensure', stopRequested = false, stateExists = false,
+  lock = { kind: 'none', pid: null }, marker = { kind: 'none', at: null },
+  now = Date.now(), timeoutMs = HANDOVER_TIMEOUT_MS,
+} = {}) {
+  const base = {
+    action: 'noop', code: undefined, warnings: [], writeMarker: null,
+    waitMs: null, deadline: null, branch: null,
+  };
+  if (stopRequested) return { ...base, action: 'exit' };
+  if (lock.kind === 'corrupt') return { ...base, action: 'fail', code: 'WATCH_LOCK_CORRUPT' };
+  if (lock.kind === 'running') return { ...base, action: 'already_running' };
+  const legacyFresh = marker.kind === 'legacy' && Number.isInteger(marker.at) && now - marker.at < timeoutMs;
+  if (marker.kind === 'handing-over' || legacyFresh) {
+    // 4a 不看新鲜度（过期由 deadline 落入过去触发超时）；4b 只在新鲜期内进入等待
+    const deadline = Math.min(marker.at + timeoutMs, now + timeoutMs);
+    return {
+      ...base, action: 'wait', branch: marker.kind === 'handing-over' ? '4a' : '4b',
+      deadline, waitMs: Math.max(0, deadline - now),
+    };
   }
-  return lock;
+  if (marker.kind === 'failed') return { ...base, action: 'takeover' };
+  const warnings = [];
+  if (lock.kind === 'stale' && (marker.kind === 'none' || marker.kind === 'corrupt')) {
+    warnings.push({ code: 'WATCH_WORKER_VANISHED', detail: `worker 已退出且无换代标记 pid=${lock.pid ?? 'null'}` });
+    if (marker.kind === 'corrupt') warnings.push({ code: 'WATCH_HANDOVER_CORRUPT', detail: '交接标记不可用' });
+    return { ...base, action: 'takeover', warnings };
+  }
+  // 7a（legacy 过期）/ 7b（corrupt）/ 7c（无标记）：现有迹象逻辑——状态文件存在则约 1s 轮询
+  if (marker.kind === 'corrupt') warnings.push({ code: 'WATCH_HANDOVER_CORRUPT', detail: '交接标记不可用' });
+  if (stateExists) return { ...base, action: 'wait', branch: '7', deadline: now + 1000, waitMs: 1000, warnings };
+  return { ...base, action: 'takeover', warnings };
+}
+
+/**
+ * `wait` 运行期决策（设计稿 §3.2）。纯函数。
+ * `extension` 由调用方在首次命中顺延时写入、失效时清空；顺延上界是**入口算出的 deadline**（不随 now 重算）。
+ * `action` ∈ running / extend / hold / reset / exit / fail / noop。
+ */
+export function decideWaitRuntime({
+  lock = { kind: 'none', pid: null }, marker = { kind: 'none', at: null },
+  now = Date.now(), timeoutMs = HANDOVER_TIMEOUT_MS,
+  wait = { sawRunning: false, missingSince: null, startedAt: now, extension: null },
+} = {}) {
+  const base = { action: 'noop', code: undefined, warnings: [], writeMarker: null, extension: undefined };
+  if (lock.kind === 'corrupt') return { ...base, action: 'fail', code: 'WATCH_LOCK_CORRUPT' };
+  if (lock.kind === 'running') return { ...base, action: 'running' };
+  const deadReason = 'watcher 已退出且未产生新通知；请检查状态与锁';
+  if (!wait.sawRunning) {
+    // 从未见过 running：沿用 5s 启动预算
+    if (now - wait.startedAt > 5000) {
+      return { ...base, action: 'exit', code: 'WATCH_WORKER_DEAD', reason: 'watcher 未能完成启动；请检查状态与锁' };
+    }
+    return base;
+  }
+  const extension = wait.extension ?? null;
+  if (extension !== null) {
+    // 顺延进行中：只有「标记被删 / 变 failed / 变 corrupt / at 变化」才失效；
+    // 同一枚 legacy 自然越过新鲜期不算变更，继续按入口 deadline 到期
+    const markerChanged = marker.kind === 'none' || marker.kind === 'corrupt' || marker.kind === 'failed'
+      || (Number.isInteger(marker.at) && marker.at !== extension.at);
+    if (markerChanged) return { ...base, action: 'reset' };
+    if (now < extension.deadline) return { ...base, action: 'hold' };
+    if (extension.kind === 'handing-over') {
+      return {
+        ...base, action: 'exit', code: 'WATCH_WORKER_DEAD', reason: deadReason, writeMarker: 'failed',
+        warnings: [{ code: 'WATCH_HANDOVER_TIMEOUT', detail: `换代等待超过 ${timeoutMs}ms 仍未落锁` }],
+      };
+    }
+    // legacy 到期：静默退出（保持 v0.2.6 行为，不写 failed、不告警）
+    return { ...base, action: 'exit', code: 'WATCH_WORKER_DEAD', reason: deadReason };
+  }
+  // 无 extension：首次命中顺延？否则回到既有 2s 判据
+  const legacyFresh = marker.kind === 'legacy' && Number.isInteger(marker.at) && now - marker.at < timeoutMs;
+  if (marker.kind === 'handing-over' || legacyFresh) {
+    const deadline = Math.min(marker.at + timeoutMs, now + timeoutMs);
+    return {
+      ...base, action: 'extend',
+      extension: { kind: marker.kind === 'handing-over' ? 'handing-over' : 'legacy', at: marker.at, deadline },
+    };
+  }
+  if (wait.missingSince !== null && now - wait.missingSince > 2000) {
+    return { ...base, action: 'exit', code: 'WATCH_WORKER_DEAD', reason: deadReason };
+  }
+  return base;
+}
+
+/**
+ * 写 `failed`（转移 #3）：写前查锁（不 running）+ 前态归一化为 handing-over（含 legacy）；
+ * 前态不符即放弃（幂等，不告警）；写失败只发 `WATCH_HANDOVER_WRITE_FAILED`，不阻断接管。
+ * `at` 沿用原值（换代开始锚点），`failedAt` 记判定时刻。
+ */
+export async function writeHandoverFailed(stateDir, mode, agent, hooks = {}) {
+  const file = handoverPathFor(stateDir, mode, agent);
+  const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    const lock = await readWorkerLockWithRetry(stateDir, mode, agent);
+    if (lock.running) return false;
+    const current = await readHandoverState(stateDir, mode, agent);
+    if (current.kind !== 'handing-over' && current.kind !== 'legacy') return false;
+    await fs.mkdir(stateDir, { recursive: true });
+    await fs.writeFile(tmp, `${JSON.stringify({
+      v: 2, state: 'failed', at: current.at, pid: current.pid,
+      reason: 'handover-timeout', failedAt: Date.now(),
+    })}\n`, 'utf8');
+    hooks.beforeRename?.(); // 测试故障注入点（生产零传入 = 零行为差异）
+    await renameWithRetry(tmp, file);
+    return true;
+  } catch (error) {
+    warnOnce('WATCH_HANDOVER_WRITE_FAILED', String(error?.message ?? error));
+    await fs.rm(tmp, { force: true }).catch(() => {});
+    return false;
+  }
+}
+
+/**
+ * 启动路径的换代等待（阶段 2）：入口判定一次并固定分支到 deadline；
+ * 等待循环只在「锁出现 / 标记变 failed / 标记被删·损坏·at 变化」时动作，同一枚 legacy 自然过期不算变更。
+ */
+async function awaitSuccessor(stateDir, mode, agent, statePath, caller) {
+  const decide = async () => {
+    const lock = await readWorkerLockWithRetry(stateDir, mode, agent);
+    const marker = await readHandoverState(stateDir, mode, agent);
+    const decision = decideHandoverStart({
+      caller, stopRequested: false, stateExists: fsSync.existsSync(statePath),
+      lock: lockView(lock), marker, now: Date.now(), timeoutMs: HANDOVER_TIMEOUT_MS,
+    });
+    return { lock, marker, decision };
+  };
+  let { lock, marker, decision } = await decide();
+  emitWarnings(decision.warnings);
+  if (decision.action === 'fail') fail(decision.code, '监控锁损坏（fail-closed），请人工核处');
+  if (decision.action === 'already_running') return lock;
+  if (decision.action === 'takeover') return { ...lock, running: false };
+  let branch = decision.branch;
+  let deadline = decision.deadline;
+  while (Date.now() < deadline) {
+    await sleep(100);
+    const current = await readWorkerLockWithRetry(stateDir, mode, agent);
+    if (current.running) return current; // 锁出现 → 优先级 2
+    const nowMarker = await readHandoverState(stateDir, mode, agent);
+    if (nowMarker.kind === 'failed') return { ...current, running: false }; // 另一读者已判失败 → 提前接管
+    // 「变更」必须相对**入口判定时的标记**：kind 变化或 at 变化才算；入口本来就是 none / corrupt 时
+    // 保持不变不得反复重新判定（否则 deadline 会被无限推后）
+    const changed = nowMarker.kind !== marker.kind
+      || (Number.isInteger(nowMarker.at) && nowMarker.at !== marker.at);
+    if (!changed) continue;
+    ({ lock, marker, decision } = await decide());
+    emitWarnings(decision.warnings);
+    if (decision.action === 'fail') fail(decision.code, '监控锁损坏（fail-closed），请人工核处');
+    if (decision.action === 'already_running') return lock;
+    if (decision.action === 'takeover') return { ...lock, running: false };
+    branch = decision.branch;
+    deadline = decision.deadline;
+  }
+  if (branch === '4a') {
+    // 转移 #3：写 failed（best-effort）+ 告警 → 接管（4b / 7 到期静默接管）
+    await writeHandoverFailed(stateDir, mode, agent);
+    warnOnce('WATCH_HANDOVER_TIMEOUT', `换代等待超过 ${HANDOVER_TIMEOUT_MS}ms 仍未落锁`);
+  }
+  // 末次读锁如实返回：若继任者恰好在最后窗口落锁，调用方应看到 already_running 而不是被强制接管
+  return readWorkerLockWithRetry(stateDir, mode, agent);
 }
 
 const KNOWN_FLAGS = new Set([
@@ -1146,7 +1311,7 @@ async function main() {
       console.log(JSON.stringify({ status: 'stopped', agent, mode }));
       return 0;
     }
-    const initialLock = await waitForSuccessor(stateDir, mode, agent, statePath);
+    const initialLock = await awaitSuccessor(stateDir, mode, agent, statePath, 'wait');
     if (!initialLock.running) spawnWatcher(args);
     const startedAt = Date.now();
     // 旁路观测：标记本机有 wait 在跑（不参与锁仲裁），退出时尽力清除
@@ -1157,6 +1322,7 @@ async function main() {
     await writePresence(stateDir, mode, agent, afterSequence, presenceStartedAt);
     let sawRunning = false;
     let missingSince = null;
+    let extension = null; // 运行期顺延状态（§3.2）：首次命中顺延时写入，失效时清空
     let lastStateCheck = 0;
     let cursor = afterSequence;
     // 可交付判定：有 pending 时只交付 pending 本身且其 ack 文件尚未写出；无 pending 时只交付
@@ -1226,13 +1392,22 @@ async function main() {
       if (worker.running) {
         sawRunning = true;
         missingSince = null;
+        extension = null;
       } else {
         if (sawRunning && missingSince === null) missingSince = Date.now();
-        if (sawRunning && Date.now() - missingSince > 2000) {
-          fail('WATCH_WORKER_DEAD', 'watcher 已退出且未产生新通知；请检查状态与锁');
-        }
-        if (!sawRunning && Date.now() - startedAt > 5000) {
-          fail('WATCH_WORKER_DEAD', 'watcher 未能完成启动；请检查状态与锁');
+        // 运行期顺延（§3.2）：只在锁缺席时读标记，顺延上界是入口算出的 deadline
+        const markerNow = await readHandoverState(stateDir, mode, agent);
+        const verdict = decideWaitRuntime({
+          lock: lockView(worker), marker: markerNow, now: Date.now(), timeoutMs: HANDOVER_TIMEOUT_MS,
+          wait: { sawRunning, missingSince, startedAt, extension },
+        });
+        emitWarnings(verdict.warnings);
+        if (verdict.action === 'fail') fail(verdict.code, '监控锁损坏（fail-closed），请人工核处');
+        if (verdict.action === 'extend') extension = verdict.extension;
+        else if (verdict.action === 'reset') extension = null;
+        else if (verdict.action === 'exit') {
+          if (verdict.writeMarker === 'failed') await writeHandoverFailed(stateDir, mode, agent);
+          fail(verdict.code, verdict.reason ?? 'watcher 已退出且未产生新通知；请检查状态与锁');
         }
       }
       if (Date.now() - lastPresenceAt >= PRESENCE_HEARTBEAT_MS) {
@@ -1261,8 +1436,9 @@ async function main() {
       if ((await readWorkerLockWithRetry(stateDir, mode, agent)).running) {
         fail('WATCH_STOP_TIMEOUT', '旧 watcher 尚未响应 stop，不能撤销停止请求');
       }
-      await fs.rm(stopPath, { force: true });
+      // 转移 #6：先删标记、再删 stop 文件（stop 仍在时并发读者走优先级 1，不会误接管）
       await fs.rm(handoverPathFor(stateDir, mode, agent), { force: true }).catch(() => {});
+      await fs.rm(stopPath, { force: true });
     }
     let baselineState;
     try {
@@ -1271,7 +1447,7 @@ async function main() {
       fail('WATCH_STATE_CORRUPT', `${statePath}: ${error.message}`);
     }
     const baselineSequence = baselineState.sequence ?? 0;
-    const before = await waitForSuccessor(stateDir, mode, agent, statePath);
+    const before = await awaitSuccessor(stateDir, mode, agent, statePath, 'ensure');
     if (before.running) {
       console.log(JSON.stringify({
         status: 'already_running', pid: before.record.pid, agent, mode, spawned: false,

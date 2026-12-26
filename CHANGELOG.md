@@ -8,6 +8,26 @@
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-26
+
+### 变更（行为）
+
+- 读者按交接标记的 `state` 决策（设计稿 §3.1）：优先级 `stop` 文件 > 锁 running > **锁损坏（`WATCH_LOCK_CORRUPT` fail-closed）** > 标记 `state` > 冷启动迹象。`handing-over`（v2，**不看新鲜度**）与「旧格式且 `at` 新鲜」进入等待并固定到 `deadline = min(at + 5000, now + 5000)`（入口判定一次；等待循环只在锁出现、标记变 `failed`、标记被删 / 损坏 / `at` 变化时动作）；`failed` 立即接管；锁 stale + 标记 `none` / `corrupt` 发 `WATCH_WORKER_VANISHED`（+ `WATCH_HANDOVER_CORRUPT`）并接管；旧格式过期 / `corrupt` / 无标记走现有迹象逻辑（`corrupt` 发告警，旧格式过期静默）。
+- 到期行为：v2 标记写 `failed`（`at` **沿用原值**、`failedAt` 记判定时刻、写前查锁不 running 且前态仍为 `handing-over` / 旧格式；前态不符即放弃写入但**仍告警并接管**）+ `WATCH_HANDOVER_TIMEOUT` → 接管；旧格式**静默接管**（不写 `failed`、不告警）。
+- `wait` 运行期顺延（§3.2）：已见过 worker 后锁缺席时，v2 `handing-over` / 新鲜旧格式把既有 2 秒判死顺延到入口 `deadline`；到期按分支处理后仍以非零 `WATCH_WORKER_DEAD` 退出（不拉起候选、不改唤醒语义）；标记被删 / 变 `failed` / 变 `corrupt` / `at` 变化则顺延失效回 2 秒判据（不重新计时）；同一枚旧格式自然越过新鲜期**不算失效**。
+- `ensure` 撤销 stop 请求改为**先删标记、再删 stop 文件**（stop 仍在时并发读者走优先级 1，不会误接管）。
+- 四个警告码启用（一律 stderr、进程内按 `(code, detail)` 去重）：`WATCH_HANDOVER_TIMEOUT` / `WATCH_HANDOVER_CORRUPT` / `WATCH_HANDOVER_WRITE_FAILED` / `WATCH_WORKER_VANISHED`；`ensure` / `wait` / worker 的 stdout 保持纯 JSON。
+- 旧的「迹象推断 + 固定轮询」实现（`waitForSuccessor`）与旧读函数（`readHandoverMarker`）移除；决策收敛到两个纯函数 `decideHandoverStart` / `decideWaitRuntime`（可用假时钟单测）。
+
+### 兼容
+
+- v0.2.x 写者的 `{pid, at}` 归一化为「旧格式」：新鲜期行为与 v0.2.6 一致（等满 5 秒），到期静默接管——混跑期超时口径与旧读者相同，不出现双链。
+- `status` 字段与驾驶舱展示不变（v0.3.0 已提供）；`snapshotSchemaVersion` 仍为 1；升级 / 回滚都不改变锁语义与投递语义。
+
+### 测试
+
+- watcher 审查回归 60 → 73 例：两个纯函数矩阵（§3.1 优先级 + §4 组合；§3.2 顺延 / 保持 / 失效 / 超时 / 2s / 5s）、`writeHandoverFailed`（写前查锁与前态、沿用原 `at`、故障注入写失败只告警不抛）、CLI 4a 到期写 `failed` + 警告 + 接管、4b 静默接管、5 `failed` 立即接管、6 stale 两条警告、7a 静默 / 7b corrupt 告警、`wait` 运行期顺延（v2 / legacy）与失效、阶段 2 边界守卫（决策路径消费 `state`、四个警告码就位、撤销 stop 顺序、旧实现已移除）。
+
 ## [0.3.0] - 2026-12-26
 
 ### 新增

@@ -203,10 +203,27 @@
   拉起的进程，如实报 `already_running`（`spawned: true`）。锁仲裁保证不会永久双持；锁文件半写按瞬态
   重试，稳定损坏才 `WATCH_LOCK_CORRUPT`。
 - 交接标记自 v0.3.0 起写 **v2 格式**（tmp + rename 原子替换）：`{v:2, state:'handing-over', at, pid,
-  reason:null, failedAt:null}`；v0.2.x 写者只有 `{pid, at}`（无 `v` / `state`），新读者归一化为「旧格式」。
-  **v0.3.0 只写不读**：`ensure` / `wait` / worker 的决策仍只读 `at`（新旧格式行为一致），`state` 仅供
-  `status` 与驾驶舱展示；写失败 best-effort 且静默，不阻断换代。实现契约与后续阶段见
-  `docs/watch-handover-design.md`。
+  reason:null, failedAt:null}`；v0.2.x 写者只有 `{pid, at}`（无 `v` / `state`），新读者归一化为「旧格式」
+  （忽略其 `state` / `reason` / `failedAt`，只保留 `pid`）。写失败 best-effort，不阻断换代。
+- **v0.3.1 起读者按 `state` 决策**（实现契约见 `docs/watch-handover-design.md` §3）：
+  优先级为 `stop` 文件 > 锁 running > **锁损坏（`WATCH_LOCK_CORRUPT` fail-closed）** > 标记 `state` > 冷启动迹象。
+  - `handing-over`（v2，**不看新鲜度**）或「旧格式且 `at` 新鲜」→ **不拉起**，等满
+    `deadline = min(at + 5000, now + 5000)`（入口判定一次并固定分支；等待循环只在锁出现、标记变 `failed`、
+    标记被删 / 损坏 / `at` 变化时动作）。
+  - 到期：v2 标记 → 写 `failed`（`at` **沿用原值**、`failedAt` 记判定时刻、`reason='handover-timeout'`；
+    写前查锁不 running 且前态仍为 `handing-over` / 旧格式，前态不符即放弃写入但**仍告警并接管**）+
+    `WATCH_HANDOVER_TIMEOUT` 警告 → 接管；旧格式 → **静默接管**（不写 `failed`、不告警）。
+  - `failed` → 立即接管（留诊断痕迹，由下一个落锁者或 `stop` 删除）。
+  - 锁文件存在但 pid 已死 + 标记 `none` / `corrupt` → `WATCH_WORKER_VANISHED`（+ `WATCH_HANDOVER_CORRUPT`）警告 + 接管。
+  - 旧格式已过期 / `corrupt` / 无标记 → 现有迹象逻辑（状态文件存在则约 1 秒轮询，否则立即）；`corrupt` 发
+    `WATCH_HANDOVER_CORRUPT`，旧格式过期静默。
+  - 警告一律 **stderr**、进程内按 `(code, detail)` 去重；`ensure` / `wait` / worker 的 stdout 保持纯 JSON。
+    写 `failed` 失败发 `WATCH_HANDOVER_WRITE_FAILED`，不阻断接管。
+- `wait` 运行期（v0.3.1）：已见过 worker 运行后锁缺席时，若标记为 v2 `handing-over` 或「旧格式且当时未过期」，
+  把既有的 2 秒判死**顺延到入口 `deadline`**；到期按上面的分支处理（v2 写 `failed` + 警告，legacy 静默），
+  随后仍以非零 `WATCH_WORKER_DEAD` 退出（不拉起候选、不改唤醒语义）；标记被删 / 变 `failed` / 变 `corrupt` /
+  `at` 变化则顺延失效，回到 2 秒判据（不重新计时）；同一枚旧格式标记自然越过新鲜期**不算失效**。
+- `ensure` 撤销 stop 请求时**先删标记、再删 stop 文件**（stop 仍在时并发读者走优先级 1，不会误接管）。
 - `status` 自 v0.3.0 起新增两个**只读**字段：`handover`（`{state, at, ageMs, reason, failedAt, legacy}`，
   无标记或标记损坏时为 `null`；旧格式标记归一化为 `state:'handing-over'` + `legacy:true`）与
   `handoverCorrupt`（标记文件存在但不可用）。读取对半写做短重试（v0.2.x 写者用非原子 `writeFile`），
