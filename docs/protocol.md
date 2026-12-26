@@ -195,13 +195,10 @@
   `ensure` → `pending`/`ack` → `wait --after-sequence <本次已 ack 或最近已处理的序号>`（有 pending 先按上文
   处理，不要用「当前最大序号」）。worker 换代时先写交接标记
   （`<mode>-<agent>.handover`，继任者落锁即清除）、再拉起继任者、最后释放锁；继任者落锁前仍有约
-  0.2–1 秒无锁窗口，`ensure` 与 `wait` 见新鲜标记（或锁文件/状态文件）会短轮询等继任者落锁再决定是否
-  拉起：**标记在场且新鲜（5 秒，从写入起算）时等满这段新鲜期**（继任者落锁即清标记，等待随即结束；
-  截止时间按「从现在起最多一个新鲜期」封顶，标记时间戳允许最多超前 2s），否则约 1 秒——两套窗口
-  必须同源，否则继任者启动稍慢就会让 `ensure` 另起第二条链。标记过期即视为换代失败：不再等满 5 秒
-  宽限，按锁文件/状态文件迹象最多再轮询约 1 秒后接管。`ensure` 输出带 `spawned` 字段：未拉起候选时为 false；拉起后若落锁者不是自己
-  拉起的进程，如实报 `already_running`（`spawned: true`）。锁仲裁保证不会永久双持；锁文件半写按瞬态
-  重试，稳定损坏才 `WATCH_LOCK_CORRUPT`。
+  0.2–1 秒无锁窗口——**v0.3.1 起的等待与接管规则见下文「读者按 `state` 决策」条目**（v0.2.6 的
+  「见新鲜标记 / 锁文件 / 状态文件迹象短轮询」已由标记 `state` 决策取代）。`ensure` 输出带 `spawned`
+  字段：未拉起候选时为 false；拉起后若落锁者不是自己拉起的进程，如实报 `already_running`
+  （`spawned: true`）。锁仲裁保证不会永久双持；锁文件半写按瞬态重试，稳定损坏才 `WATCH_LOCK_CORRUPT`。
 - 交接标记自 v0.3.0 起写 **v2 格式**（tmp + rename 原子替换）：`{v:2, state:'handing-over', at, pid,
   reason:null, failedAt:null}`；v0.2.x 写者只有 `{pid, at}`（无 `v` / `state`），新读者归一化为「旧格式」
   （忽略其 `state` / `reason` / `failedAt`，只保留 `pid`）。写失败 best-effort、不阻断换代；v0.3.1 起写失败
