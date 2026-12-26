@@ -186,7 +186,9 @@
   - `legacy` → **静默**非零退出 `WATCH_WORKER_DEAD`（不写 `failed`、不告警，保持 v0.2.6 行为）。
 - **顺延失效**（清空 `extension`，回到 2s 判据，**不重新计时**）：标记被删除 / 变为 `failed` /
   变为 `corrupt` / **`at` 变化（出现另一枚标记）**。**同一枚 `legacy` 自然越过新鲜期不算失效**——
-  它继续按入口 `deadline` 到期（走上面 `legacy` 的静默分支）。
+  它继续按入口 `deadline` 到期（走上面 `legacy` 的静默分支）。清空后若下一轮标记仍是 v2 `handing-over` /
+  新鲜 `legacy`，按**新标记**续出新的 extension（新的 deadline）；若标记已消失 / 变 `failed` / 变 `corrupt`，
+  则按既有 2s 判据处理。
 - 运行期读标记同样做半写重试（§1）。
 
 ### 3.3 `status` 输出（只增不改）
@@ -272,7 +274,7 @@
 | 阶段 | 内容 | 行为变更 | 交付物与验收 |
 |---|---|---|---|
 | 1（0.3.0） | **写方只做转移 #1**（`handing-over` 带 `v` / `state` / `reason` / `failedAt` 字段，**静默 best-effort，不发写失败告警**）+ `status` 新增 `handover` / `handoverCorrupt` + 驾驶舱展示；**读者决策完全不变** | 无（只增文件字段与输出字段） | **函数边界（必须加源码守卫固化）**：新的归一化 / 半写重试读函数**仅 `status` 分支调用**；`ensure` / `wait` / worker 的决策路径继续使用旧 `readHandoverMarker`（只读 `at`、异常静默 `null`、不发新告警），不切换。**同步清单**：`docs/protocol.md` §5、`docs/cockpit-design.md`（status 字段表 / `watcher_changed` 触发字段 / 快照示例 / 本地运行态不判红 / `snapshotSchemaVersion` 结论）、`scripts/cockpit.mjs`（投影 + 事件签名）、`assets/cockpit.ui.js`（状态条与标题）、`assets/cockpit.core.js`（夹具）、`assets/cockpit.html`（title）、`FRAMEWORK_VERSION`、CHANGELOG、README 计数与 `smoke.mjs` 的 `EXPECTED_CHECKS`、源码守卫（`writeHandoverMarker` 签名/位置 + 上述函数边界）。**验收**：真实换代 8 轮 `status.handover.state` 与锁观测一致、结束时无残留标记；真实运行中 `status.handover.state` 只会是 `handing-over`（含 `legacy`），`failed` 仅由手写夹具覆盖（阶段 2 才产生）；`decideHandover*` 纯函数是阶段 2 交付物；四套件全绿；驾驶舱实测。**断言形态示例**：`ensure` 返回 `already_running` 时 `status.running === true` 且 `handover === null`；换代窗口内允许 `handover.state === 'handing-over'` 与 `running === true` 并存；`stopAndWait` 之后 `handover === null` |
-| 2（0.3.1，**已实现**） | 读者按 §3.1 决策（含 #3 写 `failed` 与四个警告码，**`WATCH_HANDOVER_WRITE_FAILED` 在此启用**）+ §3.2 `wait` 运行期顺延 + #6 删除顺序调整 + 两个决策纯函数与单测 | **有**，逐条：① v2 `handing-over` 过期标记从「约 1s 旧逻辑」变为「立即 #3 + 告警 + 拉起」；② **仅**「标记 `none` / `corrupt` + 锁 stale」从约 1s 轮询变为「立即告警 + 接管」（`legacy` 过期 + stale 保持 v0.2.6 行为）；③ `corrupt` 新增 stderr 告警；④ `wait` 运行期行为改变（v2 `handing-over` 到期写 `failed` + 告警；**`legacy` 到期静默**——后者保持 v0.2.6，不计入变更）；⑤ `ensure` / `wait` / worker 开始向 stderr 输出告警（含写失败）；⑥ `ensure` 撤销 stop 的删除顺序改变 | 单独派审；§7 全部确定性用例 + 混跑四象限（含旧写者半写、新写者 `failed` + 旧读者）；四套件全绿 |
+| 2（0.3.1，**已实现**） | 读者按 §3.1 决策（含 #3 写 `failed` 与四个警告码，**`WATCH_HANDOVER_WRITE_FAILED` 在此启用**，含 worker 写 `handing-over` 失败）+ §3.2 `wait` 运行期顺延 + #6 删除顺序调整 + 两个决策纯函数与单测 | **有**，逐条：① v2 `handing-over` 过期标记从「约 1s 旧逻辑」变为「立即 #3 + 告警 + 拉起」；② **仅**「标记 `none` / `corrupt` + 锁 stale」从约 1s 轮询变为「立即告警 + 接管」；③ `corrupt` 新增 stderr 告警；④ `wait` 运行期行为改变（v2 `handing-over` 到期写 `failed` + 告警；**`legacy` 到期静默**——后者保持 v0.2.6，不计入变更）；⑤ `ensure` / `wait` / worker 开始向 stderr 输出告警（含写失败）；⑥ `ensure` 撤销 stop 的删除顺序改变；⑦ 7 分支轮询条件只看**状态文件**（v0.2.6 还会因「锁记录存在」轮询约 1s），因此「legacy 过期 / 无标记 + stale 锁 + 无状态文件」由约 1s 轮询变为**立即接管** | 单独派审；§7 全部确定性用例 + 混跑四象限（含旧写者半写、新写者 `failed` + 旧读者）；四套件全绿 |
 | 3 | 放宽 `HANDOVER_TIMEOUT_MS`（5s → 10s） | 有 | **默认不做**：缺「无旧读者」的机械判据；仅在能给出判据（或接受发布说明式人工确认）时另立阶段 |
 
 ## 7. 测试契约

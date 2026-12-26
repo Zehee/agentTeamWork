@@ -788,8 +788,7 @@ async function renameWithRetry(from, to, attempts = 5) {
 
 /**
  * 写换代交接标记（v2 格式，原子替换）——转移 #1：worker 换代前写 `handing-over`。
- * 全程 best-effort：写失败不阻断换代；阶段 1 静默，阶段 2 起由 `writeHandoverFailed` 之外的路径
- * 各自发警告（`WATCH_HANDOVER_WRITE_FAILED` 只在写 `failed` 失败时发，见设计稿 §1）。
+ * 全程 best-effort：写失败不阻断换代；阶段 2 起写失败发 `WATCH_HANDOVER_WRITE_FAILED`（stderr、去重）。
  */
 export async function writeHandoverMarker(stateDir, mode, agent) {
   const file = handoverPathFor(stateDir, mode, agent);
@@ -800,8 +799,9 @@ export async function writeHandoverMarker(stateDir, mode, agent) {
       v: 2, state: 'handing-over', at: Date.now(), pid: process.pid, reason: null, failedAt: null,
     })}\n`, 'utf8');
     await renameWithRetry(tmp, file);
-  } catch {
-    // 标记只是提示：写不进去不阻断换代，退回锁文件/状态文件迹象 + 1s 轮询
+  } catch (error) {
+    // 标记只是提示：写不进去不阻断换代（退回锁文件/状态文件迹象 + 约 1s 轮询），但必须可观测
+    warnOnce('WATCH_HANDOVER_WRITE_FAILED', String(error?.message ?? error));
     await fs.rm(tmp, { force: true }).catch(() => {});
   }
 }
@@ -978,8 +978,10 @@ export function decideHandoverStart({
     waitMs: null, deadline: null, branch: null,
   };
   if (stopRequested) return { ...base, action: 'exit' };
-  if (lock.kind === 'corrupt') return { ...base, action: 'fail', code: 'WATCH_LOCK_CORRUPT' };
+  // 优先级：锁 running > 锁损坏（fail-closed）> 标记 state > 冷启动迹象。
+  // 两个锁分支互斥（corrupt 视图不会带 running），顺序仅为与设计稿 §3.1 的表述一致。
   if (lock.kind === 'running') return { ...base, action: 'already_running' };
+  if (lock.kind === 'corrupt') return { ...base, action: 'fail', code: 'WATCH_LOCK_CORRUPT' };
   const legacyFresh = marker.kind === 'legacy' && Number.isInteger(marker.at) && now - marker.at < timeoutMs;
   if (marker.kind === 'handing-over' || legacyFresh) {
     // 4a 不看新鲜度（过期由 deadline 落入过去触发超时）；4b 只在新鲜期内进入等待
@@ -1104,6 +1106,7 @@ async function awaitSuccessor(stateDir, mode, agent, statePath, caller) {
   if (decision.action === 'takeover') return { ...lock, running: false };
   let branch = decision.branch;
   let deadline = decision.deadline;
+  // 轮询间隔固定 100ms（不消费 decision.waitMs：分支 7 的 waitMs=1000 是「最多等这么久」的上界）
   while (Date.now() < deadline) {
     await sleep(100);
     const current = await readWorkerLockWithRetry(stateDir, mode, agent);
@@ -1124,9 +1127,14 @@ async function awaitSuccessor(stateDir, mode, agent, statePath, caller) {
     deadline = decision.deadline;
   }
   if (branch === '4a') {
-    // 转移 #3：写 failed（best-effort）+ 告警 → 接管（4b / 7 到期静默接管）
-    await writeHandoverFailed(stateDir, mode, agent);
-    warnOnce('WATCH_HANDOVER_TIMEOUT', `换代等待超过 ${HANDOVER_TIMEOUT_MS}ms 仍未落锁`);
+    // 转移 #3：写 failed（best-effort）+ 告警 → 接管（4b / 7 到期静默接管）。
+    // 末次先读锁：若继任者恰好在此刻落锁（优先级 2），既不写 failed 也不发超时警告
+    const finalLock = await readWorkerLockWithRetry(stateDir, mode, agent);
+    if (!finalLock.running) {
+      await writeHandoverFailed(stateDir, mode, agent);
+      warnOnce('WATCH_HANDOVER_TIMEOUT', `换代等待超过 ${HANDOVER_TIMEOUT_MS}ms 仍未落锁`);
+    }
+    return finalLock;
   }
   // 末次读锁如实返回：若继任者恰好在最后窗口落锁，调用方应看到 already_running 而不是被强制接管
   return readWorkerLockWithRetry(stateDir, mode, agent);
@@ -1253,7 +1261,7 @@ async function main() {
       fail('WATCH_STATE_CORRUPT', `${statePath}: ${error.message}`);
     }
     lock = await readWorkerLockWithRetry(stateDir, mode, agent);
-    // 换代标记的归一化视图只给 status（决策路径不消费 state，见 readHandoverState 注释）
+    // 换代标记的归一化视图：status 展示与决策路径（awaitSuccessor / wait 运行期）共用
     const handoverState = command === 'status' ? await readHandoverState(stateDir, mode, agent) : null;
     const result = command === 'pending' ? state.pendingNotification : {
       agent,

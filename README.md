@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/badge/license-MIT-6366F1.svg?style=flat)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%E2%89%A518-22D3EE.svg?style=flat&logo=nodedotjs&logoColor=white)](#quick-start)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-FBBF24.svg?style=flat)](#features)
-[![Tests](https://img.shields.io/badge/tests-362%20passed-22C55E.svg?style=flat)](#verification)
+[![Tests](https://img.shields.io/badge/tests-365%20passed-22C55E.svg?style=flat)](#verification)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-8E9BD0.svg?style=flat)](#)
 [![Tag](https://img.shields.io/github/v/tag/Zehee/agentTeamWork?label=tag&color=6366F1&style=flat)](https://github.com/Zehee/agentTeamWork/tags)
 
@@ -45,7 +45,7 @@ agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报
 
 **适合你，如果：** 你有多个 Agent 会话、多台机器要并行改同一个仓库；你要每一次派单、每一份报告、每一条命令证据都留在 Git 里可审计；你不接受「Agent 说它做完了」这种自述。
 
-> 从一个真实电商中台项目的多 Agent 协作实践中提炼而来。全部机制经 **362 项端到端测试**实测：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次、同名工作树，预期全部被显式拒绝。
+> 从一个真实电商中台项目的多 Agent 协作实践中提炼而来。全部机制经 **365 项端到端测试**实测：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次、同名工作树，预期全部被显式拒绝。
 
 <a id="features"></a>
 
@@ -70,7 +70,7 @@ agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报
 </tr>
 <tr>
 <td>⚙️ <b>零依赖开箱即用</b><br>仅 Node ≥ 18 内置模块 + git；<code>init</code> 一条命令接入目标仓库，框架整体随仓分发、仓内自洽。</td>
-<td>🧪 <b>测试即契约</b><br>362 项端到端测试：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次，预期全部显式拒绝。</td>
+<td>🧪 <b>测试即契约</b><br>365 项端到端测试：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次，预期全部显式拒绝。</td>
 </tr>
 </table>
 
@@ -285,13 +285,13 @@ node scripts/gate-lock.mjs status               # 只读查看脱敏后的锁记
 |---|---|---|
 | `smoke.mjs` | 251 | 身份 / 监控 / 锁 / 换基 / 链状态 / init / roadmap / fail-closed |
 | `lifecycle.test.mjs` | 17 | 版本更新 / notice 生命周期 / 取消 / 归档 / 快照 / ack / 自动继任 / 异步收信 |
-| `watcher-review.test.mjs` | 73 | 通知可见性 / notice 序号 / ack 幂等与竞态 / 多异常 / 扫描竞态 / stop / outbox 清理 / presence 严格匹配与清理 / 交接标记 v2 与 status handover / 换代状态机决策与 wait 运行期顺延 |
+| `watcher-review.test.mjs` | 76 | 通知可见性 / notice 序号 / ack 幂等与竞态 / 多异常 / 扫描竞态 / stop / outbox 清理 / presence 严格匹配与清理 / 交接标记 v2 与 status handover / 换代状态机决策与 wait 运行期顺延 |
 | `integration-review.test.mjs` | 21 | roadmap / init / chain / 换基 / 配置 / 文档集成回归 / 发布一致性 |
 
 ```bash
 node scripts/test/smoke.mjs              # 251 例端到端冒烟
 node --test scripts/test/lifecycle.test.mjs        # 17 例生命周期
-node --test scripts/test/watcher-review.test.mjs   # 73 例 watcher 审查回归
+node --test scripts/test/watcher-review.test.mjs   # 76 例 watcher 审查回归
 node --test scripts/test/integration-review.test.mjs   # 21 例集成审查回归
 ```
 
