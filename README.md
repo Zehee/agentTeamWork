@@ -13,7 +13,7 @@
 
 <br>
 
-[**为什么需要它**](#why) · [**特性一览**](#features) · [**工作原理**](#how-it-works) · [**快速开始**](#quick-start) · [**核心机制**](#mechanisms) · [**联邦多机**](#federation) · [**路线治理**](#roadmap) · [**验证**](#verification)
+[**为什么需要它**](#why) · [**特性一览**](#features) · [**工作原理**](#how-it-works) · [**驾驶舱**](#cockpit) · [**快速开始**](#quick-start) · [**核心机制**](#mechanisms) · [**联邦多机**](#federation) · [**路线治理**](#roadmap) · [**验证**](#verification)
 
 <br>
 
@@ -101,6 +101,21 @@ agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报
 
 </details>
 
+<a id="cockpit"></a>
+
+## 🖥️ 驾驶舱（只读观测面）
+
+<figure>
+  <img src="assets/cockpit-runtime.webp" alt="驾驶舱运行状态：左侧路线图时间轴，中间拓扑与投递动画，右侧工作树任务时间线，底部为数据源健康度、门禁锁与 watcher 状态条" width="100%">
+  <figcaption>运行状态页：左＝路线图时间轴（里程碑与事项），中＝拓扑与投递动画（派单环 / 报告环 / notice / 在办），右＝工作树任务时间线；底部状态条含数据源健康度、门禁锁与 watcher（含「换代中 / 换代超时未落锁 / 上次换代失败」）。</figcaption>
+</figure>
+
+- **只读、零持久化**：对框架与仓库只读——不写信箱与状态目录、不取 gate-lock、不触发 fetch/pull、不 spawn watcher、不调 `ensure` / `wait` / `stop` / `ack`；除进程退出即删的实例记录与可选 `--log` 外不落盘。
+- **三大页签**：**运行状态**（上图）、**控制台**（控制面，**尚未实现**）、**项目介绍**（渲染项目根 `README`）。
+- **启动**：`node scripts/cockpit.mjs --launch`（或仓库根的 `cockpit.cmd` / `cockpit.sh`）——启动或 attach 并打开页面，幂等唯一（`--replace` 换新）；页面关闭且无订阅者后服务按 `--idle-exit` 自行退出（`--no-idle-exit` 可关闭）。
+- **数据来源**：全部走现有只读 CLI 的子进程采集（`config` / `chain` / `roadmap` / `worktree` / `gateLock` / `files` / 各身份 `mailbox-watch status`）；事件检测用 `(key, area, contentHash)`，红项仅来自机检结论并带 2 帧滞回。
+- 设计契约见 [`docs/cockpit-design.md`](docs/cockpit-design.md)；换代交接的状态机见 [`docs/watch-handover-design.md`](docs/watch-handover-design.md)。
+
 <a id="quick-start"></a>
 
 ## 🚀 快速开始
@@ -158,7 +173,7 @@ node <主仓>/scripts/agentTeamWork/scripts/mailbox-watch.mjs ensure --mode repo
 node <主仓>/scripts/agentTeamWork/scripts/identity.mjs init --agent <花名>
 ```
 
-<sub>`wait` 必须作为当前会话的受跟踪后台任务运行（游离进程不会唤醒会话）；`wait` 可能以非零退出并把 `watch_error=...` 写到 stderr，停止时以 exit 0 返回 `{"status":"stopped"}`——先看退出码与 stdout 是否为通知格式再处理。</sub>
+<sub>`wait` 必须作为当前会话的受跟踪后台任务运行（游离进程不会唤醒会话）；`wait` 可能以非零退出并把 `watch_error=...` 写到 stderr，停止时以 exit 0 返回 `{"status":"stopped"}`——先看退出码与 stdout 是否为通知格式再处理。v0.3.1 起 `ensure` / `wait` / worker 还会向 stderr 输出 `watch_warning=WATCH_HANDOVER_TIMEOUT | WATCH_HANDOVER_CORRUPT | WATCH_HANDOVER_WRITE_FAILED | WATCH_WORKER_VANISHED`（换代交接可观测性），**不要假设 stderr 为空**——判断通知仍以退出码与 stdout 为准。</sub>
 
 ### 真实终端长这样
 
@@ -203,7 +218,7 @@ $ node scripts/agentTeamWork/scripts/mailbox-watch.mjs ack --mode task --agent n
 | 花名名册 | `lib/teamwork-config.mjs` | agent id 即花名，名册是唯一身份事实源 |
 | 主脑机器绑定 | 所有主脑入口 | 主脑只能是负责人机器上的那个 agent，强制核验 |
 | 本机身份 | `identity.mjs` | 跨机器布局用身份文件声明「这棵树是谁」 |
-| 版本化信箱 | `mailbox-watch.mjs` + `lib/task-protocol.mjs` | R/v/cancel + 非合同 notice；快照差分 + 综合列表 + 幂等 ack + 自动继任 |
+| 版本化信箱 | `mailbox-watch.mjs` + `lib/task-protocol.mjs` | R/v/cancel + 非合同 notice；快照差分 + 综合列表 + 幂等 ack + 自动继任；换代交接走显式状态机（标记 `state`），换代失败显式告警并落 `failed`，`status` 暴露 `handover` / `handoverCorrupt` |
 | 换基 | `worktree-sync.mjs` | 只接受 SHA；活跃任务/脏树/未合入/缺失或同名树一律阻塞 |
 | 门禁互斥 | `gate-lock.mjs` | 同机跨树一把锁；活性通道 + token 握手，全平台统一（含 macOS 嵌套重入） |
 | 状态推导 | `chain-status.mjs` | 信箱即状态；异常显式红，不猜测 |
@@ -305,6 +320,8 @@ node --test scripts/test/integration-review.test.mjs   # 21 例集成审查回�
 | 文档 | 内容 |
 |---|---|
 | [`docs/protocol.md`](docs/protocol.md) | 协作协议正文（规则唯一事实源） |
+| [`docs/watch-handover-design.md`](docs/watch-handover-design.md) | 换代交接状态机实现契约（状态、读者契约、迁移与测试契约） |
+| [`docs/cockpit-design.md`](docs/cockpit-design.md) | 驾驶舱（只读观测面）设计契约（数据源、快照 schema、事件与展示边界） |
 | [`docs/roadmap.md`](docs/roadmap.md) | 可选路线治理模块（三层模型/活路线图/归档撤出） |
 | [`docs/roadmap-design.md`](docs/roadmap-design.md) | 路线治理工具契约（语法/接口/错误码/推导规则） |
 | [`config/teamwork.config.example.json`](config/teamwork.config.example.json) | 名册与机制配置示例（含可选 roadmap 块） |
