@@ -202,6 +202,16 @@
   宽限，按锁文件/状态文件迹象最多再轮询约 1 秒后接管。`ensure` 输出带 `spawned` 字段：未拉起候选时为 false；拉起后若落锁者不是自己
   拉起的进程，如实报 `already_running`（`spawned: true`）。锁仲裁保证不会永久双持；锁文件半写按瞬态
   重试，稳定损坏才 `WATCH_LOCK_CORRUPT`。
+- 交接标记自 v0.3.0 起写 **v2 格式**（tmp + rename 原子替换）：`{v:2, state:'handing-over', at, pid,
+  reason:null, failedAt:null}`；v0.2.x 写者只有 `{pid, at}`（无 `v` / `state`），新读者归一化为「旧格式」。
+  **v0.3.0 只写不读**：`ensure` / `wait` / worker 的决策仍只读 `at`（新旧格式行为一致），`state` 仅供
+  `status` 与驾驶舱展示；写失败 best-effort 且静默，不阻断换代。实现契约与后续阶段见
+  `docs/watch-handover-design.md`。
+- `status` 自 v0.3.0 起新增两个**只读**字段：`handover`（`{state, at, ageMs, reason, failedAt, legacy}`，
+  无标记或标记损坏时为 `null`；旧格式标记归一化为 `state:'handing-over'` + `legacy:true`）与
+  `handoverCorrupt`（标记文件存在但不可用）。读取对半写做短重试（v0.2.x 写者用非原子 `writeFile`），
+  读取错误（如标记路径被建成目录）按损坏处理、**`status` 不得因此崩溃**，且**不写 stderr**；展示优先级为
+  `stop` 文件 > 锁 running > `handover`（`status` 输出原始字段、不做掩盖）。
 - `ack` 定点操作幂等：已确认 id 返回 exit 0 + `already_acknowledged`；本 watcher 发出过但已被后继批次
   取代的 id 返回 exit 0 + `superseded` 与 `supersededBy`，**不会顺带 ack 后继通知**，主脑读取后继后仍须
   显式 ack 新 id。确认/取代历史在投递状态中各有界保留最近 100 条。完全未知或伪造 id 才以

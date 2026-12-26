@@ -704,6 +704,8 @@ function normalizeWatcher(json) {
     stopRequested: json?.stopRequested === true,
     sequence: json?.sequence ?? 0,
     pendingId: json?.pending?.id ?? null,
+    // 换代交接标记状态（v0.3.0）：无标记 / 损坏时为 null
+    handoverState: json?.handover?.state ?? null,
   };
 }
 
@@ -779,8 +781,8 @@ function eventsForGate(prev, cur, sourceId, since, push) {
 
 function eventsForWatcher(prev, cur, sourceId, since, push) {
   const before = prev ?? null;
-  const beforeSig = before ? `run${before.running ? 1 : 0}/stop${before.stopRequested ? 1 : 0}/seq${before.sequence}/pend${before.pendingId ?? '-'}` : null;
-  const nowSig = `run${cur.running ? 1 : 0}/stop${cur.stopRequested ? 1 : 0}/seq${cur.sequence}/pend${cur.pendingId ?? '-'}`;
+  const beforeSig = before ? `run${before.running ? 1 : 0}/stop${before.stopRequested ? 1 : 0}/seq${before.sequence}/pend${before.pendingId ?? '-'}/ho${before.handoverState ?? '-'}` : null;
+  const nowSig = `run${cur.running ? 1 : 0}/stop${cur.stopRequested ? 1 : 0}/seq${cur.sequence}/pend${cur.pendingId ?? '-'}/ho${cur.handoverState ?? '-'}`;
   if (beforeSig !== nowSig) push('watcher_changed', sourceId, sourceId, { from: beforeSig, to: nowSig, since });
 }
 
@@ -1588,6 +1590,16 @@ async function runServer(args) {
           firstNotifiedAt: json.pending.firstNotifiedAt ?? null,
           events: Array.isArray(json.pending.events) ? json.pending.events.length : 0,
         } : null,
+        // 换代交接标记的只读投影（v0.3.0）；无标记 / 损坏时为 null，展示优先级：stop > running > handover
+        handover: json.handover ? {
+          state: json.handover.state ?? null,
+          at: json.handover.at ?? null,
+          ageMs: json.handover.ageMs ?? null,
+          reason: json.handover.reason ?? null,
+          failedAt: json.handover.failedAt ?? null,
+          legacy: json.handover.legacy === true,
+        } : null,
+        handoverCorrupt: json.handoverCorrupt === true,
       });
     }
 

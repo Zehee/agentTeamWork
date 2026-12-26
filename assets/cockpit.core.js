@@ -1087,7 +1087,17 @@
         stopRequested: false,
         sequence: step >= 9 ? 32 : 31,
         activeChains: 4,
-        pending: pending
+        pending: pending,
+        // 换代标记展示样例：偶数步出现一次「换代中」（此时 running 仍为 true，展示以 running 为准）
+        handover: step % 2 === 0 ? {
+          state: 'handing-over',
+          at: now - 900,
+          ageMs: 900,
+          reason: null,
+          failedAt: null,
+          legacy: step % 4 === 0
+        } : null,
+        handoverCorrupt: false
       },
       {
         key: 'task:kumo',
@@ -1102,7 +1112,9 @@
         stopRequested: false,
         sequence: step >= 9 ? 19 : 18,
         activeChains: 3,
-        pending: null
+        pending: null,
+        handover: null,
+        handoverCorrupt: false
       }
     ];
   }

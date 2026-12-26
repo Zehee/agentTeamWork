@@ -70,6 +70,7 @@
 | `v:2` 但 `state` 缺失 / 未知，或 `at` 缺失 / 非法 / 超前 2s 以上 | `corrupt` |
 | 未知 `v` | `corrupt` |
 | JSON 解析失败（**先做半写重试**，见下） | `corrupt` |
+| **读取错误**（非 `ENOENT`：如标记路径被建成目录、无权限） | `corrupt`（`status` 不得因此崩溃，fail-soft） |
 | 可选字段（`pid` / `reason` / `failedAt`）类型非法 | **容忍**：忽略该字段，不判 `corrupt` |
 | 多余字段 | 容忍（忽略） |
 

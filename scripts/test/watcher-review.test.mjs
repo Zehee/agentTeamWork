@@ -6,7 +6,9 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { ensureNextHint, ensureReport, formatMailboxEvent, scanMailboxOnce } from '../mailbox-watch.mjs';
+import {
+  ensureNextHint, ensureReport, formatMailboxEvent, readHandoverState, scanMailboxOnce, writeHandoverMarker,
+} from '../mailbox-watch.mjs';
 import { readDeliveryState, writeAcknowledgement } from '../lib/mailbox-snapshot.mjs';
 
 const scriptsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -857,8 +859,7 @@ test('换代写入顺序守卫：先写交接标记、再拉继任者、最后�
   assert.ok(releaseAt > spawnAt, '应最后释放锁（标记与继任者都就位后才放）');
 });
 
-test('ensure 在 stop 等待期间遇到稳定损坏的锁文件报 WATCH_LOCK_CORRUPT', async (t) => {
-  const { root, run } = cliFixture(t);
+test('ensure 在 stop 等待期间遇到稳定损坏的锁文件报 WATCH_LOCK_CORRUPT', async (t) => {  const { root, run } = cliFixture(t);
   const stateDir = path.join(root, 'scripts', '.run', 'mailbox-watch');
   fs.mkdirSync(stateDir, { recursive: true });
   fs.writeFileSync(path.join(stateDir, 'task-neko.stop'), `${new Date().toISOString()}\n`, 'utf8');
@@ -1235,5 +1236,188 @@ test('stop 后 wait 退出并清理自己的 presence', { timeout: 40_000 }, asy
   assert.notEqual(exit, 'timeout', 'stop 后 wait 应退出');
   await new Promise((resolve) => setTimeout(resolve, 200));
   assert.equal(fs.existsSync(presenceFile), false, 'stop 退出后应清理自己的 presence');
+  await stopAndWait(run);
+});
+
+/* ---------- v0.3.0 阶段 1：交接标记 v2 写方 + status 只读视图（决策路径不变） ---------- */
+
+test('写方 v2 交接标记：字段齐全、原子替换、无 .tmp 残留', async (t) => {
+  const root = temp(t);
+  const stateDir = path.join(root, 'state');
+  const file = path.join(stateDir, 'task-neko.handover');
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ pid: 1, at: Date.now() - 1000 }));
+
+  await writeHandoverMarker(stateDir, 'task', 'neko');
+  const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(parsed.v, 2);
+  assert.equal(parsed.state, 'handing-over');
+  assert.equal(typeof parsed.at, 'number');
+  assert.equal(parsed.pid, process.pid);
+  assert.equal(parsed.reason, null);
+  assert.equal(parsed.failedAt, null);
+  assert.deepEqual(fs.readdirSync(stateDir).filter((name) => name.endsWith('.tmp')), [], '原子替换不得留下 .tmp');
+});
+
+test('交接标记写失败不阻断（best-effort，阶段 1 静默无告警）', async (t) => {
+  const root = temp(t);
+  const stateDir = path.join(root, 'state');
+  fs.mkdirSync(path.join(stateDir, 'task-neko.handover'), { recursive: true }); // 标记路径被建成目录
+  await writeHandoverMarker(stateDir, 'task', 'neko'); // 不得抛
+  assert.equal(fs.statSync(path.join(stateDir, 'task-neko.handover')).isDirectory(), true);
+  assert.deepEqual(fs.readdirSync(stateDir).filter((name) => name.endsWith('.tmp')), []);
+});
+
+test('readHandoverState 归一化矩阵：none / legacy / handing-over / failed / corrupt / 可选字段容忍', async (t) => {
+  const root = temp(t);
+  const stateDir = path.join(root, 'state');
+  const file = path.join(stateDir, 'task-neko.handover');
+  fs.mkdirSync(stateDir, { recursive: true });
+  const now = Date.now();
+  const read = () => readHandoverState(stateDir, 'task', 'neko');
+
+  assert.equal((await read()).kind, 'none');
+
+  fs.writeFileSync(file, JSON.stringify({ pid: 7, at: now })); // v0.2.x 旧格式
+  let state = await read();
+  assert.equal(state.kind, 'legacy');
+  assert.equal(state.pid, 7);
+  assert.equal(state.reason, null);
+
+  fs.writeFileSync(file, JSON.stringify({
+    v: 2, state: 'handing-over', at: now, pid: 7, reason: null, failedAt: null,
+  }));
+  assert.equal((await read()).kind, 'handing-over');
+
+  fs.writeFileSync(file, JSON.stringify({
+    v: 2, state: 'failed', at: now - 9000, pid: 7, reason: 'handover-timeout', failedAt: now,
+  }));
+  state = await read();
+  assert.equal(state.kind, 'failed');
+  assert.equal(state.reason, 'handover-timeout');
+  assert.equal(state.failedAt, now);
+  assert.ok(state.ageMs >= 9000);
+
+  // 可选字段类型非法 → 容忍忽略；多余字段忽略
+  fs.writeFileSync(file, JSON.stringify({
+    v: 2, state: 'handing-over', at: now, pid: 'x', reason: 5, failedAt: 'y', extra: 1,
+  }));
+  state = await read();
+  assert.equal(state.kind, 'handing-over');
+  assert.equal(state.pid, null);
+  assert.equal(state.reason, null);
+  assert.equal(state.failedAt, null);
+
+  for (const bad of [
+    '{half-written',
+    JSON.stringify({ v: 3, state: 'handing-over', at: now }),
+    JSON.stringify({ v: 2, state: 'weird', at: now }),
+    JSON.stringify({ v: 2, state: 'handing-over' }),
+    JSON.stringify({ v: 2, state: 'handing-over', at: now + 60_000 }),
+    JSON.stringify({ pid: 1, at: now + 60_000 }),
+    'null',
+    '[]',
+  ]) {
+    fs.writeFileSync(file, bad);
+    assert.equal((await read()).kind, 'corrupt', bad);
+  }
+});
+
+test('读标记半写重试：旧写者非原子写不误判 corrupt', async (t) => {
+  const root = temp(t);
+  const stateDir = path.join(root, 'state');
+  const file = path.join(stateDir, 'task-neko.handover');
+  fs.mkdirSync(stateDir, { recursive: true });
+  const full = JSON.stringify({
+    v: 2, state: 'handing-over', at: Date.now(), pid: 7, reason: null, failedAt: null,
+  });
+  fs.writeFileSync(file, full.slice(0, 10)); // 旧写者先截断后写：先读到半截
+  const pending = readHandoverState(stateDir, 'task', 'neko');
+  await new Promise((resolve) => { setTimeout(resolve, 30); });
+  fs.writeFileSync(file, full); // 重试窗口（25ms + 50ms）内补完
+  assert.equal((await pending).kind, 'handing-over', '重试窗口内补完应读到完整标记');
+});
+
+test('status 输出 handover / handoverCorrupt（v2 / legacy / 损坏 / 无标记），且不写 stderr', async (t) => {
+  const { root, run } = cliFixture(t);
+  assert.equal(run(['ensure', '--no-auto-rearm']).status, 0);
+  const file = path.join(root, 'scripts', '.run', 'mailbox-watch', 'task-neko.handover');
+  const now = Date.now();
+  const status = () => run(['status']);
+
+  let raw = status();
+  assert.equal(raw.status, 0, raw.stderr);
+  let json = JSON.parse(raw.stdout);
+  assert.equal(json.handover, null);
+  assert.equal(json.handoverCorrupt, false);
+
+  fs.writeFileSync(file, JSON.stringify({
+    v: 2, state: 'handing-over', at: now, pid: 7, reason: null, failedAt: null,
+  }));
+  json = JSON.parse(status().stdout);
+  assert.equal(json.handover.state, 'handing-over');
+  assert.equal(json.handover.legacy, false);
+  assert.equal(typeof json.handover.ageMs, 'number');
+
+  fs.writeFileSync(file, JSON.stringify({ pid: 7, at: now }));
+  json = JSON.parse(status().stdout);
+  assert.equal(json.handover.state, 'handing-over', 'legacy 归一化为 handing-over');
+  assert.equal(json.handover.legacy, true);
+
+  fs.writeFileSync(file, '{half');
+  raw = status();
+  json = JSON.parse(raw.stdout);
+  assert.equal(json.handover, null);
+  assert.equal(json.handoverCorrupt, true);
+  assert.equal(raw.stderr.includes('WATCH_HANDOVER'), false, `status 不得写 stderr：${raw.stderr}`);
+
+  // 标记路径被建成目录（读错误而非解析错误）：status 仍须输出合法 JSON，按「标记不可用」处理
+  fs.rmSync(file, { force: true });
+  fs.mkdirSync(file);
+  raw = status();
+  assert.equal(raw.status, 0, raw.stderr);
+  json = JSON.parse(raw.stdout);
+  assert.equal(json.handover, null);
+  assert.equal(json.handoverCorrupt, true);
+  await stopAndWait(run);
+});
+
+test('阶段 1 函数边界：归一化读函数仅 status 调用，决策路径仍用旧 readHandoverMarker', () => {
+  const src = fs.readFileSync(watchScript, 'utf8');
+  assert.equal(src.split('await readHandoverState(stateDir, mode, agent)').length - 1, 1,
+    'readHandoverState 只能被 status 分支调用一次');
+  const start = src.indexOf('async function waitForSuccessor');
+  const end = src.indexOf('const KNOWN_FLAGS');
+  assert.ok(start > 0 && end > start, '定位 waitForSuccessor 区间失败');
+  const decision = src.slice(start, end);
+  assert.ok(decision.includes('readHandoverMarker(stateDir, mode, agent)'), '决策路径必须继续用旧读函数');
+  assert.equal(decision.includes('readHandoverState'), false, '决策路径不得调用新归一化函数');
+});
+
+test('阶段 1 决策不变：v2 标记同样只按 at 新鲜期等待（不消费 state）', { timeout: 40_000 }, async (t) => {
+  const { root, run } = cliFixture(t);
+  const stateDir = path.join(root, 'scripts', '.run', 'mailbox-watch');
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(path.join(stateDir, 'task-neko.handover'), `${JSON.stringify({
+    v: 2, state: 'handing-over', at: Date.now(), pid: process.pid, reason: null, failedAt: null,
+  })}\n`, 'utf8');
+
+  const startedAt = Date.now();
+  const child = spawn(process.execPath, [watchScript, 'ensure', '--agent', 'neko', '--interval-ms', '100'], {
+    cwd: root, env: { ...process.env, TEAMWORK_WATCH_NO_REARM: '0' }, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
+  child.stderr.on('data', () => {});
+
+  await new Promise((resolve) => { setTimeout(resolve, 4000); });
+  assert.equal(child.exitCode, null, 'v2 标记新鲜期内 ensure 不得提前拉起候选');
+  const exit = await Promise.race([
+    new Promise((resolve) => child.once('exit', resolve)),
+    new Promise((resolve) => setTimeout(() => resolve('timeout'), 15_000)),
+  ]);
+  assert.notEqual(exit, 'timeout', 'ensure 应在标记过期后完成');
+  assert.ok(Date.now() - startedAt >= 4800, '阶段 1 决策不变：仍等满 at 新鲜期');
+  assert.equal(JSON.parse(stdout).spawned, true);
   await stopAndWait(run);
 });

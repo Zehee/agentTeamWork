@@ -56,7 +56,7 @@
 | `roadmap` | `roadmap-status.mjs --json` | 顶层 `{enabled, designDir, file, milestonesDir, items, problems, warnings, archiveWarnings}`；`items[]`：`id / title / initiative / milestone / standalone / routeFact / dispatchEligibility / execution / openQuestions / chains` | 跨机 | 未启用时（仅 `--json`）返回 `{enabled:false}` 且退出 0（`scripts/roadmap-status.mjs:77-81`）；退出码 0 **不代表事项全部完成**（`:134,154`）；文件缺失抛 `ROADMAP_FILE_MISSING`，走 stderr、无 JSON；`items[]` 的大事项/里程碑只有 **id 无标题**，空骨架不输出；`unmappedActive` 未序列化 |
 | `worktree` | `worktree-sync.mjs status` | `mainRoot`、`localMailbox{dir,problems,abnormalChains,abnormal,archiveWarnings}`、`worktrees[]`：`alias / path / remote / registered / missing / conflictsMain / head / branch / detached / dirty(字符串数组) / mailboxAbnormal / activeTasks / activeReports / syncEligible` | 仅本机 | 只读（`scripts/worktree-sync.mjs:561-564`）；正常路径 exit 0，抛错时 exit 1；未注册树兜底行无 `conflictsMain` / `mailboxAbnormal`；**`remote:true` 行固定归“不可观测”**；异常展示取自 `localMailbox`（协议红项）与行内字段（本地运行态警示，见 §6），而非退出码 |
 | `gateLock` | `gate-lock.mjs status` | `{path, record\|null}`；`record` 含 `pid / owner / startedAt / channel / remoteRelease`，token 脱敏 | 仅本机 | 只读、不创建父目录（`scripts/gate-lock.mjs:1127-1139`）；**不做存活握手，证明不了持有者存活**；持锁时长可由 `startedAt` 计算；仓外需显式 `TEAMWORK_GATE_LOCK_PATH`（`:1061-1069`），故统一在主仓 cwd 执行 |
-| `task:<agent>` / `report:<coordinator>` | `mailbox-watch.mjs status`（每身份一次；**不再单独调 `pending`**） | `agent / mode / machine / mailboxRoot / stateDir / running / pid / stopRequested / sequence / activeChains / pending / waitPresences`（`waitPresences` 为 v0.2.3+ 字段，当前驾驶舱**未消费**；语义见 `docs/protocol.md`：只反映本机存在 `wait` 进程，无法证明它挂在哪个宿主会话下；含本 stateDir 全部身份的标记，消费前须按 `mode` + `agent` 过滤）；`pending` 含 `id / sequence / events / currentAssignments / nextRetryAt / attempts / firstNotifiedAt` | 仅本机、每身份一份 | 只读（`status` 分支不写任何文件），但内部会 `spawnSync git`（身份与主树核验）；`status` 输出已含 `pending`；pending 无 `createdAt`，但有 **`firstNotifiedAt`**；身份集 = 本机域 coordinator + `role=executor`（subagent 会被 `WATCH_NOT_REQUIRED` 拒绝）；主脑**不得传 `--agent`**，执行者传 `--mode task --agent <花名>` 且须与解析身份一致 |
+| `task:<agent>` / `report:<coordinator>` | `mailbox-watch.mjs status`（每身份一次；**不再单独调 `pending`**） | `agent / mode / machine / mailboxRoot / stateDir / running / pid / stopRequested / sequence / activeChains / pending / waitPresences / handover / handoverCorrupt`（`waitPresences` 为 v0.2.3+ 字段，当前驾驶舱**未消费**；语义见 `docs/protocol.md`：只反映本机存在 `wait` 进程，无法证明它挂在哪个宿主会话下；含本 stateDir 全部身份的标记，消费前须按 `mode` + `agent` 过滤）；`handover` / `handoverCorrupt` 为 **v0.3.0 新增只读字段**（`handover = {state, at, ageMs, reason, failedAt, legacy}`，无标记或损坏时为 `null`；`status` 不写 stderr，损坏只通过 `handoverCorrupt` 暴露；语义见 `docs/watch-handover-design.md`）；`pending` 含 `id / sequence / events / currentAssignments / nextRetryAt / attempts / firstNotifiedAt` | 仅本机、每身份一份 | 只读（`status` 分支不写任何文件），但内部会 `spawnSync git`（身份与主树核验）；`status` 输出已含 `pending`；pending 无 `createdAt`，但有 **`firstNotifiedAt`**；身份集 = 本机域 coordinator + `role=executor`（subagent 会被 `WATCH_NOT_REQUIRED` 拒绝）；主脑**不得传 `--agent`**，执行者传 `--mode task --agent <花名>` 且须与解析身份一致 |
 
 ### 1.2 主进程只读源（配置 / 文件清单）
 
@@ -126,7 +126,8 @@
 规则：
 
 - **版本握手**：快照用 `snapshotSchemaVersion`，实例记录用 `instanceSchemaVersion`（§7.2），两者不得混用；
-  骨架发现快照版本不匹配即显式报错，不尽力渲染。
+  骨架发现快照版本不匹配即显式报错，不尽力渲染。**只增可选字段不升版**：v0.3.0 给 watcher 投影新增
+  `handover` / `handoverCorrupt` 属只增可选字段，旧消费者忽略即可，故 `snapshotSchemaVersion` 仍为 `1`。
 - **key 唯一性**：`chainKey = "<machine>:<base>"`（单机 `scope.machine === null` 时用 `_local`）、`itemKey = item.id`、
   `watcherKey = "<mode>:<agent>"`、`fileKey = "<machine>:<kind>/<name>"`（全局文件 machine = `_global`）。
   **同 key 的 `area` 可翻转**：`m1:task/demo-v1-boss@neko.md` 从 `task/` 移到 `task/archive/` 时 key 不变、
@@ -187,7 +188,7 @@
 | `roadmap_item_changed` | `roadmap` | `openQuestions` / `dispatchEligibility` / `execution` 变化 | 取命令实际值 |
 | `delegation_added` / `delegation_archived` | `files` | 委派单文件出现 / `area` 翻转 | **只列文件与区域**，不解析机间连线（文件名解析未授权） |
 | `worktree_changed` | `worktree` | 行内 `head` / `branch` / `dirty` 变化 | 描述“工作树内容变化”，**不推断是否在工作** |
-| `watcher_changed` | 各 watcher 源 | `running` / `stopRequested` / `sequence` / `pending` 变化 | 取命令实际值 |
+| `watcher_changed` | 各 watcher 源 | `running` / `stopRequested` / `sequence` / `pending` / `handover.state` 变化 | 取命令实际值；`handover.state` 为 v0.3.0 新增（无标记 / 损坏时为 `null`） |
 | `gate_lock_changed` | `gateLock` | `record` 出现 / 消失 / `owner` 变化 | 不推断持有者存活 |
 | `definition_changed` | `config` | `roster.rev` 变化 | 结构重排提示 |
 
@@ -250,6 +251,8 @@
    空时写“无协议级异常”，并注明这不等于一切正常。
    **本地运行态不判红**：watcher `running:false` / `stopRequested`、工作树 `missing` / `conflictsMain`
    在本机运行态区以中性/警示样式展示；`file_rewritten` 另列“面板侧观察”。
+   v0.3.0 起 watcher 的 `handover.state = failed`（上次换代失败）同样**只展示不判红**；展示优先级为
+   `stop` 文件 > 锁 running > `handover`（锁在跑时不显示“换代中”）。
 3. **任务链矩阵 + 版本轨**：可展开任务书 / 报告路径；正文经 §7.4 白名单文件端点按需加载
    （按快照条目的 `root` + `rootRelPath` 请求）。
 4. **路线图双轴**：大事项 id → 里程碑 id → 事项；**原样展示 `roadmap-status` 的 `problems` / `warnings`（含 code/detail）**，

@@ -770,6 +770,19 @@ export async function ensureReport(statePath, baselineState, delivered = null) {
 /** 换代交接标记的新鲜期：标记在场且未过期 = 换代进行中，ensure/wait 等满这段窗口再决定是否拉起。 */
 const HANDOVER_FRESH_MS = 5000;
 
+/** Windows 上 rename 覆盖可能因目标被占用（杀毒 / 索引 / 并发读者）瞬态失败：短退避重试。 */
+async function renameWithRetry(from, to, attempts = 5) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await fs.rename(from, to);
+      return;
+    } catch (error) {
+      if (attempt >= attempts || !['EPERM', 'EBUSY', 'EACCES'].includes(error.code)) throw error;
+      await sleep(20 * attempt);
+    }
+  }
+}
+
 /** 换代交接标记：旧 worker 拉起继任者前写入，继任者落锁即清除；供 ensure/wait 识别交接空窗。 */
 function readHandoverMarker(stateDir, mode, agent) {
   try {
@@ -783,16 +796,74 @@ function readHandoverMarker(stateDir, mode, agent) {
   }
 }
 
-async function writeHandoverMarker(stateDir, mode, agent) {
+/**
+ * 写换代交接标记（v2 格式，原子替换）。
+ * 阶段 1（0.3.0）：只写 handing-over；全程 best-effort 且**静默**——写失败不阻断换代、不发告警。
+ * 决策路径（ensure / wait / worker）仍只读 `at`（readHandoverMarker），不消费 state。
+ */
+export async function writeHandoverMarker(stateDir, mode, agent) {
+  const file = handoverPathFor(stateDir, mode, agent);
+  const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
   try {
     await fs.mkdir(stateDir, { recursive: true });
-    await fs.writeFile(
-      handoverPathFor(stateDir, mode, agent),
-      `${JSON.stringify({ pid: process.pid, at: Date.now() })}\n`, 'utf8',
-    );
+    await fs.writeFile(tmp, `${JSON.stringify({
+      v: 2, state: 'handing-over', at: Date.now(), pid: process.pid, reason: null, failedAt: null,
+    })}\n`, 'utf8');
+    await renameWithRetry(tmp, file);
   } catch {
     // 标记只是提示：写不进去不阻断换代，退回锁文件/状态文件迹象 + 1s 轮询
+    await fs.rm(tmp, { force: true }).catch(() => {});
   }
+}
+
+const HANDOVER_NONE = { kind: 'none', at: null, pid: null, reason: null, failedAt: null, ageMs: null };
+const HANDOVER_CORRUPT = { kind: 'corrupt', at: null, pid: null, reason: null, failedAt: null, ageMs: null };
+
+/**
+ * 读换代标记并归一化——**仅 `status` 分支调用**（决策路径继续用 readHandoverMarker，只读 `at`）。
+ * 返回 `{ kind: 'none' | 'legacy' | 'handing-over' | 'failed' | 'corrupt', at, pid, reason, failedAt, ageMs }`。
+ * 半写重试：解析失败时短重试（旧写者用非原子 writeFile，可能读到半截 JSON）；ENOENT 不重试。
+ * 不写 stderr、不发告警（status 保持纯只读 + 纯 JSON）。
+ */
+export async function readHandoverState(stateDir, mode, agent) {
+  const file = handoverPathFor(stateDir, mode, agent);
+  let parsed;
+  let parsedOk = false;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    let raw;
+    try {
+      raw = await fs.readFile(file, 'utf8');
+    } catch (error) {
+      if (error.code === 'ENOENT') return { ...HANDOVER_NONE };
+      // 路径异常（如被建成目录）/ 无权限：标记不可用，status 不得因此崩溃（fail-soft）
+      return { ...HANDOVER_CORRUPT };
+    }
+    try {
+      parsed = JSON.parse(raw);
+      parsedOk = true;
+      break;
+    } catch {
+      if (attempt < 3) await sleep(25 * attempt);
+    }
+  }
+  if (!parsedOk || parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ...HANDOVER_CORRUPT };
+  }
+  const at = parsed.at;
+  if (!Number.isInteger(at) || at > Date.now() + 2000) return { ...HANDOVER_CORRUPT };
+  const positiveInt = (value) => (Number.isInteger(value) && value > 0 ? value : null);
+  const base = {
+    at,
+    pid: positiveInt(parsed.pid),
+    reason: typeof parsed.reason === 'string' ? parsed.reason : null,
+    failedAt: Number.isInteger(parsed.failedAt) ? parsed.failedAt : null,
+    ageMs: Math.max(0, Date.now() - at),
+  };
+  // 旧格式（无 v）：只认 at，归一化为 legacy；state / reason / failedAt 一律忽略
+  if (parsed.v === undefined) return { kind: 'legacy', ...base };
+  if (parsed.v !== 2) return { ...HANDOVER_CORRUPT };
+  if (parsed.state === 'handing-over' || parsed.state === 'failed') return { kind: parsed.state, ...base };
+  return { ...HANDOVER_CORRUPT };
 }
 
 async function stopRequested(stateDir, mode, agent) {
@@ -1017,6 +1088,8 @@ async function main() {
       fail('WATCH_STATE_CORRUPT', `${statePath}: ${error.message}`);
     }
     lock = await readWorkerLockWithRetry(stateDir, mode, agent);
+    // 换代标记的归一化视图只给 status（决策路径不消费 state，见 readHandoverState 注释）
+    const handoverState = command === 'status' ? await readHandoverState(stateDir, mode, agent) : null;
     const result = command === 'pending' ? state.pendingNotification : {
       agent,
       mode,
@@ -1032,6 +1105,16 @@ async function main() {
       // 只反映本机存在 wait 进程，无法证明它挂在哪个宿主会话下；正常情况下 alive=false 或空列表
       // 说明没在跑或已退出未重挂（时钟回拨、pid 复用、休眠与并发读写可能造成短暂误判）
       waitPresences: await readWaitPresences(stateDir),
+      // 换代交接标记的只读视图（v0.3.0）：无标记 / 损坏时为 null；legacy 表示 v0.2.x 旧格式
+      handover: handoverState.kind === 'none' || handoverState.kind === 'corrupt' ? null : {
+        state: handoverState.kind === 'legacy' ? 'handing-over' : handoverState.kind,
+        at: handoverState.at,
+        ageMs: handoverState.ageMs,
+        reason: handoverState.reason,
+        failedAt: handoverState.failedAt,
+        legacy: handoverState.kind === 'legacy',
+      },
+      handoverCorrupt: handoverState.kind === 'corrupt',
     };
     console.log(JSON.stringify(result ?? { status: 'empty' }, null, 2));
     return 0;

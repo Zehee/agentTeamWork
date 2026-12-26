@@ -443,16 +443,26 @@
       var ws = safeArr(local().watchers);
       var running = 0;
       var pending = 0;
+      var handing = 0;
+      var failed = 0;
       for (var w = 0; w < ws.length; w++) {
         if (ws[w] && ws[w].running) running++;
         if (ws[w] && ws[w].pending) pending++;
+        // 换代标记只作展示：锁 running 时以 running 为准（展示优先级 stop > running > handover）
+        var ho = ws[w] && ws[w].handover;
+        if (ho && !ws[w].running && ho.state === 'handing-over') handing++;
+        if (ho && !ws[w].running && ho.state === 'failed') failed++;
       }
       dom.watchersBar.appendChild(ce('span', 'barsep'));
       var wl = ce('span', 'srccap');
       wl.setAttribute('data-state', running === ws.length ? 'ok' : 'timeout');
       wl.appendChild(ce('span', 'dot ' + (running === ws.length ? 'dot--ok' : 'dot--warn')));
-      wl.appendChild(ce('span', '', 'watcher ' + running + '/' + ws.length + ' 运行' + (pending ? ' · 待接住 ' + pending : '')));
-      wl.title = '每身份 watcher 的只读快照（running / stopRequested / sequence / pending）';
+      wl.appendChild(ce('span', '', 'watcher ' + running + '/' + ws.length + ' 运行'
+        + (pending ? ' · 待接住 ' + pending : '')
+        + (handing ? ' · 换代中 ' + handing : '')
+        + (failed ? ' · 上次换代失败 ' + failed : '')));
+      wl.title = '每身份 watcher 的只读快照（running / stopRequested / sequence / pending / handover）；'
+        + '换代失败只展示不判红';
       dom.watchersBar.appendChild(wl);
     }
   }
