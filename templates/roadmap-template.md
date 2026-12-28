@@ -1,7 +1,7 @@
 # 开发路线图（只记待完成目标；完成 = 撤出本文件）
 
-> 本文件位于**项目外设计文件夹**（`roadmap.designDir`，默认 `../design` 平级目录；
-> `"."` = 仓内布局）。语法与工具契约见 `docs/roadmap-design.md`。
+> 本文件位于 `roadmap.designDir` 指定的设计目录内（默认项目仓根下 `design/`，在仓内、框架目录之外，随项目 Git 管理同步）。
+> 语法与工具契约见框架文档 `docs/roadmap-design.md`。
 > `check-roadmap.mjs` 机检、`roadmap-status.mjs` 只读查询；任务状态一律由信箱推导，
 > 本文件不记状态。
 > 下方示例整体缩进书写 = **惰性内容**（解析器只认顶格锚定行，缩进示例不会被

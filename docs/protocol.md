@@ -189,8 +189,11 @@
   `--state-dir <主仓>/<config.stateDir>/mailbox-watch`（默认 `<主仓>/scripts/.run/mailbox-watch`，
   注意是状态目录下的 `mailbox-watch` 子目录，不是 `config.stateDir` 本身）；**执行者**再显式传
   `--agent <花名>`，**主脑不得传 `--agent`**（主脑身份只能由主树/身份文件解析，CLI 指定会被
-  `WATCH_BAD_ARGS` 拒绝）。从执行树调用与从主仓调用解析到的身份与默认参数可能不同，混用会形成
-  同身份两条 worker 链互踢。
+  `WATCH_BAD_ARGS` 拒绝）。参数语义：`--state-dir` 省略时默认即 `<主仓>/<config.stateDir>/mailbox-watch`，
+  故显式传默认值与省略等价；`--mode` 若显式传必须与当前解析角色模式一致（主脑 `report`、执行者 `task`），
+  不一致才报 `WATCH_BAD_ARGS`；执行者显式 `--agent` 会**优先于树内身份文件**解析（不会与身份文件比对报错），
+  适合跨树查状态，但在本树布防若填错花名会静默指向他人信箱，务必填本人花名。从执行树调用与从主仓调用
+  解析到的身份与默认参数可能不同，混用会形成同身份两条 worker 链互踢。
 - 发现同身份多实例时的标准收敛：`stop`（显式 `--state-dir`）→ 核实无同身份残留 node 进程 →
   `ensure` → `pending`/`ack` → `wait --after-sequence <本次已 ack 或最近已处理的序号>`（有 pending 先按上文
   处理，不要用「当前最大序号」）。worker 换代时先写交接标记

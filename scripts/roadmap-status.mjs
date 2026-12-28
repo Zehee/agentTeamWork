@@ -80,7 +80,7 @@ async function main() {
     return 0;
   }
   const baseDir = mainRoot ?? process.cwd();
-  // 设计文档可位于项目外（designDir 默认 ../design）；file/milestonesDir 相对设计文件夹
+  // 设计目录默认在项目仓内 design/（designDir 默认 design）；file/milestonesDir 相对设计目录
   const roadmapPaths = resolveRoadmapPaths(config.roadmap, baseDir);
   let text;
   try {

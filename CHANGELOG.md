@@ -6,7 +6,28 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)（1.0 前为 0.x，API/协议
 不保证兼容）；版本事实源 = git tag `v<semver>`（不另设 VERSION 文件，避免漂移）。
 
-## [Unreleased]
+## [0.4.0] - 2026-12-28
+
+### 新增（主脑一句话引导接入）
+
+- README 顶部新增 AI 主脑入口，一句话把被用户任命为主脑的 AI 会话引导到一次性初始化短手册 `docs/agent-onboarding.md`（仅首次接入或本机首次加入时读取执行，日常会话与执行者勿执行；当前 203 行）。
+
+### 变更（默认值与行为）
+
+- `roadmap.designDir` 默认值由 `'../design'`（项目外平级目录，不在仓内、不受本仓 Git 跟踪、多机无法共享）改为 `'design'`（项目仓根下 `design/`，位于仓内、框架目录之外，随项目 Git 同步）；旧配置未显式设置 `designDir` 时的布局歧义由预检保护，绝不静默切换。
+- 新接入示例与引导的活路线图默认文件名采用 ASCII 的 `roadmap.md`（示例配置与 `docs/roadmap.md` 同步）。`file`/`milestonesDir` 仍是必填配置项（answers `roadmap.enable` 也须显式写出，推荐值为 `roadmap.md` / `milestones`），代码未设硬编码默认文件名；显式写了 `designDir` 且不命中「仓内 `designDir` 同名 `design/` 前缀嵌套」或「框架目录内 `designDir`」守卫的存量配置（含中文文件名如 `开发路线图.md`）完全兼容、不做改动；存在布局歧义或命中守卫的配置则由 init 预检显式拒绝并给出按真实解析路径计算的修正选项，绝不静默切换或重命名旧文件。
+- `init` 的 `FRAMEWORK_COPY_SOURCES` 补齐 `scripts/cockpit.mjs`、`cockpit.cmd`、`cockpit.sh`：复制后在目标仓 `scripts/agentTeamWork/` 内即可通过 `node scripts/agentTeamWork/scripts/cockpit.mjs --launch` 或同级启动器启动驾驶舱，无需依赖外部框架目录，也不占用目标仓根目录的启动器文件名。两个启动器现在会先 `cd` 到自身所在目录再启动，从任意 cwd 调用都能定位主仓（直接运行 `cockpit.mjs` 仍需在仓内目录下）；`cockpit.cmd` 透传 `node` 的真实退出码（`endlocal & exit /b %RC%`），启动失败不再被误报为退出码 0。
+
+### 阶段一（主脑引导短手册与 CI）
+
+- `docs/agent-onboarding.md` 从 522 行精简为 203 行可执行短手册：仅被用户任命的主脑在首次接入/本机首次加入时读取；写盘前宿主能力契约（受跟踪后台任务完成可唤醒是自动布防必需能力，默认推荐支持受跟踪 `wait` 的宿主；桌面 GUI/subagent/驾驶舱可选；缺能力须写盘前说明，用户明确接受人工 `pending` 轮询时只交付「已配置、人工 pending 轮询」口径，第 8/9 节统一为各自会话每轮手动 `pending` → 保存计划/TODO → `ack` → 处理、不挂 `wait`、不写自动布防或「团队已就绪」）；`--inspect` 只读检查（`roadmap.migration` 仅 `enabled=true` 时存在）与 fresh/join/existing/flat、名册、roadmap/transport/upstream 默认值；无初始 commit 时要求用户先完成包含项目代码的初始 commit（主脑不代做基线提交）；默认最多一轮集中提问，桌面 GUI 自动化永远需单独明确授权；系统临时目录严格 answers JSON（示例明确标注仅对应 `fresh` + 无 upstream + 不启用路线治理并附场景替换表：`existing`/`flat` 保持成员省略 `executors`、有 upstream 默认 `fetch`、未启用 roadmap 写 `disable`；`roadmap.enable` 必须显式写 `designDir`/`file`/`milestonesDir`，`designDir` 相对主仓根、后两者相对 `designDir`）；先 `--plan --answers` 检查 blockers/warnings/config/actions/worktrees/commitPaths/commitCommands/nextActions，有 blocker 不得 apply 且 roadmap migration 按输出精准询问；首次刷新前用 `<FW_TMP>`、成功后统一 `<REPO>/scripts/agentTeamWork/scripts`；`commitAuthorized=true` 优先按 apply 输出 `commitCommands` 的结构化 `{ cwd, argv }` 逐条执行路径限定 `git add`/`git commit`（不拼用户路径进 shell、不从 `nextActions` 猜命令，`commitPaths` 已精确到受管文件集合，仍核对用户原暂存区并保留 `nothing to commit` 幂等分支）；`commitAuthorized=false` 时 `current-head` 且条目 `scheduled=true` 直接按计划中的真实 SHA 命令建树（无需 `INIT_SHA`），仅 `awaiting-commit` 或无 `scheduled` 暂缓并交付待补建；按 `worktrees.items[].commands` 的结构化 argv 执行（复用树先 sync 再 identity-init，blocked/pending/`scheduled=false` 不执行）；主脑 `ensure` → `pending`/`ack` → 自动模式以刚 ack 批次序号挂当前会话受跟踪 `wait`；执行者查重先跑 `doctor --json`，只有 `armed: true` 才视为已布防并跳过，`worker-only`/`wait-only`/`stopped`/`blocked` 均需诊断恢复（`wait-only` 优先在已有会话/窗口补 `ensure`，不重复开窗），三层退阶（CLI 独立终端 / 按“能看屏+模拟键鼠”意图识别且探活授权的桌面自动化+每步核对焦点防串窗+2 分钟或 3 次无进展止损 / 一执行者一卡标准操作卡，主脑已知值全部展开，通知 id/sequence 等运行时值由执行者从 `pending`/`status` 实际输出读取代入）；`doctor --json` 验收口径（`summary.ok` 仅在 `status=ok` 时为 true、`worker-only`/`wait-only` 未完全布防、`waitObserved` 仅本机进程观测、remote/subagent 不要求本机 `wait`、旧副本残留以 warning+清单披露且不自动删除、用户操作卡期间不空等）；仅本次在 `os.tmpdir()` 新建的临时 clone 可删除，用户提供的本地框架目录必须保留；驾驶舱与简洁交付总结、异常恢复原则。删除已收回代码的手写名册 JSON、`validateTeamworkConfig` 校验、`<MACHINE_FLAG>`、手工拼 commitPaths 与 init 内部错误处理等细节。
+- 新增 `.github/workflows/test.yml`：`pull_request` 与 `push main` 触发，`fail-fast: false` 矩阵 `ubuntu-latest` / `windows-latest` / `macos-latest` × Node `18` / `24`，无需 `npm install`，依次运行 smoke / lifecycle / watcher-review / integration-review 四套件，单 job 超时 30 分钟，`GIT_TERMINAL_PROMPT=0`，仅 `contents: read` 权限。
+- README 快速开始对齐 inspect/plan/apply/doctor 流程，同步 `commitCommands`/精确 `commitPaths`/`doctor summary.ok` 口径，旧 CLI 命令路径统一双引号；保留一句话入口与旧 CLI 兼容说明；核心机制表新增只读体检 `doctor.mjs`（`worker-only` 未完全布防、`summary.ok` 仅 `status=ok`）；文档索引补 CI 与 Runbook 新流程说明。集成审查契约测试校验短手册行数、answers 示例合法性与场景替换表、commitCommands/commitPaths、人工轮询、当前 HEAD 建树、doctor armed/wait-only 口径与 CI 配置（测试总数 393）。
+
+### 阶段一（确定性初始化计划、只读体检与安全收敛）
+
+- `init.mjs` 新增只读 `--inspect --dir` 与 `--plan --answers <file> --dir`、`--yes --answers`（严格白名单 answers schema、与执行共用同一确定性计划器、执行前重新 inspect/预检；init 自身绝不 git commit/add/push 或自动建树，不执行 `git worktree add`）：计划输出 `commitPaths` 精确受管文件集合（配置、`AGENTS.md`、`.gitignore`、信箱/委派逐项 `.gitkeep`、框架副本逐文件清单、本次新建或变更纳入的活路线图/`.gitkeep`，不含目录通配）与 `commitCommands`（结构化 `{cwd,argv}`：`git add --` 与 `git commit -m ... --` 两步，特殊路径原样保留在 argv 中，`nextActions` 不再拼接用户路径 shell 命令；host/路径控制字符拒绝）；answers 模式显式成员字段直接进入非破坏合并（省略 `executors` 沿用现有本机固定执行者、显式 `[]` 才清空；remote/subagent 只增改不删、本地转 remote 删除 worktree）；旧 CLI 不带 `--force` 保持 kept 兼容；`--force` 改为非破坏合并（同名字段与未列出的 remote executor/subagent 保留，本机固定 executor 显式增删仍生效，候选名册先校验后落盘）；未显式 `--machine` 时先按 host 匹配既有机器段；flat 模式不带 `--machine` 假参数，显式 host 漂移非 force 拒绝、force 迁移联邦同步本机 host 并清除本地 agent host 字段、保留真正 remote executor 的 host；worktree 计划在未授权 commit 但当前 HEAD 已完整包含计划产物时输出 `current-head`（条目可 `scheduled` 并按真实 SHA 命令执行），仅 `awaiting-commit` 时输出 `pending` 且不给建树命令，无初始提交时阻断；复用树基线落后须先 `worktree-sync sync`；显式 roadmap 路径/`milestonesDir` 变更且旧活路线图或旧任务图目录仍有内容（仅 `.gitkeep` 视为空）时以 `INIT_ROADMAP_MIGRATION` 阻断并给出真实路径，旧默认外置 `<repo>/../design/<file>` 仍存在同样拦截，绝不静默切换或移动旧文件；`designDir`/路线图文件/任务图目录不得写入 `.git`、框架副本目录及其真实路径（含 junction/symlink），框架复制目标逃逸同样零写盘拒绝（`INIT_CONFIG_INVALID` / containment blocker）；分发复制清单去掉 `scripts/test` 与根 `README.md`，assets 仅保留驾驶舱实际 serve 的四文件并加入 `doctor.mjs`，旧版复制残留（`README.md`、`scripts/test`、品牌 assets 等）在 init 以 `INIT_LEGACY_COPY_RESIDUE` warning + `actions.framework.legacyResidue` 清单披露、绝不自动删除；新增只读零依赖 `scripts/doctor.mjs`（覆盖 config/运行文件/chain/worktree/roadmap/本机 watcher worker 与 waitPresences，区分 configured/workerRunning/waitObserved/blocked、worker-only 未完全布防与 0/1/2 退出码；必需运行文件须为普通文件、版本文件空/目录报 `RUNTIME_VERSION_INVALID`；同一根因去重为单条 issue、warnings 时 `summary.ok=false` 仅 `status=ok` 为 true；旧复制残留以 `RUNTIME_LEGACY_COPY_RESIDUE` warning + `runtimeFiles.legacyResidue` 清单披露；目标仓只执行仓内框架副本工具、未注册固定树告警、子进程使用最小干净环境）；nextSteps 自检改为仓内 doctor；测试扩充至 399 例。
+- `docs/protocol.md`、`docs/cockpit-design.md` 与 README 补充对齐 `--agent` 真实解析优先级（显式执行者 `--agent` 优先于树内身份文件，非冲突报错）与 `--state-dir` 默认等价关系；Runbook 的布防与上岗命令统一不传 `--agent`，靠正确 cwd + 身份文件解析（主脑仅 `--mode report`）。
 
 ## [0.3.1] - 2026-12-26
 
@@ -174,7 +195,14 @@
   设计文档默认外置（`roadmap.designDir`，默认 `../design`）
 - `init` 开箱即用：名册/信箱骨架/框架随仓分发/AGENTS 注入/设计目录惰性模板
 
-[Unreleased]: https://github.com/Zehee/agentTeamWork/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/Zehee/agentTeamWork/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Zehee/agentTeamWork/compare/v0.3.1...v0.4.0
+[0.3.1]: https://github.com/Zehee/agentTeamWork/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/Zehee/agentTeamWork/compare/v0.2.6...v0.3.0
+[0.2.6]: https://github.com/Zehee/agentTeamWork/compare/v0.2.5...v0.2.6
+[0.2.5]: https://github.com/Zehee/agentTeamWork/compare/v0.2.4...v0.2.5
+[0.2.4]: https://github.com/Zehee/agentTeamWork/compare/v0.2.3...v0.2.4
+[0.2.3]: https://github.com/Zehee/agentTeamWork/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/Zehee/agentTeamWork/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/Zehee/agentTeamWork/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Zehee/agentTeamWork/compare/v0.1.0...v0.2.0

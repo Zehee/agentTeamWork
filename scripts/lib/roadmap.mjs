@@ -14,7 +14,7 @@ import { compareTaskVersions } from './task-protocol.mjs';
 export const ITEM_ID_RE = AGENT_ID_RE;
 
 /**
- * 解析路线治理路径：designDir 相对主仓根（或绝对路径，允许项目外设计文件夹）；
+ * 解析路线治理路径：designDir 相对主仓根（默认 design，位于项目仓内；兼容显式绝对路径或含 '..' 路径）；
  * file / milestonesDir 相对 designDir（已校验为不含 '..' 的相对路径）。
  */
 export function resolveRoadmapPaths(roadmap, repoRoot) {

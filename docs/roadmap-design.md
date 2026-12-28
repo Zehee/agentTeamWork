@@ -12,15 +12,25 @@
 
 ## 1. 设计文档位置与活路线图语法（机器可解析）
 
-设计文档默认落在**项目外平级 `design` 文件夹**（`roadmap.designDir` 默认 `../design`，
-相对主仓根；可配置为绝对路径或任意相对路径）。`roadmap.file` 与 `roadmap.milestonesDir`
-均相对 `designDir`，且不得再含 `..` 逃逸设计文件夹。`designDir: "."` 表示沿用仓内布局。
+设计目录默认在项目仓根下 `design/`（`roadmap.designDir` 默认 `design`，相对主仓根），位于
+项目仓内、框架副本目录 `scripts/agentTeamWork/` 之外，随项目 Git 同步。`roadmap.file` 与
+`roadmap.milestonesDir` 均相对 `designDir`，且不得再含 `..` 逃逸设计目录（不要在其中重复
+叠加 `design/` 前缀）。为兼容旧配置，`designDir` 仍允许绝对路径、含 `..` 的相对路径或 `"."`
+（设计目录直接取仓根），但仓外目录不受本仓 Git 跟踪、多机不共享，新配置不推荐。
 
-> **升级提示**：旧配置若形如 `{ "file": "design/开发路线图.md", "milestonesDir": "design/milestones" }`
-> 且未配置 `designDir`，升级后会按默认 `../design` 解析（找不到文件 → `ROADMAP_FILE_MISSING`，
-> 路径显式可见）。迁移二选一：① 设计文档迁至项目外平级 `design/`，改为
-> `{ "file": "开发路线图.md", "milestonesDir": "milestones" }`；② 保留仓内布局，显式加
-> `"designDir": "."`。
+> **升级提示**：`init` 对**未显式写 `designDir`** 且存在下列任一情况的旧配置一律显式拦截
+> （`INIT_ROADMAP_MIGRATION`，预检在任何写盘前完成），并在报错中给出按实际计算路径的迁移选项：
+> ① `file` / `milestonesDir` 带 `design/` 前缀（Windows 下大小写不敏感，默认 `design` 会拼出 `design/design`）；
+> ② 仓根下 `<repo>/<file>` 旧文件已存在；③ 旧默认外置目录 `<repo>/../design/<file>` 仍存在
+> （防止旧默认 `../design` 存量路线图被静默切到仓内新建的空模板而孤立）。
+> 迁移选项按真实解析路径给出：仓内旧布局通常选显式 `"designDir": "."` 保持 `file` 原值不动（原路径不变），
+> 或满足前缀条件时选 `"designDir": "design"` 并去掉前缀；旧外置文件可选显式 `"designDir": "../design"`
+> 原位保留（不受本仓 Git 跟踪），或**人工先把旧文件与任务图移入仓内 `design/`** 再显式写
+> `"designDir": "design"` 重跑（init 绝不自动搬文件）。显式写了 `designDir` 但拼出 `design/design`
+> 双层前缀（如 `designDir: "design"` + `file: "design/roadmap.md"`）或把 `designDir` 放进框架副本目录
+> `scripts/agentTeamWork/` 内同样会被拦截——其中「双前缀命名守卫」只针对**仓内 `designDir`**；仓外显式 `designDir`
+> （如 `"designDir": "../design"` 配原 `file`/`milestonesDir`）按用户字面路径尊重，不会被该命名守卫拦截。未重跑 `init` 直接调用 `check-roadmap` / `roadmap-status`
+> 时按默认 `designDir: "design"` 解析，找不到文件会显式报 `ROADMAP_FILE_MISSING`，不会静默改读。
 
 ```markdown
 # 开发路线图（只记待完成目标；完成 = 撤出本文件）

@@ -342,6 +342,8 @@ test('init 不复制 .git，忽略自定义 stateDir，identity 可修复 gitign
   const root = tempDir('atw-init-artifact-');
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   spawnSync('git', ['init', '-q', root]);
+  spawnSync('git', ['config', 'user.email', 'lifecycle@example.invalid'], { cwd: root });
+  spawnSync('git', ['config', 'user.name', 'Lifecycle Test'], { cwd: root });
   fs.writeFileSync(path.join(root, 'teamwork.config.json'), JSON.stringify({
     stateDir: 'custom-state',
     machines: [{
@@ -349,6 +351,8 @@ test('init 不复制 .git，忽略自定义 stateDir，identity 可修复 gitign
       agents: [{ id: 'boss', role: 'coordinator' }],
     }],
   }));
+  spawnSync('git', ['add', '--', 'teamwork.config.json'], { cwd: root });
+  spawnSync('git', ['commit', '-q', '-m', 'baseline'], { cwd: root });
   const init = spawnSync(process.execPath, [
     path.join(scriptsDir, 'init.mjs'), '--yes', '--coordinator', 'boss', '--machine', 'review',
   ], { cwd: root, encoding: 'utf8' });

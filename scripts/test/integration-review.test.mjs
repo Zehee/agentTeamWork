@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { normalizeAnswers, sanitizeMachineId } from '../init.mjs';
 import { parseRoadmap } from '../lib/roadmap.mjs';
 import { validateTeamworkConfig } from '../lib/teamwork-config.mjs';
 
@@ -76,6 +78,64 @@ function parseJson(result) {
   } catch {
     return null;
   }
+}
+
+function baseEnv(extra = {}) {
+  return {
+    ...process.env,
+    TEAMWORK_CONFIG: '',
+    TEAMWORK_AGENT: '',
+    TEAMWORK_HOST: '',
+    TEAMWORK_WATCH_NO_REARM: '1',
+    ...extra,
+  };
+}
+
+function snapshotTree(root) {
+  const entries = {};
+  const walk = (current) => {
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      const full = path.join(current, entry.name);
+      const rel = path.relative(root, full).split(path.sep).join('/');
+      if (entry.isDirectory()) {
+        entries[`${rel}/`] = 'dir';
+        walk(full);
+      } else if (entry.isFile()) {
+        entries[rel] = createHash('sha256').update(fs.readFileSync(full)).digest('hex');
+      } else {
+        entries[rel] = 'other';
+      }
+    }
+  };
+  walk(root);
+  return entries;
+}
+
+function spawnBackground(script, args, cwd, extraEnv = {}) {
+  return spawn(process.execPath, [path.join(scriptsDir, script), ...args], {
+    cwd,
+    env: baseEnv(extraEnv),
+    windowsHide: true,
+    stdio: 'ignore',
+  });
+}
+
+async function stopChild(child) {
+  if (!child || child.exitCode !== null) return;
+  child.kill();
+  await Promise.race([
+    new Promise((resolve) => child.once('exit', resolve)),
+    new Promise((resolve) => { setTimeout(resolve, 5_000); }),
+  ]);
+}
+
+async function waitFor(predicate, timeoutMs = 15_000, intervalMs = 100) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return true;
+    await new Promise((resolve) => { setTimeout(resolve, intervalMs); });
+  }
+  return false;
 }
 
 const ROADMAP_TEXT = [
@@ -249,7 +309,7 @@ test('roadmap：仅归档历史链坐标归属错误跳过；坏标题重置归�
   assert.equal(noOwner.length, 2, JSON.stringify(questionParsed.problems));
 });
 
-test('init：旧 roadmap 配置无 designDir 且仓内旧文件存在时拒绝生成外置空模板', (t) => {
+test('init：旧 roadmap 配置无 designDir 且仓内旧文件存在时拒绝生成错位空模板', (t) => {
   const root = tempDir(t, 'atw-review-migration-');
   const repo = initGitRepo(path.join(root, 'repo'));
   writeJson(path.join(repo, 'teamwork.config.json'), {
@@ -262,6 +322,8 @@ test('init：旧 roadmap 配置无 designDir 且仓内旧文件存在时拒绝�
   });
   fs.mkdirSync(path.join(repo, 'design'), { recursive: true });
   fs.writeFileSync(path.join(repo, 'design', 'roadmap.md'), '# 旧仓内路线图\n', 'utf8');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
 
   const beforeEntries = fs.readdirSync(repo, { recursive: true }).map((item) => String(item)).sort();
   const beforeConfig = fs.readFileSync(path.join(repo, 'teamwork.config.json'), 'utf8');
@@ -293,7 +355,7 @@ test('init：旧 roadmap 配置无 designDir 且仓内旧文件存在时拒绝�
   assert.equal(migrated.status, 0, migrated.stdout + migrated.stderr);
   assert.equal(fs.readFileSync(path.join(repo, 'design', 'roadmap.md'), 'utf8'), '# 旧仓内路线图\n');
 
-  // file 以 design/ 开头但仓内旧文件不存在：仍要求显式 designDir，不生成 ../design/design 嵌套模板
+  // file 以 design/ 开头但仓内旧文件不存在：仍要求显式 designDir，不生成 design/design 双层嵌套模板
   const root2 = tempDir(t, 'atw-review-migration-prefix-');
   const repo2 = initGitRepo(path.join(root2, 'repo'));
   writeJson(path.join(repo2, 'teamwork.config.json'), {
@@ -330,7 +392,8 @@ function copyFrameworkFixture(fwRoot) {
     });
   };
   for (const rel of [
-    'scripts', 'docs', 'templates', 'config',
+    'scripts', 'docs', 'templates', 'config', 'assets',
+    'cockpit.cmd', 'cockpit.sh',
     'README.md', 'LICENSE', 'CHANGELOG.md', '.gitignore',
   ]) copy(rel);
 }
@@ -353,13 +416,27 @@ test('init copyFramework：按源码清单复制，排除运行态/锁/身份/tm
   fs.writeFileSync(path.join(fwRoot, 'docs', 'tmp', 'junk.txt'), 'tmp');
 
   const target = initGitRepo(path.join(root, 'target'));
+  git(target, ['commit', '--allow-empty', '-q', '-m', 'init']);
   const result = spawnSync(process.execPath, [
     path.join(fwRoot, 'scripts', 'init.mjs'), '--yes', '--dir', target, '--coordinator', 'boss',
   ], { cwd: target, encoding: 'utf8', windowsHide: true, timeout: 60_000 });
   assert.equal(result.status, 0, result.stdout + result.stderr);
   const copiedRoot = path.join(target, 'scripts', 'agentTeamWork');
   assert.equal(fs.existsSync(path.join(copiedRoot, 'scripts', 'chain-status.mjs')), true);
+  assert.equal(fs.existsSync(path.join(copiedRoot, 'scripts', 'doctor.mjs')), true);
   assert.equal(fs.existsSync(path.join(copiedRoot, 'scripts', 'lib', 'task-protocol.mjs')), true);
+  assert.equal(fs.existsSync(path.join(copiedRoot, 'scripts', 'cockpit.mjs')), true);
+  assert.equal(fs.existsSync(path.join(copiedRoot, 'cockpit.cmd')), true);
+  assert.equal(fs.existsSync(path.join(copiedRoot, 'cockpit.sh')), true);
+  for (const asset of ['cockpit.html', 'cockpit.css', 'cockpit.core.js', 'cockpit.ui.js']) {
+    assert.equal(fs.existsSync(path.join(copiedRoot, 'assets', asset)), true, `缺少驾驶舱资源：${asset}`);
+  }
+  for (const excluded of ['architecture.svg', 'hero.svg', 'logo.svg', 'cockpit-runtime.webp']) {
+    assert.equal(fs.existsSync(path.join(copiedRoot, 'assets', excluded)), false, `不应复制非驾驶舱资源：${excluded}`);
+  }
+  assert.equal(fs.existsSync(path.join(copiedRoot, 'scripts', 'test')), false, '不复制 scripts/test');
+  assert.equal(fs.existsSync(path.join(copiedRoot, 'README.md')), false, '不复制框架根 README.md');
+  assert.equal(fs.existsSync(path.join(copiedRoot, 'docs', 'agent-onboarding.md')), true);
   assert.equal(fs.existsSync(path.join(copiedRoot, 'scripts', '.run')), false);
   assert.equal(fs.existsSync(path.join(copiedRoot, 'scripts', 'gate.lock')), false);
   assert.equal(fs.existsSync(path.join(copiedRoot, 'scripts', '.teamwork-identity.json')), false);
@@ -389,6 +466,8 @@ test('init copyFramework：按源码清单复制，排除运行态/锁/身份/tm
   // 目标位于源目录内（框架仓自初始化）不得递归复制嵌套 agentTeamWork
   const selfFw = initGitRepo(path.join(root, 'self-fw'));
   copyFrameworkFixture(selfFw);
+  git(selfFw, ['add', '-A']);
+  git(selfFw, ['commit', '-q', '-m', 'fixture']);
   const selfInit = spawnSync(process.execPath, [
     path.join(selfFw, 'scripts', 'init.mjs'), '--yes', '--dir', selfFw, '--coordinator', 'boss',
   ], { cwd: selfFw, encoding: 'utf8', windowsHide: true, timeout: 60_000 });
@@ -471,6 +550,7 @@ test('worktree-sync：本地信箱活跃异常文件或链异常 fail-closed，�
 test('init AGENTS：路径统一正斜杠，flat 模式不生成 --machine 假参数', (t) => {
   const root = tempDir(t, 'atw-review-agents-');
   const fedRepo = initGitRepo(path.join(root, 'fed'));
+  git(fedRepo, ['commit', '--allow-empty', '-q', '-m', 'init']);
   const fed = runCli('init.mjs', [
     '--yes', '--dir', fedRepo, '--coordinator', 'boss', '--executor', 'neko', '--machine', 'alpha',
   ], { cwd: fedRepo });
@@ -491,6 +571,8 @@ test('init AGENTS：路径统一正斜杠，flat 模式不生成 --machine 假�
       { id: 'neko', role: 'executor', host: HERE },
     ],
   });
+  git(flatRepo, ['add', '-A']);
+  git(flatRepo, ['commit', '-q', '-m', 'init']);
   const flat = runCli('init.mjs', ['--yes', '--dir', flatRepo, '--coordinator', 'boss'], { cwd: flatRepo });
   assert.equal(flat.status, 0, flat.stdout + flat.stderr);
   const flatAgents = fs.readFileSync(path.join(flatRepo, 'AGENTS.md'), 'utf8');
@@ -530,12 +612,16 @@ test('init：机器 id 命中但 host 不同显式拒绝，--force 也不能跨 
 test('init nextSteps：包含 delegations 与仓内 roadmap 骨架', (t) => {
   const root = tempDir(t, 'atw-review-nextsteps-');
   const repo = initGitRepo(path.join(root, 'repo'));
+  git(repo, ['commit', '--allow-empty', '-q', '-m', 'init']);
   const first = runCli('init.mjs', [
     '--yes', '--dir', repo, '--coordinator', 'boss', '--executor', 'neko',
   ], { cwd: repo });
   assert.equal(first.status, 0, first.stdout + first.stderr);
   const firstJson = parseJson(first);
-  assert.ok(firstJson.nextSteps.some((step) => step.includes('delegations')), JSON.stringify(firstJson.nextSteps));
+  assert.ok(firstJson.commitPaths.includes('delegations/.gitkeep'), JSON.stringify(firstJson.commitPaths));
+  assert.ok(firstJson.commitCommands[0].argv.includes('delegations/.gitkeep'));
+  assert.ok(firstJson.nextSteps.some((step) => step.includes('doctor.mjs')), JSON.stringify(firstJson.nextSteps));
+  assert.equal(firstJson.nextSteps.some((step) => step.includes('smoke.mjs')), false, JSON.stringify(firstJson.nextSteps));
 
   const config = JSON.parse(fs.readFileSync(path.join(repo, 'teamwork.config.json'), 'utf8'));
   config.roadmap = { designDir: '.', file: 'design/roadmap.md', milestonesDir: 'design/milestones' };
@@ -544,9 +630,14 @@ test('init nextSteps：包含 delegations 与仓内 roadmap 骨架', (t) => {
   assert.equal(second.status, 0, second.stdout + second.stderr);
   const secondJson = parseJson(second);
   const commitStep = secondJson.nextSteps.find((step) => step.startsWith('提交落地'));
-  assert.match(commitStep, /delegations/);
-  assert.match(commitStep, /design\/roadmap\.md/);
-  assert.match(commitStep, /design\/milestones/);
+  assert.match(commitStep, /commitCommands/);
+  assert.ok(secondJson.commitPaths.includes('delegations/.gitkeep'));
+  assert.ok(secondJson.commitPaths.includes('design/roadmap.md'));
+  assert.ok(secondJson.commitPaths.includes('design/milestones/.gitkeep'));
+  assert.deepEqual(secondJson.commitCommands[0].argv.slice(0, 3), ['git', 'add', '--']);
+  assert.ok(secondJson.commitCommands[0].argv.includes('design/roadmap.md'));
+  assert.equal(secondJson.commitCommands[1].argv.includes('-m'), true);
+  assert.ok(secondJson.commitCommands[1].argv.includes('--'));
 });
 
 test('配置守卫：transport 嵌套未知字段与 stateDir/mailboxDir=. 被拒绝；示例配置仍合法', () => {
@@ -630,7 +721,7 @@ test('文档与模板：task-template 报告路径含机器域并说明 flat 省
     if (!line.trim().startsWith('node ')) continue;
     assert.ok((line.match(/#/g) ?? []).length <= 1, `重复注释：${line}`);
   }
-  const start = readme.indexOf('node <框架路径>/scripts/init.mjs --yes');
+  const start = readme.indexOf('# 或非交互一把梭');
   assert.notEqual(start, -1);
   const blockStart = readme.lastIndexOf('```bash', start);
   const blockEnd = readme.indexOf('```', start);
@@ -646,6 +737,498 @@ test('文档与模板：task-template 报告路径含机器域并说明 flat 省
       continue;
     }
     assert.match(line, /^\s+--[a-z-]+(?:\s|<)[^#]*$/, line);
+  }
+});
+
+test('init：默认 roadmap designDir=design 落在仓内 design/，驾驶舱与手册随 init 入仓可执行', (t) => {
+  const root = tempDir(t, 'atw-onboard-defaults-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  fs.writeFileSync(path.join(repo, 'README.md'), '# target\n', 'utf8');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+
+  const first = runCli('init.mjs', [
+    '--yes', '--dir', repo, '--coordinator', 'boss', '--executor', 'neko',
+  ], { cwd: repo });
+  assert.equal(first.status, 0, first.stdout + first.stderr);
+  const fwRoot = path.join(repo, 'scripts', 'agentTeamWork');
+  for (const rel of [
+    'scripts/cockpit.mjs', 'cockpit.cmd', 'cockpit.sh', 'assets/cockpit.html',
+    'docs/agent-onboarding.md', 'scripts/init.mjs',
+  ]) {
+    assert.equal(fs.existsSync(path.join(fwRoot, rel)), true, `缺少复制文件：${rel}`);
+  }
+  assert.equal(fs.existsSync(path.join(repo, 'cockpit.cmd')), false, '不占用仓根启动器文件名');
+
+  const copiedCockpitStatus = spawnSync(process.execPath, [
+    path.join(fwRoot, 'scripts', 'cockpit.mjs'), '--status',
+  ], { cwd: repo, encoding: 'utf8', windowsHide: true, timeout: 30_000 });
+  assert.equal(copiedCockpitStatus.status, 0, copiedCockpitStatus.stdout + copiedCockpitStatus.stderr);
+
+  // 不写 designDir：默认 design（项目仓内、框架目录之外），示例默认 file 为 roadmap.md；
+  // 预置 design/ 下用户未跟踪文件，验证提交提示不会整目录裹挟。
+  const configPath = path.join(repo, 'teamwork.config.json');
+  const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  config.roadmap = { file: 'roadmap.md', milestonesDir: 'milestones' };
+  writeJson(configPath, config);
+  fs.mkdirSync(path.join(repo, 'design'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'design', 'user-draft.txt'), 'user private draft\n', 'utf8');
+  const second = spawnSync(process.execPath, [
+    path.join(fwRoot, 'scripts', 'init.mjs'), '--yes', '--dir', repo, '--coordinator', 'boss',
+  ], { cwd: repo, encoding: 'utf8', windowsHide: true, timeout: 60_000 });
+  assert.equal(second.status, 0, second.stdout + second.stderr);
+  const summary = JSON.parse(second.stdout);
+  assert.equal(summary.config.action, 'kept');
+  assert.equal(summary.roadmapScaffold.designDir, 'design');
+  assert.equal(summary.roadmapScaffold.designRoot, path.join(repo, 'design'));
+  assert.equal(fs.existsSync(path.join(repo, 'design', 'roadmap.md')), true);
+  assert.equal(fs.existsSync(path.join(repo, 'design', 'milestones')), true);
+  assert.equal(fs.existsSync(path.resolve(repo, '..', 'design')), false);
+
+  const commitHint = summary.nextSteps[0];
+  assert.match(commitHint, /^提交落地（路径限定/);
+  assert.equal(commitHint.includes(' && '), false, commitHint);
+  assert.deepEqual(summary.commitCommands[0].cwd, repo);
+  assert.deepEqual(summary.commitCommands[0].argv.slice(0, 3), ['git', 'add', '--']);
+  const addPaths = summary.commitCommands[0].argv.slice(3);
+  assert.ok(addPaths.includes('design/roadmap.md'), addPaths.join(', '));
+  assert.ok(addPaths.includes('design/milestones/.gitkeep'), addPaths.join(', '));
+  assert.ok(!addPaths.includes('design'), `不应整目录 add design：${addPaths.join(', ')}`);
+  assert.ok(!addPaths.some((p) => p.includes('user-draft.txt')), addPaths.join(', '));
+  git(repo, ['add', '--', ...addPaths]);
+  const stagedAfterHint = git(repo, ['diff', '--cached', '--name-only']).split(/\r?\n/).filter(Boolean);
+  assert.ok(stagedAfterHint.includes('design/roadmap.md'));
+  assert.ok(!stagedAfterHint.includes('design/user-draft.txt'), '用户未跟踪草稿不应被暂存');
+  const commitArgv = summary.commitCommands[1].argv;
+  assert.deepEqual(commitArgv.slice(0, 3), ['git', 'commit', '-m']);
+  assert.ok(commitArgv.indexOf('--') > 3, 'commit 也必须带路径限定');
+  assert.deepEqual(commitArgv.slice(commitArgv.indexOf('--') + 1), addPaths);
+  git(repo, ['reset', '-q']);
+
+  const roadmapText = fs.readFileSync(path.join(repo, 'design', 'roadmap.md'), 'utf8');
+  assert.match(roadmapText, /随项目 Git 管理同步/);
+  assert.doesNotMatch(roadmapText, /项目外设计文件夹/);
+  assert.match(fs.readFileSync(path.join(repo, 'AGENTS.md'), 'utf8'), /活路线图 `design\/roadmap\.md`/);
+});
+
+test('文档与配置：短 Runbook 契约与 README/CI 自洽（inspect/plan/apply/doctor）', (t) => {
+  const example = JSON.parse(fs.readFileSync(path.join(repoRoot, 'config', 'teamwork.config.example.json'), 'utf8'));
+  assert.equal(example.roadmap.designDir, 'design');
+  assert.equal(example.roadmap.file, 'roadmap.md');
+  assert.doesNotThrow(() => validateTeamworkConfig(example));
+  assert.equal(validateTeamworkConfig({
+    agents: [{ id: 'boss', role: 'coordinator', host: HERE }],
+    roadmap: { file: 'roadmap.md', milestonesDir: 'milestones' },
+  }).roadmap.designDir, 'design');
+
+  const readme = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
+  assert.match(readme, /被用户指派为主脑/);
+  assert.match(readme, /docs\/agent-onboarding\.md/);
+  assert.doesNotMatch(readme, /默认项目外平级|设计文档默认落项目外|默认 \.\.\/design/);
+  for (const required of [
+    '--inspect', '--plan --answers', '--yes --answers', 'doctor.mjs', 'worker-only', '未完全布防', '旧 CLI',
+    'inspect → plan → apply → doctor', '运行所需框架副本', '不含开发测试与品牌资源',
+    '本机固定 executor 按显式列表增删', 'commitCommands', 'summary.ok',
+  ]) {
+    assert.ok(readme.includes(required), `README 缺少新流程说明：${required}`);
+  }
+  assert.equal(readme.includes('含全部脚本'), false, 'README 不应再声称复制含全部脚本');
+  assert.equal(readme.includes('未列出成员保留'), false, '旧 CLI --force 说明必须区分 remote/subagent 与本机固定 executor');
+  assert.equal(readme.includes('node <框架路径>'), false, 'README 的框架路径命令必须用双引号包裹');
+  assert.ok(readme.includes('node "<框架路径>/scripts/init.mjs" --yes'), '旧 CLI 非交互命令路径须双引号包裹');
+  assert.ok(readme.includes('node "<框架路径>/scripts/init.mjs"'), '交互式旧 CLI 命令路径须双引号包裹');
+
+  const runbook = fs.readFileSync(path.join(repoRoot, 'docs', 'agent-onboarding.md'), 'utf8');
+  const runbookLines = runbook.split('\n').length - (runbook.endsWith('\n') ? 1 : 0);
+  assert.ok(runbookLines >= 150 && runbookLines <= 220, `Runbook 行数应在 150～220，实际 ${runbookLines}`);
+
+  // answers JSON 示例必须可直接复制通过严格 schema（无重名、无占位 host/machine、显式布尔授权）
+  const jsonBlock = /```json\n([\s\S]*?)\n```/.exec(runbook);
+  assert.ok(jsonBlock, '未找到 Runbook answers JSON 示例');
+  const sampleAnswers = JSON.parse(jsonBlock[1]);
+  assert.doesNotThrow(() => normalizeAnswers(sampleAnswers, 'Runbook 示例'), 'Runbook answers 示例必须合法');
+  assert.deepEqual(sampleAnswers.executors, ['neko']);
+  assert.equal(sampleAnswers.commitAuthorized, true);
+  assert.equal(sampleAnswers.createWorktrees, true);
+  assert.equal(sampleAnswers.roadmap.mode, 'disable');
+  assert.equal(sampleAnswers.transport.mode, 'disable');
+  assert.equal('host' in sampleAnswers, false);
+  assert.equal('machine' in sampleAnswers, false);
+  assert.equal(JSON.stringify(sampleAnswers).includes('<'), false, '示例不应包含占位字符串');
+
+  const template = fs.readFileSync(path.join(repoRoot, 'templates', 'roadmap-template.md'), 'utf8');
+  assert.match(template, /随项目 Git 管理同步/);
+  assert.doesNotMatch(template, /项目外设计文件夹/);
+  assert.doesNotMatch(runbook, /与树内身份文件不一致触发/);
+  const protocol = fs.readFileSync(path.join(repoRoot, 'docs', 'protocol.md'), 'utf8');
+  assert.match(protocol, /优先于树内身份文件/);
+
+  // 新短手册必须覆盖的命令、能力契约、授权/退阶、结构化 argv 与 doctor 口径
+  for (const required of [
+    '本文档适用声明', '不要执行本手册', '临时目录', 'sourceFramework.commit', 'version',
+    '受跟踪后台任务', '自动唤醒', '人工 `pending` 轮询',
+    '--inspect --dir', 'fresh', 'join', 'existing', 'flat', 'docs', 'doc', 'design',
+    'transport', 'fetch',
+    'coordinator', 'executors', 'machine', 'host', 'remoteExecutors', 'subagents',
+    'commitAuthorized', 'createWorktrees', 'keep', 'disable', 'enable', 'roadmap.md', '不可省略',
+    '相对项目主仓根', '后两者相对 `designDir`',
+    '仅 `enabled: true` 时含 `migration`',
+    '不能写进 `teamwork.config.json`', '省略 `executors`', '有 upstream 且采纳默认收信',
+    '不授权本地提交', '替换字段',
+    '--plan --answers', 'blockers', 'warnings', 'commitPaths', 'commitCommands', 'worktrees.items[]', 'nextActions',
+    '--yes --answers', 'scripts/agentTeamWork/scripts',
+    'INIT_LEGACY_COPY_RESIDUE', 'RUNTIME_LEGACY_COPY_RESIDUE',
+    '禁止 `git add -A`', 'git add --', 'git commit', 'nothing to commit', 'awaiting-commit', '不 push',
+    'current-head', '初始 commit', '主脑不代做基线提交',
+    'commands', 'argv', '<INIT_SHA>', 'worktree-sync.mjs', 'identity.mjs init', 'scheduled === true',
+    'ensure --mode report', 'pending', 'ack --notification', 'wait --mode report --after-sequence',
+    'sequence', '+ 1', 'waitPresences',
+    'CLI', 'SkyDrive', '防串窗', '2 分钟', '3 次动作', '标准自助操作卡', '一执行者一卡',
+    '```text', '好了', 'whoami', '按 `AGENTS.md` 循环',
+    '运行时值', '自然语言', '不把占位符留给最终用户',
+    'doctor.mjs', '--json', 'summary.ok', 'armed: true', 'worker-only', 'wait-only', '未完全布防',
+    'waitObserved', 'watchers.notRequired', '不要重复开新窗口', '不重开窗口',
+    '人工 `pending` 轮询模式', '已配置、人工 pending 轮询',
+    '不要原地阻塞空等',
+    'cockpit.mjs', '--launch', 'designDir',
+    '临时 clone 目录', '可安全删除', '用户提供的本地框架目录必须保留',
+    '不重跑整份手册', 'git reset', 'git worktree prune',
+  ]) {
+    assert.ok(runbook.includes(required), `Runbook 缺少关键契约内容：${required}`);
+  }
+  // 已收回代码的实现细节（手写名册脚本、MACHINE_FLAG、旧 init 错误处理）不得回流
+  for (const forbidden of [
+    '__MODIFY_ROSTER__', 'validateTeamworkConfig', 'pathToFileURL', 'stripBom',
+    'MACHINE_FLAG', 'INIT_HOST_TAKEN', 'INIT_MACHINE_HOST_CONFLICT', 'WATCH_ACK_MISMATCH',
+    '--yes --coordinator', '--force', '确认单', '收敛确认单', '第二次总确认', '522 行',
+    '无尖括号占位符', '或明确授权补一次基线 commit', '不提交、不建树',
+  ]) {
+    assert.equal(runbook.includes(forbidden), false, `Runbook 不应再包含已收回实现细节：${forbidden}`);
+  }
+
+  const workflow = fs.readFileSync(path.join(repoRoot, '.github', 'workflows', 'test.yml'), 'utf8');
+  for (const required of [
+    'pull_request:', 'branches: [main]', 'fail-fast: false',
+    'ubuntu-latest', 'windows-latest', 'macos-latest', "'18'", "'24'",
+    'timeout-minutes: 30', 'GIT_TERMINAL_PROMPT', 'contents: read',
+    'node scripts/test/smoke.mjs',
+    'node --test scripts/test/lifecycle.test.mjs',
+    'node --test scripts/test/watcher-review.test.mjs',
+    'node --test scripts/test/integration-review.test.mjs',
+  ]) {
+    assert.ok(workflow.includes(required), `CI workflow 缺少关键配置：${required}`);
+  }
+  assert.doesNotMatch(workflow, /npm (?:install|ci|publish)/);
+  assert.doesNotMatch(workflow, /contents: write|git (?:push|tag)|create-release/);
+});
+
+test('init 迁移预检：旧默认 ../design 外置活路线图未写 designDir 时拦截且原位选项可用', (t) => {
+  const root = tempDir(t, 'atw-mig-ext-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  fs.mkdirSync(path.join(root, 'design', 'milestones'), { recursive: true });
+  const extRoadmap = path.join(root, 'design', 'roadmap.md');
+  const content = '# 外部真实路线图\n\n## 大事项：`shop`\n';
+  fs.writeFileSync(extRoadmap, content, 'utf8');
+  const cfgPath = path.join(repo, 'teamwork.config.json');
+  writeJson(cfgPath, {
+    machines: [{ id: 'alpha', host: HERE, agents: [{ id: 'boss', role: 'coordinator' }] }],
+    roadmap: { file: 'roadmap.md', milestonesDir: 'milestones' },
+  });
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+
+  const blocked = runCli('init.mjs', [
+    '--yes', '--dir', repo, '--machine', 'alpha', '--coordinator', 'boss',
+  ], { cwd: repo });
+  assert.notEqual(blocked.status, 0, blocked.stdout + blocked.stderr);
+  assert.match(blocked.stderr, /INIT_ROADMAP_MIGRATION/);
+  assert.ok(blocked.stderr.includes('旧默认外置目录'), blocked.stderr);
+  assert.ok(blocked.stderr.includes('"designDir": "../design"'), blocked.stderr);
+  assert.equal(fs.existsSync(path.join(repo, 'design')), false, '不得生成仓内错位空模板');
+  assert.equal(fs.existsSync(path.join(repo, 'agentTeamWork')), false, '预检失败不得落任何骨架');
+  assert.equal(fs.readFileSync(extRoadmap, 'utf8'), content, '外置旧文件不被改动');
+
+  const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  cfg.roadmap.designDir = '../design';
+  writeJson(cfgPath, cfg);
+  const keptExternal = runCli('init.mjs', [
+    '--yes', '--dir', repo, '--machine', 'alpha', '--coordinator', 'boss',
+  ], { cwd: repo });
+  assert.equal(keptExternal.status, 0, keptExternal.stdout + keptExternal.stderr);
+  assert.equal(parseJson(keptExternal).roadmapScaffold.fileCreated, false);
+  assert.equal(fs.existsSync(path.join(repo, 'design')), false);
+  assert.equal(fs.readFileSync(extRoadmap, 'utf8'), content);
+
+  // 组合场景：旧默认外置嵌套文件 + file/milestonesDir 均带 design/ 前缀——报错给出的外置保留与迁入方案都必须真实可执行
+  const rootC = tempDir(t, 'atw-mig-combo-');
+  const repoC = initGitRepo(path.join(rootC, 'repo'));
+  fs.mkdirSync(path.join(rootC, 'design', 'design', 'milestones'), { recursive: true });
+  fs.mkdirSync(path.join(rootC, 'design', 'design', 'design', 'milestones'), { recursive: true });
+  fs.writeFileSync(path.join(rootC, 'design', 'design', 'roadmap.md'), '# COMBO EXT REAL\n', 'utf8');
+  writeJson(path.join(repoC, 'teamwork.config.json'), {
+    machines: [{ id: 'alpha', host: HERE, agents: [{ id: 'boss', role: 'coordinator' }] }],
+    roadmap: { file: 'design/roadmap.md', milestonesDir: 'design/milestones' },
+  });
+  git(repoC, ['add', '-A']);
+  git(repoC, ['commit', '-q', '-m', 'init']);
+  const cBlocked = runCli('init.mjs', [
+    '--yes', '--dir', repoC, '--machine', 'alpha', '--coordinator', 'boss',
+  ], { cwd: repoC });
+  assert.notEqual(cBlocked.status, 0, cBlocked.stdout + cBlocked.stderr);
+  assert.match(cBlocked.stderr, /INIT_ROADMAP_MIGRATION/);
+
+  // 方案：保持外置（含旧嵌套字面路径）——显式 ../design 不被仓内命名守卫误拦
+  const cfgKeepExt = {
+    machines: [{ id: 'alpha', host: HERE, agents: [{ id: 'boss', role: 'coordinator' }] }],
+    roadmap: { designDir: '../design', file: 'design/roadmap.md', milestonesDir: 'design/milestones' },
+  };
+  writeJson(path.join(repoC, 'teamwork.config.json'), cfgKeepExt);
+  const rKeepExt = runCli('init.mjs', [
+    '--yes', '--dir', repoC, '--machine', 'alpha', '--coordinator', 'boss',
+  ], { cwd: repoC });
+  assert.equal(rKeepExt.status, 0, '外置保留选项不得被自身守卫拒绝：' + rKeepExt.stderr);
+  assert.equal(parseJson(rKeepExt).roadmapScaffold.fileCreated, false);
+
+  // 另起一仓验证报错里给出的迁入仓内去前缀方案同样通过预检
+  const rootM = tempDir(t, 'atw-mig-combo-move-');
+  const repoM = initGitRepo(path.join(rootM, 'repo'));
+  fs.mkdirSync(path.join(rootM, 'design', 'design'), { recursive: true });
+  fs.writeFileSync(path.join(rootM, 'design', 'design', 'roadmap.md'), '# MOVE EXT REAL\n', 'utf8');
+  writeJson(path.join(repoM, 'teamwork.config.json'), {
+    machines: [{ id: 'alpha', host: HERE, agents: [{ id: 'boss', role: 'coordinator' }] }],
+    roadmap: { file: 'design/roadmap.md', milestonesDir: 'design/milestones' },
+  });
+  git(repoM, ['add', '-A']);
+  git(repoM, ['commit', '-q', '-m', 'init']);
+  const mBlocked = runCli('init.mjs', [
+    '--yes', '--dir', repoM, '--machine', 'alpha', '--coordinator', 'boss',
+  ], { cwd: repoM });
+  assert.notEqual(mBlocked.status, 0);
+  assert.ok(!mBlocked.stderr.includes(`"designDir": "design", "file": "design/`), '不得给出带双前缀的 designDir:design 迁移配置');
+  // 模拟主脑把外置旧文件迁入仓内 design/roadmap.md 后按去前缀配置写入
+  fs.mkdirSync(path.join(repoM, 'design'), { recursive: true });
+  fs.copyFileSync(path.join(rootM, 'design', 'design', 'roadmap.md'), path.join(repoM, 'design', 'roadmap.md'));
+  writeJson(path.join(repoM, 'teamwork.config.json'), {
+    machines: [{ id: 'alpha', host: HERE, agents: [{ id: 'boss', role: 'coordinator' }] }],
+    roadmap: { designDir: 'design', file: 'roadmap.md', milestonesDir: 'milestones' },
+  });
+  const rMoved = runCli('init.mjs', [
+    '--yes', '--dir', repoM, '--machine', 'alpha', '--coordinator', 'boss',
+  ], { cwd: repoM });
+  assert.equal(rMoved.status, 0, rMoved.stderr);
+  assert.equal(parseJson(rMoved).roadmapScaffold.fileCreated, false);
+  assert.equal(fs.readFileSync(path.join(repoM, 'design', 'roadmap.md'), 'utf8'), '# MOVE EXT REAL\n');
+});
+
+test('init 迁移预检：仓根旧文件与混合前缀只承诺实际计算不变的路径', (t) => {
+  const root = tempDir(t, 'atw-mig-root-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  fs.writeFileSync(path.join(repo, 'roadmap.md'), '# ROOT REAL\n', 'utf8');
+  const cfgPath = path.join(repo, 'teamwork.config.json');
+  writeJson(cfgPath, {
+    machines: [{ id: 'alpha', host: HERE, agents: [{ id: 'boss', role: 'coordinator' }] }],
+    roadmap: { file: 'roadmap.md', milestonesDir: 'milestones' },
+  });
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  const blocked = runCli('init.mjs', [
+    '--yes', '--dir', repo, '--machine', 'alpha', '--coordinator', 'boss',
+  ], { cwd: repo });
+  assert.notEqual(blocked.status, 0);
+  assert.match(blocked.stderr, /INIT_ROADMAP_MIGRATION/);
+  assert.ok(blocked.stderr.includes('designDir": "."'), blocked.stderr);
+  assert.ok(blocked.stderr.includes(path.resolve(repo, 'roadmap.md')), blocked.stderr);
+  assert.ok(!blocked.stderr.includes('两种解析结果都不改变'), blocked.stderr);
+  assert.ok(!blocked.stderr.includes('两种迁移都不'), blocked.stderr);
+
+  const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  cfg.roadmap.designDir = '.';
+  writeJson(cfgPath, cfg);
+  const migrated = runCli('init.mjs', [
+    '--yes', '--dir', repo, '--machine', 'alpha', '--coordinator', 'boss',
+  ], { cwd: repo });
+  assert.equal(migrated.status, 0, migrated.stdout + migrated.stderr);
+  assert.equal(parseJson(migrated).roadmapScaffold.fileCreated, false);
+  assert.equal(fs.readFileSync(path.join(repo, 'roadmap.md'), 'utf8'), '# ROOT REAL\n');
+  assert.equal(fs.existsSync(path.join(repo, 'design', 'roadmap.md')), false);
+
+  const root2 = tempDir(t, 'atw-mig-mixed-');
+  const repo2 = initGitRepo(path.join(root2, 'repo'));
+  fs.mkdirSync(path.join(repo2, 'design'), { recursive: true });
+  fs.writeFileSync(path.join(repo2, 'design', 'roadmap.md'), '# DESIGN REAL\n', 'utf8');
+  writeJson(path.join(repo2, 'teamwork.config.json'), {
+    machines: [{ id: 'alpha', host: HERE, agents: [{ id: 'boss', role: 'coordinator' }] }],
+    roadmap: { file: 'design/roadmap.md', milestonesDir: 'milestones' },
+  });
+  const mixed = runCli('init.mjs', [
+    '--yes', '--dir', repo2, '--machine', 'alpha', '--coordinator', 'boss',
+  ], { cwd: repo2 });
+  assert.notEqual(mixed.status, 0);
+  assert.match(mixed.stderr, /INIT_ROADMAP_MIGRATION/);
+  assert.ok(mixed.stderr.includes('保留原目标路径不变'), mixed.stderr);
+  assert.ok(!mixed.stderr.includes('解析位置与上面完全相同'), mixed.stderr);
+});
+
+test('init 预检：显式 designDir 双层嵌套、Windows 大小写前缀与框架目录内 designDir 拒绝', (t) => {
+  const root = tempDir(t, 'atw-preflight-matrix-');
+  const runCase = (name, roadmapObj) => {
+    const repo = initGitRepo(path.join(root, name));
+    writeJson(path.join(repo, 'teamwork.config.json'), {
+      machines: [{ id: 'alpha', host: HERE, agents: [{ id: 'boss', role: 'coordinator' }] }],
+      roadmap: roadmapObj,
+    });
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-q', '-m', 'init']);
+    const result = runCli('init.mjs', [
+      '--yes', '--dir', repo, '--machine', 'alpha', '--coordinator', 'boss',
+    ], { cwd: repo });
+    return { repo, result };
+  };
+
+  const dup = runCase('explicit-dup', {
+    designDir: 'design', file: 'design/roadmap.md', milestonesDir: 'design/milestones',
+  });
+  assert.notEqual(dup.result.status, 0);
+  assert.match(dup.result.stderr, /INIT_ROADMAP_MIGRATION/);
+  assert.equal(fs.existsSync(path.join(dup.repo, 'design', 'design')), false);
+
+  const inFw = runCase('inside-fw', {
+    designDir: 'scripts/agentTeamWork/design', file: 'roadmap.md', milestonesDir: 'milestones',
+  });
+  assert.notEqual(inFw.result.status, 0);
+  assert.match(inFw.result.stderr, /INIT_CONFIG_INVALID/);
+  assert.equal(fs.existsSync(path.join(inFw.repo, 'scripts', 'agentTeamWork', 'design')), false);
+
+  if (process.platform === 'win32') {
+    const winCase = runCase('win-uppercase', {
+      file: 'Design/roadmap.md', milestonesDir: 'Design/milestones',
+    });
+    assert.notEqual(winCase.result.status, 0);
+    assert.match(winCase.result.stderr, /INIT_ROADMAP_MIGRATION/);
+  }
+
+  const legit = runCase('legit-subdir', {
+    designDir: 'docs/design', file: 'roadmap.md', milestonesDir: 'milestones',
+  });
+  assert.equal(legit.result.status, 0, legit.result.stdout + legit.result.stderr);
+  assert.equal(fs.existsSync(path.join(legit.repo, 'docs', 'design', 'roadmap.md')), true);
+  const legitJson = parseJson(legit.result);
+  assert.ok(legitJson.commitPaths.includes('docs/design/roadmap.md'));
+  const legitAddPaths = legitJson.commitCommands[0].argv.slice(3);
+  assert.ok(legitAddPaths.includes('docs/design/roadmap.md'));
+  assert.ok(!legitAddPaths.some((tok) => tok === 'docs' || tok === 'docs/design' || tok === 'docs/design/milestones'));
+
+  const msOnly = runCase('ms-only-prefix', {
+    file: 'roadmap.md', milestonesDir: 'design/milestones',
+  });
+  assert.notEqual(msOnly.result.status, 0);
+  assert.match(msOnly.result.stderr, /INIT_ROADMAP_MIGRATION/);
+  assert.ok(msOnly.result.stderr.includes('任务图目录会拼到'), msOnly.result.stderr);
+  assert.ok(!msOnly.result.stderr.includes('活路线图会拼到'), msOnly.result.stderr);
+
+  // junction / 符号链接指向框架副本目录时也不能绕过 designDir 位置守卫
+  const jRepo = initGitRepo(path.join(root, 'junction-case'));
+  const fwDir = path.join(jRepo, 'scripts', 'agentTeamWork');
+  fs.mkdirSync(fwDir, { recursive: true });
+  const linkDir = path.join(jRepo, 'linked-fw');
+  let linkMade = false;
+  try {
+    fs.symlinkSync(fwDir, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+    linkMade = true;
+  } catch { /* 无权限创建链接的环境跳过此子断言 */ }
+  if (linkMade) {
+    writeJson(path.join(jRepo, 'teamwork.config.json'), {
+      machines: [{ id: 'alpha', host: HERE, agents: [{ id: 'boss', role: 'coordinator' }] }],
+      roadmap: { designDir: 'linked-fw/design', file: 'roadmap.md', milestonesDir: 'milestones' },
+    });
+    const jRes = runCli('init.mjs', [
+      '--yes', '--dir', jRepo, '--machine', 'alpha', '--coordinator', 'boss',
+    ], { cwd: jRepo });
+    assert.notEqual(jRes.status, 0, 'junction 指向框架目录时应拒绝');
+    assert.match(jRes.stderr, /INIT_CONFIG_INVALID/);
+    assert.equal(fs.existsSync(path.join(fwDir, 'design')), false);
+  }
+
+  // 目录名以两个点开头的相对段（如 ..design）不是父目录逃逸，也不得被误判为框架目录外
+  const dotDot = runCase('dot-dot-name', {
+    designDir: 'scripts/agentTeamWork/..design', file: 'roadmap.md', milestonesDir: 'milestones',
+  });
+  assert.notEqual(dotDot.result.status, 0, '..design 位于框架目录内必须拒绝');
+  assert.match(dotDot.result.stderr, /INIT_CONFIG_INVALID/);
+  assert.equal(fs.existsSync(path.join(dotDot.repo, 'scripts', 'agentTeamWork', '..design')), false);
+});
+
+test('驾驶舱启动器：仓内副本布局下从仓外 cwd 调用均能命中同级 cockpit.mjs 并传递参数', (t) => {
+  const root = tempDir(t, 'atw-launcher-cwd-');
+  const fwCopy = path.join(root, 'proj', 'scripts', 'agentTeamWork');
+  fs.mkdirSync(path.join(fwCopy, 'scripts'), { recursive: true });
+  for (const name of ['cockpit.cmd', 'cockpit.sh']) {
+    fs.copyFileSync(path.join(repoRoot, name), path.join(fwCopy, name));
+  }
+  fs.writeFileSync(path.join(fwCopy, 'scripts', 'cockpit.mjs'),
+    'import fs from "node:fs";\nfs.writeFileSync(process.env.STUB_OUT, JSON.stringify({ cwd: process.cwd(), argv: process.argv.slice(2) }));\n',
+    'utf8');
+
+  const norm = (p) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
+  const verifyOut = (file) => {
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.deepEqual(data.argv, ['--launch', 'tag']);
+    assert.equal(norm(data.cwd), norm(fwCopy), '启动器应 cd 到自身所在目录再执行脚本');
+  };
+
+  if (process.platform === 'win32') {
+    const outCmd = path.join(root, 'out-cmd.json');
+    const r1 = spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/c', path.join(fwCopy, 'cockpit.cmd'), 'tag'], {
+      cwd: root,
+      env: { ...process.env, STUB_OUT: outCmd },
+      encoding: 'utf8', windowsHide: true, timeout: 30_000,
+    });
+    assert.equal(r1.status, 0, r1.stdout + r1.stderr);
+    verifyOut(outCmd);
+  }
+
+  const hasBash = !spawnSync('bash', ['--version'], { stdio: 'ignore', windowsHide: true }).error;
+  if (process.platform !== 'win32' || hasBash) {
+    const outSh = path.join(root, 'out-sh.json');
+    const r2 = spawnSync('bash', [path.join(fwCopy, 'cockpit.sh'), 'tag'], {
+      cwd: root,
+      env: { ...process.env, STUB_OUT: outSh },
+      encoding: 'utf8', windowsHide: true, timeout: 30_000,
+    });
+    assert.equal(r2.status, 0, r2.stdout + r2.stderr);
+    verifyOut(outSh);
+  }
+
+  // 失败退出码透传：桩返回非零码时两个启动器都必须透传该退出码（不被 endlocal 吞掉）
+  fs.writeFileSync(path.join(fwCopy, 'scripts', 'cockpit.mjs'), 'process.exit(7);\n', 'utf8');
+  if (process.platform === 'win32') {
+    const rFail = spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/c', path.join(fwCopy, 'cockpit.cmd'), 'tag'], {
+      cwd: root, encoding: 'utf8', windowsHide: true, timeout: 30_000,
+    });
+    assert.equal(rFail.status, 7, `cockpit.cmd 应透传退出码 7：stdout=${rFail.stdout} stderr=${rFail.stderr}`);
+  }
+  if (process.platform !== 'win32' || hasBash) {
+    const rShFail = spawnSync('bash', [path.join(fwCopy, 'cockpit.sh'), 'tag'], {
+      cwd: root, encoding: 'utf8', windowsHide: true, timeout: 30_000,
+    });
+    assert.equal(rShFail.status, 7, `cockpit.sh 应透传退出码 7：stdout=${rShFail.stdout} stderr=${rShFail.stderr}`);
+  }
+
+  // 缺少 cockpit.mjs 分支必须返回退出码 1 并给出提示
+  fs.renameSync(path.join(fwCopy, 'scripts', 'cockpit.mjs'), path.join(fwCopy, 'scripts', 'cockpit.mjs.bak'));
+  if (process.platform === 'win32') {
+    const rMissing = spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/c', path.join(fwCopy, 'cockpit.cmd'), 'tag'], {
+      cwd: root, encoding: 'utf8', windowsHide: true, timeout: 30_000,
+    });
+    assert.equal(rMissing.status, 1, '缺脚本时 cockpit.cmd 必须 exit 1');
+    assert.match(rMissing.stderr, /cockpit\.mjs not found/);
+  }
+  if (process.platform !== 'win32' || hasBash) {
+    const rShMissing = spawnSync('bash', [path.join(fwCopy, 'cockpit.sh'), 'tag'], {
+      cwd: root, encoding: 'utf8', windowsHide: true, timeout: 30_000,
+    });
+    assert.equal(rShMissing.status, 1, '缺脚本时 cockpit.sh 必须 exit 1');
+    assert.match(rShMissing.stderr, /cockpit\.mjs not found/);
   }
 });
 
@@ -953,4 +1536,2060 @@ test('chain-status：纯活跃链的轮次缺号仍然致命；归档与活跃�
   assert.equal(skipChain.status, '异常');
   assert.match(skipChain.errors.join('；'), /轮次缺号：缺第 2 轮/);
   assert.ok((skipChain.archiveNotes ?? []).some((note) => /缺第 0 轮/.test(note)), JSON.stringify(skipChain));
+});
+
+test('init --inspect：fresh/existing/自定义机器段/损坏配置结构化且只读无写盘', (t) => {
+  const root = tempDir(t, 'atw-inspect-');
+  const fresh = initGitRepo(path.join(root, 'fresh'));
+  fs.writeFileSync(path.join(fresh, 'README.md'), '# fresh\n');
+  git(fresh, ['add', '-A']);
+  git(fresh, ['commit', '-q', '-m', 'init']);
+  const freshBefore = snapshotTree(fresh);
+  const freshRes = runCli('init.mjs', ['--inspect', '--dir', fresh], { cwd: fresh });
+  assert.equal(freshRes.status, 0, freshRes.stdout + freshRes.stderr);
+  const freshJson = parseJson(freshRes);
+  assert.equal(freshJson.mode, 'inspect');
+  assert.equal(freshJson.readOnly, true);
+  assert.equal(freshJson.scenario, 'fresh');
+  assert.equal(freshJson.config.exists, false);
+  assert.equal(freshJson.config.status, 'missing');
+  assert.equal(freshJson.config.error, null);
+  assert.equal(freshJson.config.valid, false);
+  assert.deepEqual(freshJson.blockers, []);
+  assert.equal(freshJson.git.hasInitialCommit, true);
+  assert.match(freshJson.git.head, /^[0-9a-f]{40}$/);
+  assert.equal(freshJson.git.initialCommit, freshJson.git.rootCommits[0]);
+  assert.equal(freshJson.host.hostname, HERE);
+  assert.equal(freshJson.host.candidateMachineId, sanitizeMachineId(HERE));
+  assert.equal(freshJson.local.machineId, sanitizeMachineId(HERE));
+  assert.equal(freshJson.local.registered, false);
+  assert.equal(freshJson.installedFramework.exists, false);
+  assert.equal(freshJson.sourceFramework.version, '0.4.0');
+  assert.ok(freshJson.sourceFramework.commit === null || /^[0-9a-f]{40}$/.test(freshJson.sourceFramework.commit));
+  assert.deepEqual(snapshotTree(fresh), freshBefore, 'inspect 不得写盘或改 git index');
+
+  const empty = initGitRepo(path.join(root, 'empty'));
+  const emptyBefore = snapshotTree(empty);
+  const emptyRes = runCli('init.mjs', ['--inspect', '--dir', empty], { cwd: empty });
+  assert.equal(emptyRes.status, 0, emptyRes.stdout + emptyRes.stderr);
+  const emptyJson = parseJson(emptyRes);
+  assert.equal(emptyJson.git.head, null);
+  assert.equal(emptyJson.git.hasInitialCommit, false);
+  assert.equal(emptyJson.git.initialCommit, null);
+  assert.ok(emptyJson.warnings.some((warning) => warning.code === 'INIT_NO_INITIAL_COMMIT'));
+  assert.deepEqual(snapshotTree(empty), emptyBefore);
+
+  const existing = initGitRepo(path.join(root, 'existing'));
+  writeJson(path.join(existing, 'teamwork.config.json'), {
+    machines: [{
+      id: 'custom-box',
+      host: HERE,
+      agents: [
+        { id: 'boss', role: 'coordinator', title: '主脑定制' },
+        { id: 'neko', role: 'executor', worktree: 'custom-neko', title: 'neko 定制' },
+        { id: 'tora', role: 'executor', host: 'OTHER', title: '他机' },
+        { id: 'helper', role: 'subagent' },
+      ],
+    }],
+    transport: { mode: 'fetch', pullCommand: null },
+    roadmap: { designDir: 'design', file: 'roadmap.md', milestonesDir: 'milestones' },
+  });
+  fs.writeFileSync(path.join(existing, 'README.md'), '# one\n');
+  git(existing, ['add', '-A']);
+  git(existing, ['commit', '-q', '-m', 'init']);
+  fs.writeFileSync(path.join(existing, 'README.md'), '# one changed\n');
+  fs.writeFileSync(path.join(existing, 'staged.txt'), 'staged\n');
+  git(existing, ['add', 'staged.txt']);
+  const existingBefore = snapshotTree(existing);
+  const existingRes = runCli('init.mjs', ['--inspect', '--dir', existing], { cwd: existing });
+  assert.equal(existingRes.status, 0, existingRes.stdout + existingRes.stderr);
+  const existingJson = parseJson(existingRes);
+  assert.equal(existingJson.scenario, 'existing');
+  assert.equal(existingJson.local.machineId, 'custom-box');
+  assert.equal(existingJson.local.machineIdSource, 'host-match');
+  assert.equal(existingJson.local.registered, true);
+  assert.equal(existingJson.config.valid, true);
+  assert.equal(existingJson.config.format, 'federated');
+  assert.equal(existingJson.git.dirty.index, true);
+  assert.equal(existingJson.git.dirty.worktree, true);
+  assert.equal(existingJson.git.dirty.clean, false);
+  assert.equal(existingJson.roadmap.enabled, true);
+  assert.equal(existingJson.roadmap.migration.ok, true);
+  assert.equal(existingJson.transport.mode, 'fetch');
+  assert.equal(existingJson.transport.recommendation, 'enabled');
+  const nekoRow = existingJson.executors.find((row) => row.id === 'neko');
+  assert.equal(nekoRow.worktreePath, path.resolve(existing, '..', 'custom-neko'));
+  assert.equal(nekoRow.scope, 'local-fixed');
+  const toraRow = existingJson.executors.find((row) => row.id === 'tora');
+  assert.equal(toraRow.scope, 'remote');
+  assert.equal(toraRow.remote, true);
+  assert.equal(existingJson.worktrees.entries.length >= 1, true);
+  assert.equal(existingJson.worktrees.entries[0].path, existing);
+  assert.deepEqual(snapshotTree(existing), existingBefore, 'inspect 不得修改仓库或 git index');
+
+  fs.writeFileSync(path.join(existing, 'teamwork.config.json'), '{bad json');
+  const corruptRes = runCli('init.mjs', ['--inspect', '--dir', existing], { cwd: existing });
+  assert.equal(corruptRes.status, 0, corruptRes.stdout + corruptRes.stderr);
+  const corruptJson = parseJson(corruptRes);
+  assert.equal(corruptJson.config.exists, true);
+  assert.equal(corruptJson.config.status, 'corrupt');
+  assert.equal(corruptJson.config.valid, false);
+  assert.equal(corruptJson.config.error.code, 'INIT_CONFIG_UNREADABLE');
+  assert.equal(corruptJson.scenario, 'invalid');
+  assert.ok(corruptJson.blockers.some((blocker) => blocker.code === 'INIT_CONFIG_UNREADABLE'));
+
+  writeJson(path.join(existing, 'teamwork.config.json'), {
+    agents: [
+      { id: 'boss', role: 'coordinator' },
+      { id: 'neko', role: 'executor', typoField: true },
+    ],
+  });
+  const invalidRes = runCli('init.mjs', ['--inspect', '--dir', existing], { cwd: existing });
+  const invalidJson = parseJson(invalidRes);
+  assert.equal(invalidRes.status, 0, invalidRes.stdout + invalidRes.stderr);
+  assert.equal(invalidJson.config.status, 'invalid');
+  assert.equal(invalidJson.config.error.code, 'INIT_CONFIG_INVALID');
+  assert.ok(invalidJson.blockers.some((blocker) => blocker.code === 'INIT_CONFIG_INVALID'));
+});
+
+test('init --plan：严格 answers、确定性计划 JSON、只读无写盘、非法答案与 blockers', (t) => {
+  const root = tempDir(t, 'atw-plan-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  fs.writeFileSync(path.join(repo, 'README.md'), '# plan\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  const answersPath = path.join(root, 'answers.json');
+  writeJson(answersPath, {
+    coordinator: 'boss',
+    executors: ['neko'],
+    roadmap: { mode: 'enable', designDir: 'design', file: 'roadmap.md', milestonesDir: 'milestones' },
+    transport: { mode: 'fetch' },
+    commitAuthorized: true,
+    createWorktrees: true,
+  });
+  const before = snapshotTree(repo);
+  const planned = runCli('init.mjs', ['--plan', '--answers', answersPath, '--dir', repo], { cwd: repo });
+  assert.equal(planned.status, 0, planned.stdout + planned.stderr);
+  const plan = parseJson(planned);
+  assert.equal(plan.mode, 'plan');
+  assert.equal(plan.readOnly, true);
+  assert.equal(plan.scenario, 'fresh');
+  assert.equal(plan.config.action, 'created');
+  assert.equal(plan.config.changed, true);
+  assert.equal(plan.config.before, null);
+  assert.equal(plan.config.after.format, 'federated');
+  assert.equal(plan.actions.framework.mode, 'copy');
+  assert.ok(plan.actions.framework.entries.includes('scripts/doctor.mjs'));
+  assert.ok(plan.actions.framework.entries.includes('assets/cockpit.html'));
+  assert.equal(plan.actions.framework.entries.includes('scripts/test/'), false);
+  assert.equal(plan.actions.framework.entries.includes('README.md'), false);
+  assert.equal(plan.actions.framework.entries.includes('assets/hero.svg'), false);
+  const machineId = sanitizeMachineId(HERE);
+  assert.equal(plan.actions.mailbox.relative, `agentTeamWork/${machineId}`);
+  assert.ok(plan.actions.mailbox.createDirs.includes(`agentTeamWork/${machineId}/task/archive`));
+  assert.ok(plan.actions.mailbox.createFiles.includes(`agentTeamWork/${machineId}/task/.gitkeep`));
+  assert.equal(plan.actions.agentsMd.action, 'create');
+  assert.deepEqual(plan.actions.gitignore.added, ['.teamwork-identity.json', 'scripts/.run/']);
+  assert.equal(plan.actions.roadmap.fileAction, 'create-template');
+  assert.equal(plan.actions.roadmap.milestonesAction, 'create');
+  assert.equal(plan.actions.roadmap.gitkeepAction, 'create');
+  assert.equal(plan.actions.transport.action, 'enable-fetch');
+  for (const fixed of [
+    'teamwork.config.json', 'AGENTS.md', '.gitignore',
+    `agentTeamWork/${machineId}/task/.gitkeep`,
+    `agentTeamWork/${machineId}/task/archive/.gitkeep`,
+    `agentTeamWork/${machineId}/report/.gitkeep`,
+    `agentTeamWork/${machineId}/report/archive/.gitkeep`,
+    'delegations/.gitkeep', 'delegations/archive/.gitkeep',
+    'scripts/agentTeamWork/scripts/init.mjs',
+    'scripts/agentTeamWork/scripts/doctor.mjs',
+    'scripts/agentTeamWork/.agentTeamWork-version',
+    'design/roadmap.md', 'design/milestones/.gitkeep',
+  ]) {
+    assert.ok(plan.commitPaths.includes(fixed), `精确 commitPaths 缺少：${fixed}`);
+  }
+  assert.equal(plan.commitPaths.includes('agentTeamWork'), false);
+  assert.equal(plan.commitPaths.includes('delegations'), false);
+  assert.equal(plan.commitPaths.includes('scripts/agentTeamWork'), false);
+  assert.deepEqual(plan.commitCommands, [
+    { cwd: repo, argv: ['git', 'add', '--', ...plan.commitPaths] },
+    { cwd: repo, argv: ['git', 'commit', '-m', 'chore: 接入 agentTeamWork 协作框架', '--', ...plan.commitPaths] },
+  ]);
+  assert.equal(plan.worktrees.authorized, true);
+  assert.equal(plan.worktrees.base.kind, 'planned-commit');
+  assert.equal(plan.worktrees.base.ref, '<INIT_SHA>');
+  assert.equal(plan.worktrees.items.length, 1);
+  assert.equal(plan.worktrees.items[0].id, 'neko');
+  assert.equal(plan.worktrees.items[0].status, 'create');
+  assert.equal(plan.worktrees.items[0].scheduled, true);
+  assert.deepEqual(plan.worktrees.items[0].commands[0].argv,
+    ['git', 'worktree', 'add', '--detach', path.resolve(repo, '..', `${path.basename(repo)}-neko`), '<INIT_SHA>']);
+  assert.ok(plan.nextActions[0].startsWith('提交落地（路径限定'));
+  assert.equal(plan.nextActions.some((action) => action.includes(' && ')), false);
+  assert.equal(plan.nextActions.some((action) => action.includes('worktree add --detach')), false);
+  assert.equal(plan.nextActions.some((action) => action.includes('design/roadmap.md')), false);
+  assert.ok(plan.nextActions.some((action) => action.includes('worktrees.items')));
+  assert.ok(plan.nextActions.some((action) => action.includes('doctor.mjs')));
+  assert.equal(plan.nextActions.some((action) => action.includes('smoke.mjs')), false);
+  assert.deepEqual(plan.blockers, []);
+  assert.ok(plan.warnings.some((warning) => warning.code === 'INIT_TRANSPORT_NO_UPSTREAM'));
+  assert.deepEqual(snapshotTree(repo), before, '--plan 不得创建/修改任何文件或改 git index');
+
+  const denyPath = path.join(root, 'deny.json');
+  writeJson(denyPath, {
+    coordinator: 'boss', executors: ['neko'], commitAuthorized: false, createWorktrees: true,
+  });
+  const denied = runCli('init.mjs', ['--plan', '--answers', denyPath, '--dir', repo], { cwd: repo });
+  assert.equal(denied.status, 0, denied.stdout + denied.stderr);
+  const deniedPlan = parseJson(denied);
+  assert.equal(deniedPlan.worktrees.authorized, true);
+  assert.equal(deniedPlan.worktrees.commitAuthorized, false);
+  assert.equal(deniedPlan.worktrees.items[0].scheduled, false);
+  assert.equal(deniedPlan.nextActions.some((action) => action.includes('git add --') || action.includes('git commit')), false);
+  assert.deepEqual(deniedPlan.commitCommands, []);
+  assert.ok(deniedPlan.warnings.some((warning) => warning.code === 'INIT_WORKTREE_AWAITING_COMMIT'));
+  assert.ok(deniedPlan.commitPaths.length > 0);
+
+  const noWorktreePath = path.join(root, 'no-worktree.json');
+  writeJson(noWorktreePath, { coordinator: 'boss', executors: ['neko'], createWorktrees: false });
+  const noWorktree = parseJson(runCli('init.mjs', ['--plan', '--answers', noWorktreePath, '--dir', repo], { cwd: repo }));
+  assert.equal(noWorktree.worktrees.authorized, false);
+  assert.equal(noWorktree.worktrees.items[0].scheduled, false);
+  assert.equal(noWorktree.nextActions.some((action) => action.includes('worktree add')), false);
+
+  const invalidCases = [
+    ['unknown-field.json', { coordinator: 'boss', cockpit: { enabled: true } }, /INIT_BAD_ANSWERS/],
+    ['bad-roadmap.json', { coordinator: 'boss', roadmap: { mode: 'enable', designDir: 'design', file: 'roadmap.md' } }, /INIT_BAD_ANSWERS/],
+    ['dup-id.json', { coordinator: 'boss', executors: ['boss'] }, /INIT_DUP_ID/],
+  ];
+  for (const [name, payload, code] of invalidCases) {
+    const file = path.join(root, name);
+    writeJson(file, payload);
+    const result = runCli('init.mjs', ['--plan', '--answers', file, '--dir', repo], { cwd: repo });
+    assert.notEqual(result.status, 0, `${name}: ${result.stdout}`);
+    assert.match(result.stderr, code, `${name}: ${result.stderr}`);
+  }
+  const malformed = path.join(root, 'malformed.json');
+  fs.writeFileSync(malformed, '{not json', 'utf8');
+  const malformedResult = runCli('init.mjs', ['--plan', '--answers', malformed, '--dir', repo], { cwd: repo });
+  assert.notEqual(malformedResult.status, 0);
+  assert.match(malformedResult.stderr, /INIT_BAD_ANSWERS/);
+  const mixed = runCli('init.mjs', ['--plan', '--answers', answersPath, '--coordinator', 'boss', '--dir', repo], { cwd: repo });
+  assert.notEqual(mixed.status, 0);
+  assert.match(mixed.stderr, /INIT_BAD_ARGS/);
+  for (const badArgs of [
+    ['--plan=1', '--answers', answersPath, '--dir', repo],
+    ['--yes=1', '--answers', answersPath, '--dir', repo],
+    ['--force=1', '--yes', '--answers', answersPath, '--dir', repo],
+    ['--inspect=1', '--dir', repo],
+    ['--inspect', `--answers=${answersPath}`, '--dir', repo],
+    ['--inspect', '--coordinator', 'boss', '--dir', repo],
+    ['--inspect', '--yes', '--dir', repo],
+    ['--plan', '--answers', answersPath, '--machine', 'alpha', '--dir', repo],
+  ]) {
+    const bad = runCli('init.mjs', badArgs, { cwd: repo });
+    assert.notEqual(bad.status, 0, `${badArgs.join(' ')} 应拒绝`);
+    assert.match(bad.stderr, /INIT_BAD_ARGS/, `${badArgs.join(' ')}: ${bad.stderr}`);
+  }
+  const inlinePlan = runCli('init.mjs', ['--plan', `--answers=${answersPath}`, '--dir', repo], { cwd: repo });
+  assert.equal(inlinePlan.status, 0, inlinePlan.stdout + inlinePlan.stderr);
+  assert.equal(parseJson(inlinePlan).scenario, 'fresh');
+  assert.deepEqual(snapshotTree(repo), before, '非法 answers/plan 均不得写盘');
+
+  const blockedRepo = initGitRepo(path.join(root, 'blocked'));
+  writeJson(path.join(blockedRepo, 'teamwork.config.json'), {
+    machines: [{ id: 'cust', host: 'HOST-X', agents: [{ id: 'boss', role: 'coordinator' }] }],
+  });
+  const blockedBefore = snapshotTree(blockedRepo);
+  const takenPath = path.join(root, 'taken.json');
+  writeJson(takenPath, { coordinator: 'boss', host: 'HOST-X', machine: 'other' });
+  const taken = runCli('init.mjs', ['--plan', '--answers', takenPath, '--dir', blockedRepo], { cwd: blockedRepo });
+  assert.notEqual(taken.status, 0);
+  const takenJson = parseJson(taken);
+  assert.ok(takenJson.blockers.some((blocker) => blocker.code === 'INIT_HOST_TAKEN'), JSON.stringify(takenJson));
+  assert.equal(takenJson.config.action, 'blocked');
+  assert.deepEqual(snapshotTree(blockedRepo), blockedBefore);
+
+  const conflictPath = path.join(root, 'conflict.json');
+  writeJson(conflictPath, { coordinator: 'boss', host: 'OTHER-HOST', machine: 'cust' });
+  const conflict = runCli('init.mjs', ['--plan', '--answers', conflictPath, '--dir', blockedRepo], { cwd: blockedRepo });
+  assert.notEqual(conflict.status, 0);
+  const conflictJson = parseJson(conflict);
+  assert.ok(conflictJson.blockers.some((blocker) => blocker.code === 'INIT_MACHINE_HOST_CONFLICT'), JSON.stringify(conflictJson));
+  assert.deepEqual(snapshotTree(blockedRepo), blockedBefore);
+});
+
+test('init --plan 与 --yes --answers 一致：同一计划器落盘且 init 不 commit/add/建树', (t) => {
+  const root = tempDir(t, 'atw-plan-apply-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  fs.writeFileSync(path.join(repo, 'README.md'), '# apply\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  const headBefore = git(repo, ['rev-parse', 'HEAD']);
+  const answersPath = path.join(root, 'answers.json');
+  writeJson(answersPath, {
+    coordinator: 'boss',
+    executors: ['neko'],
+    roadmap: { mode: 'enable', designDir: 'design', file: 'roadmap.md', milestonesDir: 'milestones' },
+    transport: { mode: 'fetch' },
+    commitAuthorized: true,
+    createWorktrees: true,
+  });
+  const planned = runCli('init.mjs', ['--plan', '--answers', answersPath, '--dir', repo], { cwd: repo });
+  assert.equal(planned.status, 0, planned.stdout + planned.stderr);
+  const plan = parseJson(planned);
+
+  const applied = runCli('init.mjs', ['--yes', '--answers', answersPath, '--dir', repo], { cwd: repo });
+  assert.equal(applied.status, 0, applied.stdout + applied.stderr);
+  const output = parseJson(applied);
+  assert.equal(output.scenario, plan.scenario);
+  assert.equal(output.config.action, plan.config.action);
+  assert.equal(output.config.changed, plan.config.changed);
+  assert.deepEqual(output.commitPaths, plan.commitPaths);
+  assert.deepEqual(output.commitCommands, plan.commitCommands);
+  assert.deepEqual(output.nextSteps, plan.nextActions);
+  assert.deepEqual(output.worktrees, plan.worktrees);
+  assert.deepEqual(output.warnings, plan.warnings);
+  assert.equal(output.roadmapScaffold.fileCreated, plan.actions.roadmap.fileAction === 'create-template');
+  assert.equal(output.roadmapScaffold.milestonesCreated, plan.actions.roadmap.milestonesAction === 'create');
+  assert.deepEqual(output.gitignore.added, plan.actions.gitignore.added);
+
+  const config = JSON.parse(fs.readFileSync(path.join(repo, 'teamwork.config.json'), 'utf8'));
+  const machineId = sanitizeMachineId(HERE);
+  assert.equal(config.machines[0].id, machineId);
+  assert.equal(config.machines[0].host, HERE);
+  assert.deepEqual(config.machines[0].agents.map((agent) => agent.id), ['boss', 'neko']);
+  assert.equal(config.machines[0].agents[1].worktree, `${path.basename(repo)}-neko`);
+  assert.deepEqual(config.roadmap, { designDir: 'design', file: 'roadmap.md', milestonesDir: 'milestones' });
+  assert.equal(config.transport.mode, 'fetch');
+  assert.equal(config.transport.pullCommand, null);
+  for (const rel of [
+    'AGENTS.md', '.gitignore', 'design/roadmap.md', 'design/milestones/.gitkeep',
+    'agentTeamWork/' + machineId + '/task/archive/.gitkeep',
+    'scripts/agentTeamWork/scripts/doctor.mjs',
+  ]) {
+    assert.equal(fs.existsSync(path.join(repo, rel)), true, `缺少落盘文件：${rel}`);
+  }
+  assert.equal(fs.existsSync(path.resolve(repo, '..', `${path.basename(repo)}-neko`)), false, 'init 不得自动 git worktree add');
+  assert.equal(git(repo, ['rev-parse', 'HEAD']), headBefore, 'init 不得 git commit');
+  assert.equal(git(repo, ['diff', '--cached', '--name-only']), '', 'init 不得 git add / 改暂存区');
+
+  const rerun = runCli('init.mjs', ['--plan', '--answers', answersPath, '--dir', repo], { cwd: repo });
+  assert.equal(rerun.status, 0, rerun.stdout + rerun.stderr);
+  const rerunPlan = parseJson(rerun);
+  assert.equal(rerunPlan.scenario, 'existing');
+  assert.equal(rerunPlan.config.action, 'kept');
+  assert.equal(rerunPlan.config.changed, false);
+  assert.equal(rerunPlan.actions.agentsMd.action, 'unchanged');
+  assert.deepEqual(rerunPlan.actions.gitignore.added, []);
+  assert.equal(rerunPlan.actions.roadmap.fileAction, 'keep');
+  assert.equal(rerunPlan.actions.roadmap.milestonesAction, 'keep');
+  assert.equal(rerunPlan.actions.roadmap.gitkeepAction, 'keep');
+  assert.deepEqual(rerunPlan.commitPaths, plan.commitPaths);
+  assert.equal(rerunPlan.commitPaths.includes('design/roadmap.md'), true);
+  assert.equal(rerunPlan.commitPaths.includes('design/milestones/.gitkeep'), true);
+});
+
+test('init：未显式 machine 时按 host 匹配自定义机器段，保持 host 唯一与 id 冲突 fail-closed', (t) => {
+  const root = tempDir(t, 'atw-custom-host-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  fs.writeFileSync(path.join(repo, 'README.md'), '# custom\n');
+  writeJson(path.join(repo, 'teamwork.config.json'), {
+    machines: [{
+      id: 'my-custom',
+      host: 'HOST-X',
+      agents: [
+        { id: 'boss', role: 'coordinator' },
+        { id: 'neko', role: 'executor', worktree: 'repo-neko' },
+      ],
+    }],
+  });
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  const answersPath = path.join(root, 'answers.json');
+  writeJson(answersPath, { coordinator: 'boss', host: 'HOST-X', executors: ['neko'] });
+
+  const planned = runCli('init.mjs', ['--plan', '--answers', answersPath, '--dir', repo], { cwd: repo });
+  assert.equal(planned.status, 0, planned.stdout + planned.stderr);
+  const plan = parseJson(planned);
+  assert.equal(plan.scenario, 'existing');
+  assert.equal(plan.local.machineId, 'my-custom');
+  assert.equal(plan.local.machineIdSource, 'host-match');
+  assert.deepEqual(plan.blockers, []);
+  assert.equal(plan.config.action, 'kept');
+
+  const applied = runCli('init.mjs', ['--yes', '--answers', answersPath, '--dir', repo], { cwd: repo });
+  assert.equal(applied.status, 0, applied.stdout + applied.stderr);
+  const output = parseJson(applied);
+  assert.equal(output.config.action, 'kept');
+  const config = JSON.parse(fs.readFileSync(path.join(repo, 'teamwork.config.json'), 'utf8'));
+  assert.equal(config.machines.length, 1);
+  assert.equal(config.machines[0].id, 'my-custom');
+  assert.equal(fs.existsSync(path.join(repo, 'agentTeamWork', 'my-custom', 'task', 'archive')), true);
+
+  const conflictPath = path.join(root, 'conflict.json');
+  writeJson(conflictPath, { coordinator: 'boss', host: 'OTHER-HOST', executors: ['neko'], machine: 'my-custom' });
+  const conflictBefore = fs.readFileSync(path.join(repo, 'teamwork.config.json'), 'utf8');
+  const conflict = runCli('init.mjs', ['--yes', '--answers', conflictPath, '--dir', repo], { cwd: repo });
+  assert.notEqual(conflict.status, 0, conflict.stdout + conflict.stderr);
+  assert.match(conflict.stderr, /INIT_MACHINE_HOST_CONFLICT/);
+  assert.equal(fs.readFileSync(path.join(repo, 'teamwork.config.json'), 'utf8'), conflictBefore);
+});
+
+test('init --force：非破坏合并保留同名字段与未列出的 remote/subagent，本机固定 executor 显式增删', (t) => {
+  const root = tempDir(t, 'atw-force-merge-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  fs.writeFileSync(path.join(repo, 'README.md'), '# force\n');
+  const configPath = path.join(repo, 'teamwork.config.json');
+  writeJson(configPath, {
+    machines: [{
+      id: 'alpha',
+      host: HERE,
+      agents: [
+        { id: 'boss', role: 'coordinator', title: '主脑定制' },
+        { id: 'neko', role: 'executor', worktree: 'custom-tree', title: 'neko 定制', host: HERE },
+        { id: 'tora', role: 'executor', host: 'OTHER', title: 'tora 定制' },
+        { id: 'helper', role: 'subagent', title: 'helper 定制' },
+      ],
+    }],
+    transport: { mode: 'fetch', pullCommand: null },
+  });
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+
+  const first = runCli('init.mjs', [
+    '--yes', '--dir', repo, '--force', '--coordinator', 'boss',
+    '--executor', 'neko,puma', '--remote-executor', 'tora2', '--remote-host', 'OTHER2',
+    '--subagent', 'helper-b',
+  ], { cwd: repo });
+  assert.equal(first.status, 0, first.stdout + first.stderr);
+  const firstJson = parseJson(first);
+  assert.equal(firstJson.config.action, 'merged');
+  assert.deepEqual(firstJson.config.removedAgents, []);
+  const afterFirst = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  assert.doesNotThrow(() => validateTeamworkConfig(afterFirst));
+  const segment = afterFirst.machines[0];
+  const byId = Object.fromEntries(segment.agents.map((agent) => [agent.id, agent]));
+  assert.equal(byId.boss.title, '主脑定制');
+  assert.equal(byId.neko.worktree, 'custom-tree');
+  assert.equal(byId.neko.title, 'neko 定制');
+  assert.equal(byId.neko.host, HERE);
+  assert.equal(byId.puma.role, 'executor');
+  assert.equal(byId.puma.worktree, `${path.basename(repo)}-puma`);
+  assert.equal(byId.tora.host, 'OTHER');
+  assert.equal(byId.tora.title, 'tora 定制');
+  assert.equal(byId.tora2.host, 'OTHER2');
+  assert.equal(byId.helper.title, 'helper 定制');
+  assert.equal(byId['helper-b'].role, 'subagent');
+  assert.equal(afterFirst.transport.mode, 'fetch');
+
+  const second = runCli('init.mjs', [
+    '--yes', '--dir', repo, '--force', '--coordinator', 'boss', '--executor', 'neko',
+  ], { cwd: repo });
+  assert.equal(second.status, 0, second.stdout + second.stderr);
+  const secondJson = parseJson(second);
+  assert.equal(secondJson.config.action, 'merged');
+  assert.ok(secondJson.config.removedAgents.includes('puma'), JSON.stringify(secondJson.config));
+  const afterSecond = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  assert.doesNotThrow(() => validateTeamworkConfig(afterSecond));
+  const secondIds = afterSecond.machines[0].agents.map((agent) => agent.id);
+  assert.equal(secondIds.includes('puma'), false);
+  for (const id of ['boss', 'neko', 'tora', 'tora2', 'helper', 'helper-b']) {
+    assert.equal(secondIds.includes(id), true, `保留/新增成员缺失：${id}`);
+  }
+  assert.equal(afterSecond.machines[0].agents.find((agent) => agent.id === 'neko').worktree, 'custom-tree');
+
+  // 候选名册先 validateTeamworkConfig 后落盘：跨机器 agent 重名必须拒绝且原文件不动
+  const withOther = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  withOther.machines.push({
+    id: 'beta',
+    host: 'BETA-HOST',
+    agents: [
+      { id: 'beta-boss', role: 'coordinator' },
+      { id: 'puma', role: 'executor' },
+    ],
+  });
+  writeJson(configPath, withOther);
+  const beforeReject = fs.readFileSync(configPath, 'utf8');
+  const rejected = runCli('init.mjs', [
+    '--yes', '--dir', repo, '--force', '--coordinator', 'boss', '--executor', 'neko,puma',
+  ], { cwd: repo });
+  assert.notEqual(rejected.status, 0, rejected.stdout + rejected.stderr);
+  assert.match(rejected.stderr, /INIT_CONFIG_INVALID/);
+  assert.equal(fs.readFileSync(configPath, 'utf8'), beforeReject);
+});
+
+test('doctor：只读基线、worker-only 未完全布防、worker+wait 正常布防', async (t) => {
+  const root = tempDir(t, 'atw-doctor-armed-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  fs.writeFileSync(path.join(repo, 'README.md'), '# doctor\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  const init = runCli('init.mjs', ['--yes', '--dir', repo, '--coordinator', 'boss'], { cwd: repo });
+  assert.equal(init.status, 0, init.stdout + init.stderr);
+  const doctorScript = path.join(repo, 'scripts', 'agentTeamWork', 'scripts', 'doctor.mjs');
+
+  const beforeDoctor = snapshotTree(repo);
+  const stopped = runCli('doctor.mjs', ['--dir', repo, '--json'], { cwd: repo });
+  assert.equal(stopped.status, 1, stopped.stdout + stopped.stderr);
+  const stoppedJson = parseJson(stopped);
+  assert.equal(stoppedJson.mode, 'doctor');
+  assert.equal(stoppedJson.readOnly, true);
+  assert.equal(stoppedJson.config.status, 'ok');
+  assert.equal(stoppedJson.runtimeFiles.ok, true);
+  assert.equal(stoppedJson.chain.state, 'ok');
+  assert.equal(stoppedJson.worktrees.state, 'ok');
+  assert.equal(stoppedJson.roadmap.state, 'disabled');
+  assert.equal(stoppedJson.summary.status, 'warnings');
+  assert.equal(stoppedJson.watchers.identities.length, 1);
+  assert.equal(stoppedJson.watchers.identities[0].configured, true);
+  assert.equal(stoppedJson.watchers.identities[0].workerRunning, false);
+  assert.equal(stoppedJson.watchers.identities[0].waitObserved, false);
+  assert.equal(stoppedJson.watchers.identities[0].status, 'stopped');
+  assert.ok(stoppedJson.issues.some((issue) => issue.code === 'WATCH_WORKER_NOT_RUNNING'));
+  assert.match(stoppedJson.note, /不能证明/);
+  assert.deepEqual(snapshotTree(repo), beforeDoctor, 'doctor 不得写盘/建 stateDir');
+
+  const stateDir = path.join(repo, 'scripts', '.run', 'mailbox-watch');
+  const worker = spawnBackground('mailbox-watch.mjs', ['--interval-ms', '100'], repo);
+  let waiter = null;
+  try {
+    const locked = await waitFor(() => fs.existsSync(path.join(stateDir, 'report-boss.lock')));
+    assert.equal(locked, true, '常驻 worker 未落锁');
+
+    const workerOnly = runCli('doctor.mjs', ['--dir', repo, '--json'], { cwd: repo });
+    assert.equal(workerOnly.status, 1, workerOnly.stdout + workerOnly.stderr);
+    const workerOnlyJson = parseJson(workerOnly);
+    const workerOnlyEntry = workerOnlyJson.watchers.identities[0];
+    assert.equal(workerOnlyEntry.configured, true);
+    assert.equal(workerOnlyEntry.workerRunning, true);
+    assert.equal(workerOnlyEntry.waitObserved, false);
+    assert.equal(workerOnlyEntry.blocked, false);
+    assert.equal(workerOnlyEntry.armed, false);
+    assert.equal(workerOnlyEntry.status, 'worker-only');
+    assert.ok(workerOnlyJson.issues.some((issue) => issue.code === 'WATCH_NOT_FULLY_ARMED'
+      && issue.detail.includes('未完全布防')), JSON.stringify(workerOnlyJson.issues));
+    const workerOnlyText = runCli('doctor.mjs', ['--dir', repo], { cwd: repo });
+    assert.match(workerOnlyText.stdout, /worker-only/);
+    assert.match(workerOnlyText.stdout, /未完全布防/);
+
+    waiter = spawnBackground('mailbox-watch.mjs', [
+      'wait', '--mode', 'report', '--after-sequence', '0', '--interval-ms', '100',
+    ], repo);
+    const presenceSeen = await waitFor(() => {
+      try {
+        return fs.readdirSync(stateDir).some((name) => /^report-boss\.wait-presence\.\d+\.json$/.test(name));
+      } catch {
+        return false;
+      }
+    });
+    assert.equal(presenceSeen, true, 'wait 未落 presence');
+    let armedJson = null;
+    let armedStatus = null;
+    await waitFor(() => {
+      const result = runCli('doctor.mjs', ['--dir', repo, '--json'], { cwd: repo });
+      const json = parseJson(result);
+      if (json?.watchers?.identities?.[0]?.status === 'armed') {
+        armedStatus = result.status;
+        armedJson = json;
+        return true;
+      }
+      return false;
+    }, 20_000, 300);
+    assert.ok(armedJson, '未观测到 armed 状态');
+    assert.equal(armedStatus, 0, JSON.stringify(armedJson.summary));
+    const armedEntry = armedJson.watchers.identities[0];
+    assert.equal(armedEntry.workerRunning, true);
+    assert.equal(armedEntry.waitObserved, true);
+    assert.equal(armedEntry.armed, true);
+    assert.equal(armedEntry.status, 'armed');
+    assert.ok(armedEntry.waitPresences.some((presence) => presence.alive === true));
+    assert.equal(armedJson.summary.status, 'ok');
+    assert.equal(armedJson.issues.length, 0, JSON.stringify(armedJson.issues));
+  } finally {
+    await stopChild(waiter);
+    await stopChild(worker);
+  }
+  assert.equal(fs.existsSync(doctorScript), true);
+});
+
+test('doctor：异常路径结构化（chain 协议异常非采集失败、坏配置/坏状态/缺路线图、remote/subagent 不要求本机 wait）', (t) => {
+  const root = tempDir(t, 'atw-doctor-abnormal-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  fs.writeFileSync(path.join(repo, 'README.md'), '# doctor abnormal\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  const init = runCli('init.mjs', [
+    '--yes', '--dir', repo, '--coordinator', 'boss', '--executor', 'neko',
+    '--remote-executor', 'tora', '--remote-host', 'OTHER', '--subagent', 'helper',
+  ], { cwd: repo });
+  assert.equal(init.status, 0, init.stdout + init.stderr);
+  const configPath = path.join(repo, 'teamwork.config.json');
+  const machineId = JSON.parse(fs.readFileSync(configPath, 'utf8')).machines[0].id;
+  const before = snapshotTree(repo);
+
+  const baseline = runCli('doctor.mjs', ['--dir', repo, '--json'], { cwd: repo });
+  assert.equal(baseline.status, 1, baseline.stdout + baseline.stderr);
+  const baselineJson = parseJson(baseline);
+  assert.equal(baselineJson.config.status, 'ok');
+  assert.equal(baselineJson.config.format, 'federated');
+  assert.equal(baselineJson.watchers.identities.length, 2);
+  assert.deepEqual(baselineJson.watchers.identities.map((item) => [item.mode, item.agent]),
+    [['report', 'boss'], ['task', 'neko']]);
+  assert.ok(baselineJson.watchers.notRequired.some((item) => item.agent === 'tora'
+    && item.reason === 'remote-executor' && item.requiresLocalWatcher === false));
+  assert.ok(baselineJson.watchers.notRequired.some((item) => item.agent === 'helper'
+    && item.reason === 'subagent' && item.requiresLocalWatcher === false));
+  assert.equal(baselineJson.watchers.identities.some((item) => item.agent === 'tora' || item.agent === 'helper'), false);
+  assert.deepEqual(snapshotTree(repo), before, 'doctor 不得写盘');
+
+  // 协议异常但合法 JSON：chain-status exit 1，doctor 必须视为采集成功而非源失败
+  const orphan = path.join(repo, 'agentTeamWork', machineId, 'report', 'report-orphan-neko@boss.md');
+  fs.mkdirSync(path.dirname(orphan), { recursive: true });
+  fs.writeFileSync(orphan, '# orphan report\n');
+  const chainBad = runCli('doctor.mjs', ['--dir', repo, '--json'], { cwd: repo });
+  assert.equal(chainBad.status, 2, chainBad.stdout + chainBad.stderr);
+  const chainBadJson = parseJson(chainBad);
+  assert.equal(chainBadJson.chain.state, 'ok', '合法 JSON 的协议异常不是采集失败');
+  assert.equal(chainBadJson.chain.exit, 1);
+  assert.equal(chainBadJson.chain.error, null);
+  assert.ok(chainBadJson.chain.scopes[0].chains.some((chain) => chain.status === '异常'));
+  assert.ok(chainBadJson.issues.some((issue) => issue.severity === 'error' && issue.code === 'CHAIN_ABNORMAL'));
+  assert.equal(chainBadJson.issues.some((issue) => issue.code === 'DOCTOR_BAD_OUTPUT' || issue.code === 'DOCTOR_SPAWN_FAILED'), false);
+  fs.rmSync(orphan);
+
+  // 监控状态损坏：watcher 条目 blocked，源失败结构化
+  const stateDir = path.join(repo, 'scripts', '.run', 'mailbox-watch');
+  fs.mkdirSync(stateDir, { recursive: true });
+  const corruptState = path.join(stateDir, 'report-boss.json');
+  fs.writeFileSync(corruptState, '{bad state');
+  const stateBad = runCli('doctor.mjs', ['--dir', repo, '--json'], { cwd: repo });
+  assert.equal(stateBad.status, 2, stateBad.stdout + stateBad.stderr);
+  const stateBadJson = parseJson(stateBad);
+  const bossEntry = stateBadJson.watchers.identities.find((item) => item.agent === 'boss');
+  assert.equal(bossEntry.blocked, true);
+  assert.equal(bossEntry.status, 'blocked');
+  assert.equal(bossEntry.error.code, 'WATCH_STATE_CORRUPT');
+  assert.ok(stateBadJson.issues.some((issue) => issue.severity === 'error' && issue.code === 'WATCH_STATE_CORRUPT'));
+  assert.equal(fs.readFileSync(corruptState, 'utf8'), '{bad state', 'doctor 不得清理/改写损坏状态');
+  fs.rmSync(stateDir, { recursive: true, force: true });
+
+  // 配置损坏：结构化报告 + 依赖区块 blocked
+  const configText = fs.readFileSync(configPath, 'utf8');
+  fs.writeFileSync(configPath, '{not json');
+  const configBad = runCli('doctor.mjs', ['--dir', repo, '--json'], { cwd: repo });
+  assert.equal(configBad.status, 2, configBad.stdout + configBad.stderr);
+  const configBadJson = parseJson(configBad);
+  assert.equal(configBadJson.config.status, 'corrupt');
+  assert.equal(configBadJson.config.valid, false);
+  assert.equal(configBadJson.config.error.code, 'CONFIG_UNREADABLE');
+  assert.equal(configBadJson.chain.state, 'blocked');
+  assert.equal(configBadJson.worktrees.state, 'blocked');
+  assert.equal(configBadJson.roadmap.state, 'blocked');
+  assert.equal(configBadJson.watchers.blocked, true);
+  assert.ok(configBadJson.issues.some((issue) => issue.code === 'CONFIG_UNREADABLE'));
+  fs.writeFileSync(configPath, configText);
+
+  // 路线图源失败（活路线图缺失）结构化
+  const brokenRoadmap = JSON.parse(configText);
+  brokenRoadmap.roadmap = { designDir: 'design', file: 'missing-roadmap.md', milestonesDir: 'milestones' };
+  writeJson(configPath, brokenRoadmap);
+  const roadmapBad = runCli('doctor.mjs', ['--dir', repo, '--json'], { cwd: repo });
+  assert.equal(roadmapBad.status, 2, roadmapBad.stdout + roadmapBad.stderr);
+  const roadmapBadJson = parseJson(roadmapBad);
+  assert.equal(roadmapBadJson.roadmap.state, 'error');
+  assert.equal(roadmapBadJson.roadmap.error.code, 'ROADMAP_FILE_MISSING');
+  assert.ok(roadmapBadJson.issues.some((issue) => issue.severity === 'error' && issue.code === 'ROADMAP_FILE_MISSING'));
+  assert.equal(roadmapBadJson.chain.state, 'ok');
+
+  const outside = runCli('doctor.mjs', ['--dir', root, '--json'], { cwd: root });
+  assert.equal(outside.status, 2, outside.stdout + outside.stderr);
+  const outsideJson = parseJson(outside);
+  assert.equal(outsideJson.repo.root, null);
+  assert.ok(outsideJson.issues.some((issue) => issue.code === 'DOCTOR_NOT_IN_REPO'));
+});
+
+test('init answers 模式：显式成员直接非破坏合并、省略沿用、[] 清空、remote/subagent 保留、本地转 remote 删 worktree', (t) => {
+  const root = tempDir(t, 'atw-answers-merge-');
+  const writeAnswers = (name, payload) => {
+    const file = path.join(root, name);
+    writeJson(file, payload);
+    return file;
+  };
+  const readAgents = (repo) => JSON.parse(fs.readFileSync(path.join(repo, 'teamwork.config.json'), 'utf8'));
+
+  const fed = initGitRepo(path.join(root, 'fed'));
+  fs.writeFileSync(path.join(fed, 'README.md'), '# fed\n');
+  writeJson(path.join(fed, 'teamwork.config.json'), {
+    machines: [{
+      id: 'alpha',
+      host: HERE,
+      agents: [
+        { id: 'boss', role: 'coordinator', title: '主脑定制' },
+        { id: 'neko', role: 'executor', worktree: 'custom-neko', title: 'neko 定制', host: HERE },
+        { id: 'r1', role: 'executor', host: 'OTHER', title: 'r1 定制' },
+        { id: 's1', role: 'subagent', title: 's1 定制' },
+      ],
+    }],
+  });
+  git(fed, ['add', '-A']);
+  git(fed, ['commit', '-q', '-m', 'init']);
+
+  const add = runCli('init.mjs', [
+    '--yes', '--answers', writeAnswers('fed-add.json', { coordinator: 'boss', executors: ['neko', 'tora'] }), '--dir', fed,
+  ], { cwd: fed });
+  assert.equal(add.status, 0, add.stdout + add.stderr);
+  assert.equal(parseJson(add).config.action, 'updated');
+  let cfg = readAgents(fed);
+  let agents = cfg.machines[0].agents;
+  assert.deepEqual(agents.map((agent) => agent.id), ['boss', 'neko', 'tora', 'r1', 's1']);
+  assert.equal(agents.find((agent) => agent.id === 'neko').worktree, 'custom-neko');
+  assert.equal(agents.find((agent) => agent.id === 'neko').title, 'neko 定制');
+  assert.equal(agents.find((agent) => agent.id === 'neko').host, HERE);
+  assert.equal(agents.find((agent) => agent.id === 'tora').worktree, `${path.basename(fed)}-tora`);
+  assert.equal(agents.find((agent) => agent.id === 'r1').host, 'OTHER');
+  assert.equal(agents.find((agent) => agent.id === 's1').title, 's1 定制');
+
+  const omit = runCli('init.mjs', [
+    '--yes', '--answers', writeAnswers('fed-omit.json', { coordinator: 'boss' }), '--dir', fed,
+  ], { cwd: fed });
+  assert.equal(omit.status, 0, omit.stdout + omit.stderr);
+  assert.equal(parseJson(omit).config.action, 'kept');
+  cfg = readAgents(fed);
+  assert.deepEqual(cfg.machines[0].agents.map((agent) => agent.id), ['boss', 'neko', 'tora', 'r1', 's1']);
+
+  const toRemote = runCli('init.mjs', [
+    '--yes', '--answers', writeAnswers('fed-remote.json', {
+      coordinator: 'boss',
+      remoteExecutors: [{ id: 'neko', host: 'OTHER2' }],
+    }), '--dir', fed,
+  ], { cwd: fed });
+  assert.equal(toRemote.status, 0, toRemote.stdout + toRemote.stderr);
+  assert.equal(parseJson(toRemote).config.action, 'updated');
+  cfg = readAgents(fed);
+  agents = cfg.machines[0].agents;
+  const movedNeko = agents.find((agent) => agent.id === 'neko');
+  assert.equal(movedNeko.role, 'executor');
+  assert.equal(movedNeko.host, 'OTHER2');
+  assert.equal(movedNeko.title, 'neko 定制');
+  assert.equal('worktree' in movedNeko, false, '转 remote 后必须删除 worktree');
+  assert.equal(agents.some((agent) => agent.id === 'tora' && agent.worktree), true, '省略 executors 沿用本机固定执行者');
+  assert.equal(agents.some((agent) => agent.id === 'r1'), true);
+  assert.equal(agents.some((agent) => agent.id === 's1'), true);
+
+  const clear = runCli('init.mjs', [
+    '--yes', '--answers', writeAnswers('fed-clear.json', { coordinator: 'boss', executors: [] }), '--dir', fed,
+  ], { cwd: fed });
+  assert.equal(clear.status, 0, clear.stdout + clear.stderr);
+  const clearJson = parseJson(clear);
+  assert.ok(clearJson.config.removedAgents.includes('tora'), JSON.stringify(clearJson.config));
+  cfg = readAgents(fed);
+  assert.deepEqual(cfg.machines[0].agents.map((agent) => agent.id), ['boss', 'r1', 'neko', 's1']);
+  assert.equal('worktree' in cfg.machines[0].agents.find((agent) => agent.id === 'neko'), false);
+  assert.equal(cfg.machines[0].agents.some((agent) => agent.id === 'r1' || agent.id === 's1'), true);
+
+  const flat = initGitRepo(path.join(root, 'flat'));
+  fs.writeFileSync(path.join(flat, 'README.md'), '# flat\n');
+  writeJson(path.join(flat, 'teamwork.config.json'), {
+    agents: [
+      { id: 'boss', role: 'coordinator', host: HERE, title: 'flat 主脑' },
+      { id: 'neko', role: 'executor', worktree: 'flat-neko', title: 'flat neko' },
+      { id: 'r1', role: 'executor', host: 'OTHER' },
+      { id: 's1', role: 'subagent' },
+    ],
+  });
+  git(flat, ['add', '-A']);
+  git(flat, ['commit', '-q', '-m', 'init']);
+
+  const flatAdd = runCli('init.mjs', [
+    '--yes', '--answers', writeAnswers('flat-add.json', { coordinator: 'boss', executors: ['neko', 'puma'] }), '--dir', flat,
+  ], { cwd: flat });
+  assert.equal(flatAdd.status, 0, flatAdd.stdout + flatAdd.stderr);
+  cfg = readAgents(flat);
+  assert.equal(Array.isArray(cfg.agents), true);
+  assert.equal(cfg.machines, undefined, 'flat 模式 answers 合并不强制转为 machines');
+  assert.deepEqual(cfg.agents.map((agent) => agent.id), ['boss', 'neko', 'puma', 'r1', 's1']);
+  assert.equal(cfg.agents.find((agent) => agent.id === 'neko').worktree, 'flat-neko');
+  assert.equal(cfg.agents.find((agent) => agent.id === 'puma').worktree, `${path.basename(flat)}-puma`);
+  assert.equal(cfg.agents.some((agent) => agent.id === 'r1' || agent.id === 's1'), true);
+
+  const flatOmit = runCli('init.mjs', [
+    '--yes', '--answers', writeAnswers('flat-omit.json', { coordinator: 'boss' }), '--dir', flat,
+  ], { cwd: flat });
+  assert.equal(flatOmit.status, 0, flatOmit.stdout + flatOmit.stderr);
+  cfg = readAgents(flat);
+  assert.deepEqual(cfg.agents.map((agent) => agent.id), ['boss', 'neko', 'puma', 'r1', 's1']);
+
+  const flatClear = runCli('init.mjs', [
+    '--yes', '--answers', writeAnswers('flat-clear.json', { coordinator: 'boss', executors: [] }), '--dir', flat,
+  ], { cwd: flat });
+  assert.equal(flatClear.status, 0, flatClear.stdout + flatClear.stderr);
+  cfg = readAgents(flat);
+  assert.deepEqual(cfg.agents.map((agent) => agent.id), ['boss', 'r1', 's1']);
+  assert.ok(parseJson(flatClear).config.removedAgents.includes('neko'));
+  assert.ok(parseJson(flatClear).config.removedAgents.includes('puma'));
+});
+
+test('worktree 计划：未授权 commit awaiting-commit、无初始提交阻断、幂等 current-head 证明与复用落后同步', (t) => {
+  const root = tempDir(t, 'atw-worktree-plan-');
+  const writeAnswers = (name, payload) => {
+    const file = path.join(root, name);
+    writeJson(file, payload);
+    return file;
+  };
+
+  const empty = initGitRepo(path.join(root, 'empty'));
+  const emptyBefore = snapshotTree(empty);
+  const noHeadAnswers = writeAnswers('nohead.json', {
+    coordinator: 'boss', executors: ['neko'], commitAuthorized: true, createWorktrees: true,
+  });
+  const noHeadRes = runCli('init.mjs', ['--plan', '--answers', noHeadAnswers, '--dir', empty], { cwd: empty });
+  assert.notEqual(noHeadRes.status, 0, noHeadRes.stdout + noHeadRes.stderr);
+  const noHeadPlan = parseJson(noHeadRes);
+  assert.ok(noHeadPlan.blockers.some((blocker) => blocker.code === 'INIT_NO_INITIAL_COMMIT'), noHeadRes.stdout);
+  assert.equal(noHeadPlan.worktrees.base.kind, 'none');
+  assert.equal(noHeadPlan.worktrees.base.ready, false);
+  assert.equal(noHeadPlan.worktrees.items.some((item) => item.scheduled), false);
+  assert.equal(noHeadPlan.worktrees.items.every((item) => item.commands.length === 0), true);
+  assert.deepEqual(noHeadPlan.commitCommands, []);
+  assert.equal(noHeadPlan.nextActions.length, 0);
+  assert.equal(noHeadPlan.nextActions.some((action) => action.includes('提交落地')), false);
+  const noHeadApply = runCli('init.mjs', ['--yes', '--answers', noHeadAnswers, '--dir', empty], { cwd: empty });
+  assert.notEqual(noHeadApply.status, 0, noHeadApply.stdout + noHeadApply.stderr);
+  assert.match(noHeadApply.stderr, /INIT_NO_INITIAL_COMMIT/);
+  assert.deepEqual(snapshotTree(empty), emptyBefore, '无初始提交时 apply 必须零写盘');
+
+  const fresh = initGitRepo(path.join(root, 'fresh'));
+  fs.writeFileSync(path.join(fresh, 'README.md'), '# fresh\n');
+  git(fresh, ['add', '-A']);
+  git(fresh, ['commit', '-q', '-m', 'init']);
+  const awaiting = runCli('init.mjs', [
+    '--plan',
+    '--answers', writeAnswers('awaiting.json', {
+      coordinator: 'boss', executors: ['neko'], commitAuthorized: false, createWorktrees: true,
+    }),
+    '--dir', fresh,
+  ], { cwd: fresh });
+  assert.equal(awaiting.status, 0, awaiting.stdout + awaiting.stderr);
+  const awaitingPlan = parseJson(awaiting);
+  assert.equal(awaitingPlan.worktrees.base.kind, 'awaiting-commit');
+  assert.equal(awaitingPlan.worktrees.base.ready, false);
+  assert.equal(awaitingPlan.worktrees.items[0].status, 'pending');
+  assert.equal(awaitingPlan.worktrees.items[0].action, 'pending');
+  assert.equal(awaitingPlan.worktrees.items[0].scheduled, false);
+  assert.deepEqual(awaitingPlan.worktrees.items[0].commands, []);
+  assert.equal(awaitingPlan.worktrees.items.some((item) => item.scheduled), false);
+  assert.equal(awaitingPlan.nextActions.some((action) => action.includes('git add') || action.includes('git commit')), false);
+  assert.equal(awaitingPlan.nextActions.some((action) => action.includes('worktree add')), false);
+  assert.equal(awaitingPlan.nextActions.some((action) => action.includes('init --agent neko')), false);
+  assert.ok(awaitingPlan.warnings.some((warning) => warning.code === 'INIT_WORKTREE_AWAITING_COMMIT'));
+  assert.ok(awaitingPlan.warnings.some((warning) => warning.code === 'INIT_WORKTREE_PENDING'));
+
+  const repo = initGitRepo(path.join(root, 'repo'));
+  fs.writeFileSync(path.join(repo, 'README.md'), '# v1\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'c1']);
+  const init = runCli('init.mjs', ['--yes', '--dir', repo, '--coordinator', 'boss', '--executor', 'neko'], { cwd: repo });
+  assert.equal(init.status, 0, init.stdout + init.stderr);
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'c2']);
+  const fullSha = git(repo, ['rev-parse', 'HEAD']);
+  fs.writeFileSync(path.join(repo, 'README.md'), '# v3\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'c3']);
+  const headSha = git(repo, ['rev-parse', 'HEAD']);
+  assert.notEqual(fullSha, headSha);
+  const sameAnswers = writeAnswers('same.json', {
+    coordinator: 'boss', executors: ['neko'], commitAuthorized: false, createWorktrees: true,
+  });
+  const wtPath = path.resolve(repo, '..', `${path.basename(repo)}-neko`);
+
+  const currentHead = parseJson(runCli('init.mjs', ['--plan', '--answers', sameAnswers, '--dir', repo], { cwd: repo }));
+  assert.equal(currentHead.worktrees.base.kind, 'current-head');
+  assert.equal(currentHead.worktrees.base.ready, true);
+  assert.equal(currentHead.worktrees.base.ref, headSha);
+  assert.equal(currentHead.worktrees.items[0].status, 'create');
+  assert.equal(currentHead.worktrees.items[0].scheduled, true);
+  assert.deepEqual(currentHead.worktrees.items[0].commands[0].argv,
+    ['git', 'worktree', 'add', '--detach', wtPath, headSha]);
+  assert.deepEqual(currentHead.blockers, []);
+
+  git(repo, ['worktree', 'add', '--detach', wtPath, fullSha]);
+  const outdated = parseJson(runCli('init.mjs', ['--plan', '--answers', sameAnswers, '--dir', repo], { cwd: repo }));
+  assert.equal(outdated.worktrees.items[0].status, 'reuse');
+  assert.equal(outdated.worktrees.items[0].head, fullSha);
+  assert.equal(outdated.worktrees.items[0].action, 'sync-identity-init');
+  assert.equal(outdated.worktrees.items[0].scheduled, true);
+  assert.equal(outdated.worktrees.items[0].commands.length, 2);
+  const syncArgv = outdated.worktrees.items[0].commands[0].argv;
+  assert.equal(syncArgv[0], 'node');
+  assert.match(syncArgv[1].replace(/\\/g, '/'), /worktree-sync\.mjs$/);
+  assert.deepEqual(syncArgv.slice(2), ['sync', 'neko', '--to', headSha]);
+  assert.match(outdated.worktrees.items[0].commands[1].argv[1].replace(/\\/g, '/'), /identity\.mjs$/);
+
+  fs.writeFileSync(path.join(wtPath, '.teamwork-identity.json'), `${JSON.stringify({ agent: 'neko' })}\n`);
+  const outdatedWithIdentity = parseJson(runCli('init.mjs', ['--plan', '--answers', sameAnswers, '--dir', repo], { cwd: repo }));
+  assert.equal(outdatedWithIdentity.worktrees.items[0].status, 'reuse');
+  assert.equal(outdatedWithIdentity.worktrees.items[0].action, 'sync');
+  assert.equal(outdatedWithIdentity.worktrees.items[0].commands.length, 1);
+  assert.deepEqual(outdatedWithIdentity.worktrees.items[0].commands[0].argv.slice(2), ['sync', 'neko', '--to', headSha]);
+
+  fs.rmSync(path.join(wtPath, '.teamwork-identity.json'));
+  git(wtPath, ['checkout', '-q', '--detach', headSha]);
+  const sameBaseline = parseJson(runCli('init.mjs', ['--plan', '--answers', sameAnswers, '--dir', repo], { cwd: repo }));
+  assert.equal(sameBaseline.worktrees.items[0].status, 'reuse');
+  assert.equal(sameBaseline.worktrees.items[0].action, 'identity-init');
+  assert.equal(sameBaseline.worktrees.items[0].commands.length, 1);
+  assert.match(sameBaseline.worktrees.items[0].commands[0].argv[1].replace(/\\/g, '/'), /identity\.mjs$/);
+
+  const plannedCommit = parseJson(runCli('init.mjs', [
+    '--plan',
+    '--answers', writeAnswers('planned.json', {
+      coordinator: 'boss', executors: ['neko'], commitAuthorized: true, createWorktrees: true,
+    }),
+    '--dir', repo,
+  ], { cwd: repo }));
+  assert.equal(plannedCommit.worktrees.base.kind, 'planned-commit');
+  assert.equal(plannedCommit.worktrees.items[0].status, 'reuse');
+  assert.equal(plannedCommit.worktrees.items[0].action, 'sync-identity-init');
+  assert.deepEqual(plannedCommit.worktrees.items[0].commands[0].argv.slice(2), ['sync', 'neko', '--to', '<INIT_SHA>']);
+  assert.match(plannedCommit.worktrees.items[0].commands[1].argv[1].replace(/\\/g, '/'), /identity\.mjs$/);
+});
+
+test('doctor：目标仓只使用仓内框架副本工具、未注册固定树告警、外部 doctor 不回退目标仓伪脚本', (t) => {
+  const root = tempDir(t, 'atw-doctor-tools-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  fs.writeFileSync(path.join(repo, 'README.md'), '# tool\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  const init = runCli('init.mjs', [
+    '--yes', '--dir', repo, '--coordinator', 'boss', '--executor', 'neko',
+    '--remote-executor', 'tora', '--remote-host', 'OTHER',
+  ], { cwd: repo });
+  assert.equal(init.status, 0, init.stdout + init.stderr);
+  const marker = path.join(root, 'fake-chain-ran.txt');
+  fs.mkdirSync(path.join(repo, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'scripts', 'chain-status.mjs'),
+    `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran');\nconsole.log(JSON.stringify({ scopes: [] }));\n`, 'utf8');
+  const doctor = runCli('doctor.mjs', ['--dir', repo, '--json'], { cwd: repo });
+  assert.equal(doctor.status, 1, doctor.stdout + doctor.stderr);
+  const doctorJson = parseJson(doctor);
+  assert.equal(fs.existsSync(marker), false, 'doctor 不得执行目标仓 scripts/chain-status.mjs');
+  assert.equal(doctorJson.chain.state, 'ok');
+  assert.equal(doctorJson.runtimeFiles.ok, true);
+  const notRegistered = doctorJson.issues.find((issue) => issue.code === 'WORKTREE_NOT_REGISTERED');
+  assert.ok(notRegistered, JSON.stringify(doctorJson.issues));
+  assert.match(notRegistered.detail, /neko/);
+  assert.equal(doctorJson.issues.some((issue) => issue.code === 'WORKTREE_NOT_REGISTERED' && issue.detail.includes('tora')), false);
+
+  const raw = initGitRepo(path.join(root, 'raw'));
+  writeJson(path.join(raw, 'teamwork.config.json'), {
+    agents: [{ id: 'boss', role: 'coordinator' }],
+  });
+  const marker2 = path.join(root, 'fake-raw-chain-ran.txt');
+  fs.mkdirSync(path.join(raw, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(raw, 'scripts', 'chain-status.mjs'),
+    `require('node:fs').writeFileSync(${JSON.stringify(marker2)}, 'ran');\nconsole.log(JSON.stringify({ scopes: [] }));\n`, 'utf8');
+  const rawDoctor = runCli('doctor.mjs', ['--dir', raw, '--json'], { cwd: repoRoot });
+  const rawJson = parseJson(rawDoctor);
+  assert.equal(fs.existsSync(marker2), false, '外部 doctor 不得回退执行目标仓任意 scripts/<tool>');
+  assert.equal(rawJson.runtimeFiles.ok, false);
+  assert.ok(rawJson.runtimeFiles.missing.includes('scripts/init.mjs'));
+  assert.ok(rawJson.issues.some((issue) => issue.code === 'RUNTIME_FILES_MISSING'));
+  assert.equal(rawJson.config.status, 'ok');
+});
+
+test('环境隔离：GIT_DIR/GIT_WORK_TREE/NODE_OPTIONS/NODE_PATH 污染下 inspect/doctor 仍读目标仓且子进程用干净环境', (t) => {
+  const root = tempDir(t, 'atw-env-');
+  const target = initGitRepo(path.join(root, 'target'));
+  fs.writeFileSync(path.join(target, 'README.md'), '# target\n');
+  git(target, ['add', '-A']);
+  git(target, ['commit', '-q', '-m', 'init']);
+  const init = runCli('init.mjs', ['--yes', '--dir', target, '--coordinator', 'boss'], { cwd: target });
+  assert.equal(init.status, 0, init.stdout + init.stderr);
+  git(target, ['add', '-A']);
+  git(target, ['commit', '-q', '-m', 'framework']);
+
+  const decoy = initGitRepo(path.join(root, 'decoy'));
+  fs.writeFileSync(path.join(decoy, 'README.md'), '# decoy\n');
+  writeJson(path.join(decoy, 'teamwork.config.json'), {
+    machines: [{ id: 'decoy-box', host: 'DECOY-HOST', agents: [{ id: 'decoy', role: 'coordinator' }] }],
+  });
+  git(decoy, ['add', '-A']);
+  git(decoy, ['commit', '-q', '-m', 'decoy']);
+
+  const marker = path.join(root, 'node-preload.log');
+  const preload = path.join(root, 'preload.cjs');
+  fs.writeFileSync(preload,
+    `require('node:fs').appendFileSync(${JSON.stringify(marker)}, process.pid + '\\n');\n`, 'utf8');
+  const polluted = {
+    GIT_DIR: path.join(decoy, '.git'),
+    GIT_WORK_TREE: decoy,
+    GIT_INDEX_FILE: path.join(decoy, '.git', 'index'),
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: 'core.worktree',
+    GIT_CONFIG_VALUE_0: decoy,
+    GIT_CONFIG_GLOBAL: path.join(decoy, 'gitconfig'),
+    NODE_OPTIONS: `--require "${preload.replace(/\\/g, '/')}"`,
+    NODE_PATH: path.join(decoy, 'node_modules'),
+  };
+  const decoyBefore = snapshotTree(decoy);
+  const targetBefore = snapshotTree(target);
+
+  fs.rmSync(marker, { force: true });
+  const inspect = runCli('init.mjs', ['--inspect', '--dir', target], { cwd: target, env: polluted });
+  assert.equal(inspect.status, 0, inspect.stdout + inspect.stderr);
+  const inspectJson = parseJson(inspect);
+  assert.equal(inspectJson.repo.root, target);
+  assert.equal(inspectJson.scenario, 'existing');
+  assert.equal(inspectJson.config.status, 'ok');
+  assert.equal(fs.readFileSync(marker, 'utf8').trim().split(/\r?\n/).length, 1, 'inspect 不得把 NODE_OPTIONS 传给子进程');
+  assert.deepEqual(snapshotTree(decoy), decoyBefore);
+
+  fs.rmSync(marker, { force: true });
+  const doctor = runCli('doctor.mjs', ['--dir', target, '--json'], { cwd: target, env: polluted });
+  assert.equal(doctor.status, 1, doctor.stdout + doctor.stderr);
+  const doctorJson = parseJson(doctor);
+  assert.equal(doctorJson.repo.root, target);
+  assert.equal(doctorJson.config.status, 'ok');
+  assert.equal(doctorJson.chain.state, 'ok');
+  assert.equal(doctorJson.worktrees.state, 'ok');
+  assert.equal(doctorJson.runtimeFiles.ok, true);
+  assert.equal(doctorJson.issues.some((issue) => issue.code === 'DOCTOR_SPAWN_FAILED'), false);
+  const preloadLines = fs.readFileSync(marker, 'utf8').trim().split(/\r?\n/).filter(Boolean);
+  assert.equal(preloadLines.length, 1, `子进程不应继承 NODE_OPTIONS：${preloadLines.length} 个进程加载了 preload`);
+  assert.deepEqual(snapshotTree(decoy), decoyBefore);
+  assert.deepEqual(snapshotTree(target), targetBefore);
+});
+
+test('init 读取失败 fail-closed：git status/worktree list/executor dirty 结构化错误，不复用/不建树', (t) => {
+  const root = tempDir(t, 'atw-read-fail-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  fs.writeFileSync(path.join(repo, 'README.md'), '# fail\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  const init = runCli('init.mjs', ['--yes', '--dir', repo, '--coordinator', 'boss', '--executor', 'neko'], { cwd: repo });
+  assert.equal(init.status, 0, init.stdout + init.stderr);
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'framework']);
+  const answersPath = path.join(root, 'answers.json');
+  writeJson(answersPath, {
+    coordinator: 'boss', executors: ['neko'], commitAuthorized: true, createWorktrees: true,
+  });
+
+  const indexFile = path.join(repo, '.git', 'index');
+  const indexBackup = fs.readFileSync(indexFile);
+  fs.writeFileSync(indexFile, 'garbage-index');
+  const badInspect = runCli('init.mjs', ['--inspect', '--dir', repo], { cwd: repo });
+  assert.equal(badInspect.status, 0, badInspect.stdout + badInspect.stderr);
+  const badInspectJson = parseJson(badInspect);
+  assert.equal(badInspectJson.git.dirty.clean, false);
+  assert.equal(badInspectJson.git.dirty.unknown, true);
+  assert.equal(badInspectJson.git.dirty.error.code, 'INIT_GIT_STATUS_FAILED');
+  assert.ok(badInspectJson.blockers.some((blocker) => blocker.code === 'INIT_GIT_STATUS_FAILED'));
+  const badPlan = runCli('init.mjs', ['--plan', '--answers', answersPath, '--dir', repo], { cwd: repo });
+  assert.notEqual(badPlan.status, 0, badPlan.stdout + badPlan.stderr);
+  const badPlanJson = parseJson(badPlan);
+  assert.ok(badPlanJson.blockers.some((blocker) => blocker.code === 'INIT_GIT_STATUS_FAILED'));
+  assert.equal(badPlanJson.worktrees.items.some((item) => item.scheduled || item.status === 'create' || item.commands.length > 0), false);
+  fs.writeFileSync(indexFile, indexBackup);
+
+  const faultEnv = { TEAMWORK_INIT_FAULT_GIT: 'worktree-list' };
+  const listInspect = runCli('init.mjs', ['--inspect', '--dir', repo], { cwd: repo, env: faultEnv });
+  assert.equal(listInspect.status, 0, listInspect.stdout + listInspect.stderr);
+  const listInspectJson = parseJson(listInspect);
+  assert.equal(listInspectJson.worktrees.unknown, true);
+  assert.equal(listInspectJson.worktrees.error.code, 'INIT_WORKTREE_LIST_FAILED');
+  assert.ok(listInspectJson.blockers.some((blocker) => blocker.code === 'INIT_WORKTREE_LIST_FAILED'));
+  const listPlan = runCli('init.mjs', ['--plan', '--answers', answersPath, '--dir', repo], { cwd: repo, env: faultEnv });
+  assert.notEqual(listPlan.status, 0, listPlan.stdout + listPlan.stderr);
+  const listPlanJson = parseJson(listPlan);
+  assert.ok(listPlanJson.blockers.some((blocker) => blocker.code === 'INIT_WORKTREE_LIST_FAILED'));
+  assert.equal(listPlanJson.worktrees.items.some((item) => item.scheduled || item.status === 'create' || item.commands.length > 0), false);
+
+  const wtPath = path.resolve(repo, '..', `${path.basename(repo)}-neko`);
+  git(repo, ['worktree', 'add', '--detach', wtPath, 'HEAD']);
+  const dirtyEnv = { TEAMWORK_INIT_FAULT_GIT: 'executor-status' };
+  const dirtyInspect = runCli('init.mjs', ['--inspect', '--dir', repo], { cwd: repo, env: dirtyEnv });
+  assert.equal(dirtyInspect.status, 0, dirtyInspect.stdout + dirtyInspect.stderr);
+  const dirtyInspectJson = parseJson(dirtyInspect);
+  const nekoRow = dirtyInspectJson.executors.find((row) => row.id === 'neko');
+  assert.equal(nekoRow.dirty, null);
+  assert.equal(nekoRow.dirtyStatus, 'error');
+  assert.equal(nekoRow.dirtyError.code, 'INIT_GIT_STATUS_FAILED');
+  assert.ok(dirtyInspectJson.blockers.some((blocker) => blocker.code === 'INIT_GIT_STATUS_FAILED'
+    && blocker.detail.includes('neko')));
+  const dirtyPlan = runCli('init.mjs', ['--plan', '--answers', answersPath, '--dir', repo], { cwd: repo, env: dirtyEnv });
+  assert.equal(dirtyPlan.status, 0, dirtyPlan.stdout + dirtyPlan.stderr);
+  const dirtyPlanJson = parseJson(dirtyPlan);
+  assert.equal(dirtyPlanJson.worktrees.items[0].status, 'blocked');
+  assert.equal(dirtyPlanJson.worktrees.items[0].reason, 'dirty-unknown');
+  assert.equal(dirtyPlanJson.worktrees.items[0].scheduled, false);
+  assert.deepEqual(dirtyPlanJson.worktrees.items[0].commands, []);
+  assert.ok(dirtyPlanJson.warnings.some((warning) => warning.code === 'INIT_WORKTREE_BLOCKED'));
+});
+
+test('roadmap 路径变更保护：旧活路线图仍存在时阻断，旧文件不存在或新旧同路径允许', (t) => {
+  const root = tempDir(t, 'atw-roadmap-change-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  fs.writeFileSync(path.join(repo, 'README.md'), '# rm-change\n');
+  writeJson(path.join(repo, 'teamwork.config.json'), {
+    machines: [{ id: 'alpha', host: HERE, agents: [{ id: 'boss', role: 'coordinator' }] }],
+    roadmap: { designDir: 'design', file: 'roadmap.md', milestonesDir: 'milestones' },
+  });
+  const oldFile = path.join(repo, 'design', 'roadmap.md');
+  fs.mkdirSync(path.join(repo, 'design', 'milestones'), { recursive: true });
+  fs.writeFileSync(oldFile, '# 旧活路线图\n\n## 大事项：`shop`\n', 'utf8');
+  fs.writeFileSync(path.join(repo, 'design', 'milestones', '.gitkeep'), '', 'utf8');
+  const configPath = path.join(repo, 'teamwork.config.json');
+  const configBefore = fs.readFileSync(configPath, 'utf8');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  const newPathAnswers = path.join(root, 'new-path.json');
+  writeJson(newPathAnswers, {
+    coordinator: 'boss',
+    roadmap: { mode: 'enable', designDir: 'docs/design', file: 'roadmap.md', milestonesDir: 'milestones' },
+  });
+
+  const blocked = runCli('init.mjs', ['--plan', '--answers', newPathAnswers, '--dir', repo], { cwd: repo });
+  assert.notEqual(blocked.status, 0, blocked.stdout + blocked.stderr);
+  const blockedJson = parseJson(blocked);
+  assert.equal(blockedJson.config.action, 'blocked');
+  const blocker = blockedJson.blockers.find((item) => item.code === 'INIT_ROADMAP_MIGRATION');
+  assert.ok(blocker, JSON.stringify(blockedJson.blockers));
+  assert.ok(blocker.detail.includes(oldFile), blocker.detail);
+  assert.ok(blocker.detail.includes(path.join(repo, 'design', 'milestones')), blocker.detail);
+  assert.ok(blocker.detail.includes(path.join(repo, 'docs', 'design', 'roadmap.md')), blocker.detail);
+  assert.ok(blocker.detail.includes(path.join(repo, 'docs', 'design', 'milestones')), blocker.detail);
+  const applyBlocked = runCli('init.mjs', ['--yes', '--answers', newPathAnswers, '--dir', repo], { cwd: repo });
+  assert.notEqual(applyBlocked.status, 0, applyBlocked.stdout + applyBlocked.stderr);
+  assert.match(applyBlocked.stderr, /INIT_ROADMAP_MIGRATION/);
+  assert.equal(fs.existsSync(path.join(repo, 'docs', 'design', 'roadmap.md')), false);
+  assert.equal(fs.readFileSync(oldFile, 'utf8'), '# 旧活路线图\n\n## 大事项：`shop`\n');
+  assert.equal(fs.readFileSync(configPath, 'utf8'), configBefore);
+
+  const sameAnswers = path.join(root, 'same-path.json');
+  writeJson(sameAnswers, {
+    coordinator: 'boss',
+    roadmap: { mode: 'enable', designDir: 'design', file: 'roadmap.md', milestonesDir: 'milestones' },
+  });
+  const same = runCli('init.mjs', ['--plan', '--answers', sameAnswers, '--dir', repo], { cwd: repo });
+  assert.equal(same.status, 0, same.stdout + same.stderr);
+  const sameJson = parseJson(same);
+  assert.deepEqual(sameJson.blockers, []);
+  assert.equal(sameJson.actions.roadmap.fileAction, 'keep');
+  assert.equal(fs.readFileSync(oldFile, 'utf8'), '# 旧活路线图\n\n## 大事项：`shop`\n');
+
+  fs.rmSync(oldFile);
+  const missingOld = runCli('init.mjs', ['--plan', '--answers', newPathAnswers, '--dir', repo], { cwd: repo });
+  assert.equal(missingOld.status, 0, missingOld.stdout + missingOld.stderr);
+  const missingOldJson = parseJson(missingOld);
+  assert.deepEqual(missingOldJson.blockers, []);
+  assert.equal(missingOldJson.actions.roadmap.fileAction, 'create-template');
+  assert.equal(missingOldJson.actions.roadmap.designDir, 'docs/design');
+  const applied = runCli('init.mjs', ['--yes', '--answers', newPathAnswers, '--dir', repo], { cwd: repo });
+  assert.equal(applied.status, 0, applied.stdout + applied.stderr);
+  assert.equal(fs.existsSync(path.join(repo, 'docs', 'design', 'roadmap.md')), true);
+  assert.equal(fs.existsSync(oldFile), false);
+});
+
+function makeDirLink(target, link) {
+  fs.mkdirSync(path.dirname(link), { recursive: true });
+  try {
+    fs.symlinkSync(path.resolve(target), link, process.platform === 'win32' ? 'junction' : 'dir');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+test('init roadmap containment：designRoot/file/milestones 不得写入 .git、框架目录及其真实路径（含 junction/symlink）', (t) => {
+  const root = tempDir(t, 'atw-roadmap-contained-');
+  const cases = [
+    ['dot-git', { designDir: '.git', file: 'hooks/post-checkout', milestonesDir: 'hooks' }],
+    ['framework-file', { designDir: '.', file: 'scripts/agentTeamWork/scripts/init.mjs', milestonesDir: 'milestones' }],
+    ['framework-ancestor', { designDir: 'scripts', file: 'agentTeamWork/roadmap.md', milestonesDir: 'milestones' }],
+  ];
+  for (const [name, roadmap] of cases) {
+    const repo = initGitRepo(path.join(root, name));
+    fs.writeFileSync(path.join(repo, 'README.md'), '# contained\n');
+    writeJson(path.join(repo, 'teamwork.config.json'), {
+      machines: [{ id: 'alpha', host: HERE, agents: [{ id: 'boss', role: 'coordinator' }] }],
+      roadmap,
+    });
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-q', '-m', 'init']);
+    const before = snapshotTree(repo);
+    const answers = path.join(root, `${name}.json`);
+    writeJson(answers, {
+      coordinator: 'boss',
+      roadmap: {
+        mode: 'enable', designDir: roadmap.designDir, file: roadmap.file, milestonesDir: roadmap.milestonesDir,
+      },
+    });
+    const plan = runCli('init.mjs', ['--plan', '--answers', answers, '--dir', repo], { cwd: repo });
+    assert.notEqual(plan.status, 0, `${name}: ${plan.stdout}`);
+    const planJson = parseJson(plan);
+    assert.ok(planJson.blockers.some((blocker) => blocker.code === 'INIT_CONFIG_INVALID'), JSON.stringify(planJson.blockers));
+    const apply = runCli('init.mjs', ['--yes', '--answers', answers, '--dir', repo], { cwd: repo });
+    assert.notEqual(apply.status, 0, `${name}: ${apply.stdout}`);
+    assert.match(apply.stderr, /INIT_CONFIG_INVALID/);
+    assert.deepEqual(snapshotTree(repo), before, `${name} 命中保护时 apply 必须零写盘`);
+  }
+
+  const linked = initGitRepo(path.join(root, 'linked'));
+  fs.writeFileSync(path.join(linked, 'README.md'), '# linked\n');
+  fs.mkdirSync(path.join(linked, 'scripts', 'agentTeamWork'), { recursive: true });
+  const gitLink = path.join(linked, 'linked-git');
+  const fwLink = path.join(linked, 'linked-fw');
+  writeJson(path.join(linked, 'teamwork.config.json'), {
+    machines: [{ id: 'alpha', host: HERE, agents: [{ id: 'boss', role: 'coordinator' }] }],
+    roadmap: { designDir: 'linked-git', file: 'hooks/post-checkout', milestonesDir: 'hooks' },
+  });
+  git(linked, ['add', 'README.md', 'teamwork.config.json']);
+  git(linked, ['commit', '-q', '-m', 'init']);
+  assert.ok(makeDirLink(path.join(linked, '.git'), gitLink), '应支持目录 junction/symlink（.git）');
+  assert.ok(makeDirLink(path.join(linked, 'scripts', 'agentTeamWork'), fwLink), '应支持目录 junction/symlink（框架）');
+  const gitPlan = runCli('init.mjs', ['--plan', '--dir', linked, '--coordinator', 'boss'], { cwd: linked });
+  assert.notEqual(gitPlan.status, 0, gitPlan.stdout);
+  assert.ok(parseJson(gitPlan).blockers.some((blocker) => blocker.code === 'INIT_CONFIG_INVALID'));
+  const fwCfg = JSON.parse(fs.readFileSync(path.join(linked, 'teamwork.config.json'), 'utf8'));
+  fwCfg.roadmap = { designDir: 'linked-fw', file: 'roadmap.md', milestonesDir: 'milestones' };
+  writeJson(path.join(linked, 'teamwork.config.json'), fwCfg);
+  const linkedBefore = snapshotTree(linked);
+  const fwPlan = runCli('init.mjs', ['--plan', '--dir', linked, '--coordinator', 'boss'], { cwd: linked });
+  assert.notEqual(fwPlan.status, 0, fwPlan.stdout);
+  assert.ok(parseJson(fwPlan).blockers.some((blocker) => blocker.code === 'INIT_CONFIG_INVALID'));
+  const linkedApply = runCli('init.mjs', ['--yes', '--dir', linked, '--coordinator', 'boss'], { cwd: linked });
+  assert.notEqual(linkedApply.status, 0);
+  assert.match(linkedApply.stderr, /INIT_CONFIG_INVALID/);
+  assert.deepEqual(snapshotTree(linked), linkedBefore);
+
+  // linked worktree：.git 是文件，真实 git-common-dir 仍受保护
+  const mainRepo = initGitRepo(path.join(root, 'main-wt'));
+  fs.writeFileSync(path.join(mainRepo, 'README.md'), '# main\n');
+  git(mainRepo, ['add', '-A']);
+  git(mainRepo, ['commit', '-q', '-m', 'init']);
+  const wt = path.join(root, 'linked-wt');
+  git(mainRepo, ['worktree', 'add', '--detach', wt, 'HEAD']);
+  const relToGit = path.relative(wt, path.join(mainRepo, '.git'));
+  writeJson(path.join(wt, 'teamwork.config.json'), {
+    machines: [{ id: 'alpha', host: HERE, agents: [{ id: 'boss', role: 'coordinator' }] }],
+    roadmap: { designDir: relToGit, file: 'hooks/post-checkout', milestonesDir: 'hooks' },
+  });
+  const wtPlan = runCli('init.mjs', ['--plan', '--dir', wt, '--coordinator', 'boss'], { cwd: wt });
+  assert.notEqual(wtPlan.status, 0, wtPlan.stdout);
+  assert.ok(parseJson(wtPlan).blockers.some((blocker) => blocker.code === 'INIT_CONFIG_INVALID'));
+});
+
+test('init copy containment：目标 junction/symlink 指向仓外或源祖先，以及目标子树/源内链接逃逸均零写盘拒绝', (t) => {
+  const root = tempDir(t, 'atw-copy-contained-');
+  const fwRoot = path.join(root, 'framework');
+  copyFrameworkFixture(fwRoot);
+  const runFw = (args, cwd) => spawnSync(process.execPath, [
+    path.join(fwRoot, 'scripts', 'init.mjs'), ...args,
+  ], { cwd, encoding: 'utf8', windowsHide: true, timeout: 60_000 });
+
+  const outside = path.join(root, 'outside-target');
+  fs.mkdirSync(outside, { recursive: true });
+  fs.writeFileSync(path.join(outside, 'sentinel.txt'), 'KEEP-OUTSIDE\n');
+  const target1 = initGitRepo(path.join(root, 'target1'));
+  assert.ok(makeDirLink(outside, path.join(target1, 'scripts', 'agentTeamWork')), '应支持目标 junction/symlink 逃逸用例');
+  const target1Before = snapshotTree(target1);
+  const outsideBefore = snapshotTree(outside);
+  const r1 = runFw(['--yes', '--dir', target1, '--coordinator', 'boss'], target1);
+  assert.notEqual(r1.status, 0, r1.stdout + r1.stderr);
+  assert.match(r1.stderr, /INIT_COPY_CONTAINMENT/);
+  assert.deepEqual(snapshotTree(target1), target1Before);
+  assert.deepEqual(snapshotTree(outside), outsideBefore);
+  assert.equal(fs.readFileSync(path.join(outside, 'sentinel.txt'), 'utf8'), 'KEEP-OUTSIDE\n');
+
+  const sentinelSource = path.join(fwRoot, 'source-sentinel.txt');
+  fs.writeFileSync(sentinelSource, 'KEEP-SOURCE\n');
+  const sourceBefore = snapshotTree(fwRoot);
+  const target2 = initGitRepo(path.join(root, 'target2'));
+  assert.ok(makeDirLink(fwRoot, path.join(target2, 'scripts', 'agentTeamWork')), '应支持指向源祖先的 junction/symlink 用例');
+  const target2Before = snapshotTree(target2);
+  const r2 = runFw(['--yes', '--dir', target2, '--coordinator', 'boss'], target2);
+  assert.notEqual(r2.status, 0, r2.stdout + r2.stderr);
+  assert.match(r2.stderr, /INIT_COPY_CONTAINMENT/);
+  assert.deepEqual(snapshotTree(target2), target2Before);
+  assert.deepEqual(snapshotTree(fwRoot), sourceBefore);
+
+  const nestedOutside = path.join(root, 'nested-outside');
+  fs.mkdirSync(nestedOutside, { recursive: true });
+  fs.writeFileSync(path.join(nestedOutside, 'nested.txt'), 'NESTED-KEEP\n');
+  const target3 = initGitRepo(path.join(root, 'target3'));
+  const nestedTargetRoot = path.join(target3, 'scripts', 'agentTeamWork');
+  fs.mkdirSync(nestedTargetRoot, { recursive: true });
+  assert.ok(makeDirLink(nestedOutside, path.join(nestedTargetRoot, 'docs')), '应支持目标内嵌套 junction/symlink 用例');
+  const target3Before = snapshotTree(target3);
+  const nestedBefore = snapshotTree(nestedOutside);
+  const r3 = runFw(['--yes', '--dir', target3, '--coordinator', 'boss'], target3);
+  assert.notEqual(r3.status, 0, r3.stdout + r3.stderr);
+  assert.match(r3.stderr, /INIT_COPY_CONTAINMENT/);
+  assert.deepEqual(snapshotTree(target3), target3Before);
+  assert.deepEqual(snapshotTree(nestedOutside), nestedBefore);
+});
+
+test('init commitPaths 精确文件化：用户报告/委派草稿不被裹挟、AGENTS/.gitignore 脏改动阻断、无关报告不影响 current-head 证明', (t) => {
+  const root = tempDir(t, 'atw-exact-paths-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  fs.writeFileSync(path.join(repo, 'README.md'), '# exact\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  const initAnswers = path.join(root, 'init.json');
+  writeJson(initAnswers, {
+    coordinator: 'boss',
+    executors: ['neko'],
+    roadmap: { mode: 'enable', designDir: 'design', file: 'roadmap.md', milestonesDir: 'milestones' },
+    commitAuthorized: false,
+    createWorktrees: true,
+  });
+  const init = runCli('init.mjs', ['--yes', '--answers', initAnswers, '--dir', repo], { cwd: repo });
+  assert.equal(init.status, 0, init.stdout + init.stderr);
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'framework']);
+  const machineId = sanitizeMachineId(HERE);
+  const reportFile = path.join(repo, 'agentTeamWork', machineId, 'report', 'report-user-neko@boss.md');
+  const delegationFile = path.join(repo, 'delegations', 'delegation-draft-alpha@beta.md');
+  fs.writeFileSync(reportFile, '# user report draft\n', 'utf8');
+  fs.writeFileSync(delegationFile, '# user delegation draft\n', 'utf8');
+  fs.appendFileSync(path.join(repo, 'AGENTS.md'), '\nUSER-UNCOMMITTED-LINE\n');
+  fs.appendFileSync(path.join(repo, '.gitignore'), '\nuser-ignore-line\n');
+  git(repo, ['add', 'AGENTS.md']);
+  const dirtyBefore = snapshotTree(repo);
+  const dirtyPlan = runCli('init.mjs', ['--plan', '--answers', initAnswers, '--dir', repo], { cwd: repo });
+  assert.notEqual(dirtyPlan.status, 0, dirtyPlan.stdout + dirtyPlan.stderr);
+  const dirtyPlanJson = parseJson(dirtyPlan);
+  assert.ok(dirtyPlanJson.blockers.some((blocker) => blocker.code === 'INIT_SHARED_FILE_DIRTY'
+    && blocker.detail.includes('AGENTS.md')), JSON.stringify(dirtyPlanJson.blockers));
+  assert.ok(dirtyPlanJson.blockers.some((blocker) => blocker.code === 'INIT_SHARED_FILE_DIRTY'
+    && blocker.detail.includes('.gitignore')), JSON.stringify(dirtyPlanJson.blockers));
+  const dirtyApply = runCli('init.mjs', ['--yes', '--answers', initAnswers, '--dir', repo], { cwd: repo });
+  assert.notEqual(dirtyApply.status, 0, dirtyApply.stdout + dirtyApply.stderr);
+  assert.match(dirtyApply.stderr, /INIT_SHARED_FILE_DIRTY/);
+  assert.deepEqual(snapshotTree(repo), dirtyBefore, '共享文件脏改动阻断时 apply 零写盘');
+
+  git(repo, ['reset', '-q', 'HEAD', '--', 'AGENTS.md']);
+  git(repo, ['checkout', '--', 'AGENTS.md']);
+  git(repo, ['checkout', '--', '.gitignore']);
+  fs.appendFileSync(path.join(repo, 'design', 'roadmap.md'), '\nUSER-ROADMAP-EDIT\n');
+  const plan = runCli('init.mjs', ['--plan', '--answers', initAnswers, '--dir', repo], { cwd: repo });
+  assert.equal(plan.status, 0, plan.stdout + plan.stderr);
+  const planJson = parseJson(plan);
+  assert.deepEqual(planJson.blockers, []);
+  assert.equal(planJson.worktrees.base.kind, 'current-head');
+  assert.equal(planJson.worktrees.base.ready, true);
+  assert.equal(planJson.worktrees.items[0].scheduled, true);
+  for (const excluded of [
+    'agentTeamWork', 'delegations', 'scripts/agentTeamWork', 'design', 'design/milestones',
+    `agentTeamWork/${machineId}/report/report-user-neko@boss.md`,
+    'delegations/delegation-draft-alpha@beta.md',
+    'design/roadmap.md', 'design/milestones/.gitkeep',
+  ]) {
+    assert.equal(planJson.commitPaths.includes(excluded), false, `commitPaths 不应包含：${excluded}`);
+  }
+  for (const included of [
+    'teamwork.config.json', 'AGENTS.md', '.gitignore',
+    `agentTeamWork/${machineId}/task/.gitkeep`,
+    `agentTeamWork/${machineId}/task/archive/.gitkeep`,
+    `agentTeamWork/${machineId}/report/.gitkeep`,
+    `agentTeamWork/${machineId}/report/archive/.gitkeep`,
+    'delegations/.gitkeep', 'delegations/archive/.gitkeep',
+    'scripts/agentTeamWork/scripts/init.mjs',
+    'scripts/agentTeamWork/scripts/doctor.mjs',
+    'scripts/agentTeamWork/.agentTeamWork-version',
+  ]) {
+    assert.ok(planJson.commitPaths.includes(included), `commitPaths 应包含精确文件：${included}`);
+  }
+
+  const cleanRepo = initGitRepo(path.join(root, 'clean-shared'));
+  fs.writeFileSync(path.join(cleanRepo, 'README.md'), '# clean\n');
+  fs.writeFileSync(path.join(cleanRepo, 'AGENTS.md'), '# 用户既有约定\n');
+  fs.writeFileSync(path.join(cleanRepo, '.gitignore'), 'node_modules/\n');
+  git(cleanRepo, ['add', '-A']);
+  git(cleanRepo, ['commit', '-q', '-m', 'init']);
+  const cleanInit = runCli('init.mjs', ['--yes', '--dir', cleanRepo, '--coordinator', 'boss'], { cwd: cleanRepo });
+  assert.equal(cleanInit.status, 0, cleanInit.stdout + cleanInit.stderr);
+  assert.match(fs.readFileSync(path.join(cleanRepo, 'AGENTS.md'), 'utf8'), /agentTeamWork:START/);
+  assert.match(fs.readFileSync(path.join(cleanRepo, '.gitignore'), 'utf8'), /\.teamwork-identity\.json/);
+});
+
+test('init roadmap 迁移保护：file 不变只改 milestones、旧 file 缺失但有任务图、空旧目录与旧默认布局残留', (t) => {
+  const root = tempDir(t, 'atw-milestones-move-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  fs.writeFileSync(path.join(repo, 'README.md'), '# ms\n');
+  writeJson(path.join(repo, 'teamwork.config.json'), {
+    machines: [{ id: 'alpha', host: HERE, agents: [{ id: 'boss', role: 'coordinator' }] }],
+    roadmap: { designDir: 'design', file: 'roadmap.md', milestonesDir: 'milestones' },
+  });
+  fs.mkdirSync(path.join(repo, 'design', 'milestones', 'shop'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'design', 'milestones', 'shop', 'cart.md'), '# 任务图\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  const configPath = path.join(repo, 'teamwork.config.json');
+  const configBefore = fs.readFileSync(configPath, 'utf8');
+  const answers = path.join(root, 'move-milestones.json');
+  writeJson(answers, {
+    coordinator: 'boss',
+    roadmap: { mode: 'enable', designDir: 'design', file: 'roadmap.md', milestonesDir: 'milestones2' },
+  });
+  const blocked = runCli('init.mjs', ['--plan', '--answers', answers, '--dir', repo], { cwd: repo });
+  assert.notEqual(blocked.status, 0, blocked.stdout + blocked.stderr);
+  const blocker = parseJson(blocked).blockers.find((item) => item.code === 'INIT_ROADMAP_MIGRATION');
+  assert.ok(blocker, blocked.stdout);
+  assert.ok(blocker.detail.includes(path.join(repo, 'design', 'milestones')), blocker.detail);
+  assert.ok(blocker.detail.includes(path.join(repo, 'design', 'milestones2')), blocker.detail);
+  const apply = runCli('init.mjs', ['--yes', '--answers', answers, '--dir', repo], { cwd: repo });
+  assert.notEqual(apply.status, 0);
+  assert.match(apply.stderr, /INIT_ROADMAP_MIGRATION/);
+  assert.equal(fs.existsSync(path.join(repo, 'design', 'milestones2')), false);
+  assert.equal(fs.readFileSync(configPath, 'utf8'), configBefore);
+
+  // 旧 file 缺失，但旧任务图目录仍有内容 → 仍阻断
+  fs.rmSync(path.join(repo, 'design', 'milestones', 'shop'), { recursive: true, force: true });
+  fs.writeFileSync(path.join(repo, 'design', 'milestones', 'cart.md'), '# 残留任务图\n');
+  const missingFileBlocked = runCli('init.mjs', ['--plan', '--answers', answers, '--dir', repo], { cwd: repo });
+  assert.notEqual(missingFileBlocked.status, 0, missingFileBlocked.stdout + missingFileBlocked.stderr);
+  assert.ok(parseJson(missingFileBlocked).blockers.some((item) => item.code === 'INIT_ROADMAP_MIGRATION'));
+
+  // 旧任务图目录为空（或仅 .gitkeep）→ 允许
+  fs.rmSync(path.join(repo, 'design', 'milestones', 'cart.md'));
+  fs.writeFileSync(path.join(repo, 'design', 'milestones', '.gitkeep'), '');
+  const emptyAllowed = runCli('init.mjs', ['--plan', '--answers', answers, '--dir', repo], { cwd: repo });
+  assert.equal(emptyAllowed.status, 0, emptyAllowed.stdout + emptyAllowed.stderr);
+  assert.deepEqual(parseJson(emptyAllowed).blockers, []);
+  assert.equal(parseJson(emptyAllowed).actions.roadmap.milestonesDir, 'milestones2');
+
+  // 旧默认外置布局仅任务图目录有残留（旧 roadmap file 不存在）→ 同类保护
+  const legacyRoot = tempDir(t, 'atw-legacy-ms-');
+  const legacyRepo = initGitRepo(path.join(legacyRoot, 'repo'));
+  fs.writeFileSync(path.join(legacyRepo, 'README.md'), '# legacy\n');
+  writeJson(path.join(legacyRepo, 'teamwork.config.json'), {
+    machines: [{ id: 'alpha', host: HERE, agents: [{ id: 'boss', role: 'coordinator' }] }],
+    roadmap: { file: 'roadmap.md', milestonesDir: 'milestones' },
+  });
+  git(legacyRepo, ['add', '-A']);
+  git(legacyRepo, ['commit', '-q', '-m', 'init']);
+  fs.mkdirSync(path.join(legacyRoot, 'design', 'milestones', 'shop'), { recursive: true });
+  fs.writeFileSync(path.join(legacyRoot, 'design', 'milestones', 'shop', 'cart.md'), '# 旧外置任务图\n');
+  const legacyPlan = runCli('init.mjs', ['--plan', '--dir', legacyRepo, '--coordinator', 'boss'], { cwd: legacyRepo });
+  assert.notEqual(legacyPlan.status, 0, legacyPlan.stdout + legacyPlan.stderr);
+  const legacyBlocker = parseJson(legacyPlan).blockers.find((item) => item.code === 'INIT_ROADMAP_MIGRATION');
+  assert.ok(legacyBlocker && legacyBlocker.detail.includes(path.join(legacyRoot, 'design', 'milestones')), legacyPlan.stdout);
+  fs.rmSync(path.join(legacyRoot, 'design', 'milestones'), { recursive: true, force: true });
+  fs.mkdirSync(path.join(legacyRoot, 'design', 'milestones'), { recursive: true });
+  fs.writeFileSync(path.join(legacyRoot, 'design', 'milestones', '.gitkeep'), '');
+  const legacyAllowed = runCli('init.mjs', ['--plan', '--dir', legacyRepo, '--coordinator', 'boss'], { cwd: legacyRepo });
+  assert.equal(legacyAllowed.status, 0, legacyAllowed.stdout + legacyAllowed.stderr);
+});
+
+test('init flat host 漂移：非 force 显式 host 不一致拒绝；force 迁移联邦同步本机 host 并保留真正 remote host', (t) => {
+  const root = tempDir(t, 'atw-flat-host-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  fs.writeFileSync(path.join(repo, 'README.md'), '# flat host\n');
+  const configPath = path.join(repo, 'teamwork.config.json');
+  writeJson(configPath, {
+    agents: [
+      { id: 'boss', role: 'coordinator', host: 'OLD-HOST', title: '旧主脑' },
+      { id: 'neko', role: 'executor', worktree: 'repo-neko', host: 'OLD-HOST', title: '旧执行者' },
+      { id: 'remote-one', role: 'executor', host: 'REAL-OTHER', title: '真他机' },
+      { id: 'helper', role: 'subagent' },
+    ],
+  });
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  const answers = path.join(root, 'host-new.json');
+  writeJson(answers, { coordinator: 'boss', host: 'NEW-HOST', executors: ['neko'] });
+  const configBefore = fs.readFileSync(configPath, 'utf8');
+  const before = snapshotTree(repo);
+  const denied = runCli('init.mjs', ['--yes', '--answers', answers, '--dir', repo], { cwd: repo });
+  assert.notEqual(denied.status, 0, denied.stdout + denied.stderr);
+  assert.match(denied.stderr, /INIT_MACHINE_HOST_CONFLICT/);
+  assert.equal(fs.readFileSync(configPath, 'utf8'), configBefore);
+  assert.deepEqual(snapshotTree(repo), before);
+
+  const forced = runCli('init.mjs', ['--yes', '--force', '--answers', answers, '--dir', repo], { cwd: repo });
+  assert.equal(forced.status, 0, forced.stdout + forced.stderr);
+  const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  assert.deepEqual(validateTeamworkConfig(cfg).machines.map((machine) => machine.id), ['new-host']);
+  const segment = cfg.machines[0];
+  assert.equal(segment.host, 'NEW-HOST');
+  const byId = Object.fromEntries(segment.agents.map((agent) => [agent.id, agent]));
+  assert.equal(byId.boss.role, 'coordinator');
+  assert.equal('host' in byId.boss, false, '本地 coordinator 的旧 host 字段应清除或同步');
+  assert.equal(byId.neko.role, 'executor');
+  assert.equal(byId.neko.worktree, 'repo-neko');
+  assert.equal('host' in byId.neko, false, '本机固定 executor 的旧 host 字段应清除或同步');
+  assert.equal(byId['remote-one'].host, 'REAL-OTHER', '真正 remote executor 的 host 必须保留');
+  assert.equal(byId['remote-one'].title, '真他机');
+  assert.equal(byId.helper.role, 'subagent');
+  const agentsMd = fs.readFileSync(path.join(repo, 'AGENTS.md'), 'utf8');
+  assert.match(agentsMd, /只能在 NEW-HOST 上行动/);
+  assert.doesNotMatch(agentsMd, /OLD-HOST/);
+});
+
+test('init 目标类型预检：框架目标为文件、AGENTS 为目录、designRoot 为文件、模板缺失均为 plan blocker 且 apply 零写盘', (t) => {
+  const root = tempDir(t, 'atw-target-types-');
+  const makeRepo = (name, setup) => {
+    const repo = initGitRepo(path.join(root, name));
+    fs.writeFileSync(path.join(repo, 'README.md'), `# ${name}\n`);
+    setup(repo);
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-q', '-m', 'init']);
+    return repo;
+  };
+
+  const fwFileRepo = makeRepo('fw-file', (repo) => {
+    fs.mkdirSync(path.join(repo, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'scripts', 'agentTeamWork'), 'not a directory\n');
+  });
+  const fwBefore = snapshotTree(fwFileRepo);
+  const fwPlan = runCli('init.mjs', ['--plan', '--dir', fwFileRepo, '--coordinator', 'boss'], { cwd: fwFileRepo });
+  assert.notEqual(fwPlan.status, 0, fwPlan.stdout + fwPlan.stderr);
+  assert.ok(parseJson(fwPlan).blockers.some((blocker) => blocker.code === 'INIT_WRITE_TARGET_CONFLICT'
+    && blocker.detail.includes('scripts')), fwPlan.stdout);
+  const fwApply = runCli('init.mjs', ['--yes', '--dir', fwFileRepo, '--coordinator', 'boss'], { cwd: fwFileRepo });
+  assert.notEqual(fwApply.status, 0, fwApply.stdout + fwApply.stderr);
+  assert.match(fwApply.stderr, /INIT_WRITE_TARGET_CONFLICT/);
+  assert.deepEqual(snapshotTree(fwFileRepo), fwBefore);
+
+  const agentsDirRepo = makeRepo('agents-dir', (repo) => {
+    fs.mkdirSync(path.join(repo, 'AGENTS.md'), { recursive: true });
+  });
+  const agentsBefore = snapshotTree(agentsDirRepo);
+  const agentsPlan = runCli('init.mjs', ['--plan', '--dir', agentsDirRepo, '--coordinator', 'boss'], { cwd: agentsDirRepo });
+  assert.notEqual(agentsPlan.status, 0, agentsPlan.stdout + agentsPlan.stderr);
+  assert.ok(parseJson(agentsPlan).blockers.some((blocker) => blocker.code === 'INIT_WRITE_TARGET_CONFLICT'
+    && blocker.detail.includes('AGENTS.md')), agentsPlan.stdout);
+  const agentsApply = runCli('init.mjs', ['--yes', '--dir', agentsDirRepo, '--coordinator', 'boss'], { cwd: agentsDirRepo });
+  assert.notEqual(agentsApply.status, 0, agentsApply.stdout + agentsApply.stderr);
+  assert.match(agentsApply.stderr, /INIT_WRITE_TARGET_CONFLICT/);
+  assert.deepEqual(snapshotTree(agentsDirRepo), agentsBefore);
+
+  const designFileRepo = initGitRepo(path.join(root, 'design-file'));
+  fs.writeFileSync(path.join(designFileRepo, 'README.md'), '# design file\n');
+  fs.writeFileSync(path.join(designFileRepo, 'design'), 'file-not-dir\n');
+  git(designFileRepo, ['add', '-A']);
+  git(designFileRepo, ['commit', '-q', '-m', 'init']);
+  const designAnswers = path.join(root, 'design-answers.json');
+  writeJson(designAnswers, {
+    coordinator: 'boss',
+    roadmap: { mode: 'enable', designDir: 'design', file: 'roadmap.md', milestonesDir: 'milestones' },
+  });
+  const designBefore = snapshotTree(designFileRepo);
+  const designPlan = runCli('init.mjs', ['--plan', '--answers', designAnswers, '--dir', designFileRepo], { cwd: designFileRepo });
+  assert.notEqual(designPlan.status, 0, designPlan.stdout + designPlan.stderr);
+  assert.ok(parseJson(designPlan).blockers.some((blocker) => blocker.code === 'INIT_WRITE_TARGET_CONFLICT'
+    && blocker.detail.includes('design')), designPlan.stdout);
+  const designApply = runCli('init.mjs', ['--yes', '--answers', designAnswers, '--dir', designFileRepo], { cwd: designFileRepo });
+  assert.notEqual(designApply.status, 0, designApply.stdout + designApply.stderr);
+  assert.match(designApply.stderr, /INIT_WRITE_TARGET_CONFLICT/);
+  assert.deepEqual(snapshotTree(designFileRepo), designBefore);
+
+  const fwNoTemplate = path.join(root, 'fw-no-template');
+  copyFrameworkFixture(fwNoTemplate);
+  fs.rmSync(path.join(fwNoTemplate, 'templates', 'roadmap-template.md'), { force: true });
+  const templateRepo = initGitRepo(path.join(root, 'template-missing'));
+  fs.writeFileSync(path.join(templateRepo, 'README.md'), '# template\n');
+  git(templateRepo, ['add', '-A']);
+  git(templateRepo, ['commit', '-q', '-m', 'init']);
+  const templateBefore = snapshotTree(templateRepo);
+  const templatePlan = spawnSync(process.execPath, [
+    path.join(fwNoTemplate, 'scripts', 'init.mjs'), '--plan', '--answers', designAnswers, '--dir', templateRepo,
+  ], { cwd: templateRepo, encoding: 'utf8', windowsHide: true, timeout: 60_000 });
+  assert.notEqual(templatePlan.status, 0, templatePlan.stdout + templatePlan.stderr);
+  const templatePlanJson = parseJson(templatePlan);
+  assert.ok(templatePlanJson.blockers.some((blocker) => blocker.code === 'INIT_TEMPLATE_MISSING'), templatePlan.stdout);
+  const templateApply = spawnSync(process.execPath, [
+    path.join(fwNoTemplate, 'scripts', 'init.mjs'), '--yes', '--answers', designAnswers, '--dir', templateRepo,
+  ], { cwd: templateRepo, encoding: 'utf8', windowsHide: true, timeout: 60_000 });
+  assert.notEqual(templateApply.status, 0, templateApply.stdout + templateApply.stderr);
+  assert.match(templateApply.stderr, /INIT_TEMPLATE_MISSING/);
+  assert.deepEqual(snapshotTree(templateRepo), templateBefore);
+});
+
+test('init 安全提交计划：commitCommands argv 保留特殊路径原样，nextActions 不拼接可执行 shell 路径，host/控制字符拒绝', (t) => {
+  const root = tempDir(t, 'atw-shell-inject-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  fs.writeFileSync(path.join(repo, 'README.md'), '# inject\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  const designDir = 'x$(echo PWNED)';
+  const roadmapFile = 'road "q" `bt`.md';
+  const answers = path.join(root, 'special.json');
+  writeJson(answers, {
+    coordinator: 'boss',
+    roadmap: { mode: 'enable', designDir, file: roadmapFile, milestonesDir: 'ms $(touch PWNED2)' },
+  });
+  const planRes = runCli('init.mjs', ['--plan', '--answers', answers, '--dir', repo], { cwd: repo });
+  assert.equal(planRes.status, 0, planRes.stdout + planRes.stderr);
+  const plan = parseJson(planRes);
+  assert.deepEqual(plan.blockers, []);
+  const expectedRoadmap = `${designDir}/${roadmapFile}`;
+  assert.ok(plan.commitPaths.includes(expectedRoadmap), JSON.stringify(plan.commitPaths));
+  assert.deepEqual(plan.commitCommands[0].argv, ['git', 'add', '--', ...plan.commitPaths]);
+  assert.deepEqual(plan.commitCommands[1].argv,
+    ['git', 'commit', '-m', 'chore: 接入 agentTeamWork 协作框架', '--', ...plan.commitPaths]);
+  assert.ok(plan.commitCommands[0].argv.includes(expectedRoadmap));
+  assert.ok(plan.commitCommands[1].argv.includes(expectedRoadmap));
+  const nextActionsText = plan.nextActions.join('\n');
+  assert.equal(nextActionsText.includes('PWNED'), false, nextActionsText);
+  assert.equal(nextActionsText.includes('$('), false, nextActionsText);
+  assert.equal(nextActionsText.includes('&&'), false, nextActionsText);
+  assert.equal(nextActionsText.includes('git add --'), false, nextActionsText);
+  assert.equal(nextActionsText.includes('git commit -m'), false, nextActionsText);
+
+  for (const [name, payload] of [
+    ['host-newline.json', { coordinator: 'boss', host: 'HOST\nINJECT' }],
+    ['roadmap-newline.json', {
+      coordinator: 'boss',
+      roadmap: { mode: 'enable', designDir: 'design\nrm', file: 'roadmap.md', milestonesDir: 'milestones' },
+    }],
+    ['roadmap-control.json', {
+      coordinator: 'boss',
+      roadmap: { mode: 'enable', designDir: 'design', file: 'road\u0007map.md', milestonesDir: 'milestones' },
+    }],
+  ]) {
+    const bad = path.join(root, name);
+    writeJson(bad, payload);
+    const result = runCli('init.mjs', ['--plan', '--answers', bad, '--dir', repo], { cwd: repo });
+    assert.notEqual(result.status, 0, `${name}: ${result.stdout}`);
+    assert.match(result.stderr, /INIT_BAD_ANSWERS/, `${name}: ${result.stderr}`);
+    assert.equal(result.stderr.includes('INJECT'), false);
+  }
+});
+
+test('doctor 根因去重与健康文案：同一孤儿报告只报一个 CHAIN_ABNORMAL、warnings 时 ok=false、collected 统计', (t) => {
+  const root = tempDir(t, 'atw-doctor-dedupe-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  fs.writeFileSync(path.join(repo, 'README.md'), '# dedupe\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  const init = runCli('init.mjs', [
+    '--yes', '--dir', repo, '--coordinator', 'boss', '--executor', 'neko',
+    '--remote-executor', 'tora', '--remote-host', 'OTHER',
+  ], { cwd: repo });
+  assert.equal(init.status, 0, init.stdout + init.stderr);
+  const machineId = JSON.parse(fs.readFileSync(path.join(repo, 'teamwork.config.json'), 'utf8')).machines[0].id;
+  const orphan = path.join(repo, 'agentTeamWork', machineId, 'report', 'report-orphan-neko@boss.md');
+  fs.mkdirSync(path.dirname(orphan), { recursive: true });
+  fs.writeFileSync(orphan, '# orphan report\n');
+
+  const bad = runCli('doctor.mjs', ['--dir', repo, '--json'], { cwd: repo });
+  assert.equal(bad.status, 2, bad.stdout + bad.stderr);
+  const badJson = parseJson(bad);
+  const errors = badJson.issues.filter((issue) => issue.severity === 'error');
+  assert.equal(errors.length, 1, JSON.stringify(badJson.issues));
+  assert.equal(errors[0].code, 'CHAIN_ABNORMAL');
+  assert.equal(badJson.worktrees.localMailboxAbnormal, true, '原始采集区数据应保留');
+  assert.equal(badJson.chain.scopes[0].chains.some((chain) => chain.status === '异常'), true);
+  assert.equal(badJson.summary.ok, false);
+  const badText = runCli('doctor.mjs', ['--dir', repo], { cwd: repo });
+  assert.match(badText.stdout, /chain: collected/);
+  assert.match(badText.stdout, /异常链=1/);
+  assert.match(badText.stdout, /worktrees: collected/);
+
+  fs.rmSync(orphan);
+  const warn = runCli('doctor.mjs', ['--dir', repo, '--json'], { cwd: repo });
+  assert.equal(warn.status, 1, warn.stdout + warn.stderr);
+  const warnJson = parseJson(warn);
+  assert.equal(warnJson.summary.status, 'warnings');
+  assert.equal(warnJson.summary.ok, false, 'warnings 时 summary.ok 必须为 false');
+
+  const roadmapRepo = initGitRepo(path.join(root, 'roadmap-problem'));
+  fs.writeFileSync(path.join(roadmapRepo, 'README.md'), '# roadmap problem\n');
+  git(roadmapRepo, ['add', '-A']);
+  git(roadmapRepo, ['commit', '-q', '-m', 'init']);
+  const roadmapInit = runCli('init.mjs', [
+    '--yes', '--dir', roadmapRepo, '--coordinator', 'boss',
+  ], { cwd: roadmapRepo });
+  assert.equal(roadmapInit.status, 0, roadmapInit.stdout + roadmapInit.stderr);
+  const rmCfgPath = path.join(roadmapRepo, 'teamwork.config.json');
+  const rmCfg = JSON.parse(fs.readFileSync(rmCfgPath, 'utf8'));
+  rmCfg.roadmap = { designDir: 'design', file: 'roadmap.md', milestonesDir: 'milestones' };
+  writeJson(rmCfgPath, rmCfg);
+  fs.mkdirSync(path.join(roadmapRepo, 'design', 'milestones'), { recursive: true });
+  fs.writeFileSync(path.join(roadmapRepo, 'design', 'roadmap.md'), '## 大事项：bad-heading-without-backticks\n');
+  const rmBad = runCli('doctor.mjs', ['--dir', roadmapRepo, '--json'], { cwd: roadmapRepo });
+  assert.equal(rmBad.status, 2, rmBad.stdout + rmBad.stderr);
+  const rmBadJson = parseJson(rmBad);
+  assert.equal(rmBadJson.roadmap.state, 'ok');
+  assert.ok(rmBadJson.roadmap.problems.some((problem) => problem.code === 'ROADMAP_PARSE_INVALID'));
+  assert.equal(rmBadJson.summary.ok, false);
+  const rmBadText = runCli('doctor.mjs', ['--dir', roadmapRepo], { cwd: roadmapRepo });
+  assert.match(rmBadText.stdout, /roadmap: collected/);
+  assert.match(rmBadText.stdout, /problems=\d+/);
+});
+
+test('doctor 运行文件与旧副本：必需项须普通文件、空/目录版本文件报 RUNTIME_VERSION_INVALID、旧复制残留 warning+清单', (t) => {
+  const root = tempDir(t, 'atw-doctor-runtime-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  fs.writeFileSync(path.join(repo, 'README.md'), '# runtime\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  const init = runCli('init.mjs', ['--yes', '--dir', repo, '--coordinator', 'boss'], { cwd: repo });
+  assert.equal(init.status, 0, init.stdout + init.stderr);
+  const installedRoot = path.join(repo, 'scripts', 'agentTeamWork');
+  const versionFile = path.join(installedRoot, '.agentTeamWork-version');
+  const originalVersion = fs.readFileSync(versionFile, 'utf8');
+
+  fs.writeFileSync(versionFile, '   \n', 'utf8');
+  const emptyVersion = runCli('doctor.mjs', ['--dir', repo, '--json'], { cwd: repo });
+  assert.equal(emptyVersion.status, 2, emptyVersion.stdout + emptyVersion.stderr);
+  const emptyJson = parseJson(emptyVersion);
+  assert.equal(emptyJson.runtimeFiles.ok, false);
+  assert.equal(emptyJson.runtimeFiles.versionStatus, 'invalid');
+  assert.ok(emptyJson.issues.some((issue) => issue.code === 'RUNTIME_VERSION_INVALID'));
+  assert.equal(emptyJson.summary.ok, false);
+
+  fs.rmSync(versionFile, { force: true });
+  fs.mkdirSync(versionFile);
+  const versionDir = runCli('doctor.mjs', ['--dir', repo, '--json'], { cwd: repo });
+  assert.equal(versionDir.status, 2, versionDir.stdout + versionDir.stderr);
+  const versionDirJson = parseJson(versionDir);
+  assert.equal(versionDirJson.runtimeFiles.ok, false);
+  assert.equal(versionDirJson.runtimeFiles.versionStatus, 'invalid');
+  assert.ok(versionDirJson.issues.some((issue) => issue.code === 'RUNTIME_VERSION_INVALID'));
+  fs.rmSync(versionFile, { recursive: true, force: true });
+  fs.writeFileSync(versionFile, originalVersion, 'utf8');
+
+  const identityFile = path.join(installedRoot, 'scripts', 'identity.mjs');
+  const identityBackup = fs.readFileSync(identityFile);
+  fs.rmSync(identityFile);
+  fs.mkdirSync(identityFile);
+  const nonFile = runCli('doctor.mjs', ['--dir', repo, '--json'], { cwd: repo });
+  assert.equal(nonFile.status, 2, nonFile.stdout + nonFile.stderr);
+  const nonFileJson = parseJson(nonFile);
+  assert.equal(nonFileJson.runtimeFiles.ok, false);
+  assert.ok(nonFileJson.runtimeFiles.missing.includes('scripts/identity.mjs'));
+  assert.ok(nonFileJson.issues.some((issue) => issue.code === 'RUNTIME_FILES_MISSING'));
+  fs.rmSync(identityFile, { recursive: true, force: true });
+  fs.writeFileSync(identityFile, identityBackup);
+
+  fs.writeFileSync(path.join(installedRoot, 'README.md'), '# legacy readme\n');
+  fs.mkdirSync(path.join(installedRoot, 'scripts', 'test'), { recursive: true });
+  fs.writeFileSync(path.join(installedRoot, 'scripts', 'test', 'legacy.test.mjs'), '// legacy\n');
+  fs.writeFileSync(path.join(installedRoot, 'assets', 'hero.svg'), '<svg></svg>\n');
+  const legacy = runCli('doctor.mjs', ['--dir', repo, '--json'], { cwd: repo });
+  const legacyJson = parseJson(legacy);
+  assert.equal(legacyJson.runtimeFiles.ok, true);
+  assert.ok(legacyJson.runtimeFiles.legacyResidue.includes('README.md'));
+  assert.ok(legacyJson.runtimeFiles.legacyResidue.includes('scripts/test'));
+  assert.ok(legacyJson.runtimeFiles.legacyResidue.includes('assets/hero.svg'));
+  assert.ok(legacyJson.issues.some((issue) => issue.code === 'RUNTIME_LEGACY_COPY_RESIDUE'
+    && issue.severity === 'warning'));
+  const plan = runCli('init.mjs', [
+    '--plan', '--dir', repo, '--coordinator', 'boss',
+  ], { cwd: repo });
+  assert.equal(plan.status, 0, plan.stdout + plan.stderr);
+  const planJson = parseJson(plan);
+  assert.ok(planJson.warnings.some((warning) => warning.code === 'INIT_LEGACY_COPY_RESIDUE'));
+  assert.ok(planJson.actions.framework.legacyResidue.includes('README.md'));
+  assert.equal(fs.existsSync(path.join(installedRoot, 'README.md')), true, '旧残留只告警清单，不自动删除');
+});
+
+test('init roadmap 骨架补交与已跟踪脏 roadmap：未提交骨架按 HEAD 跟踪补入 commitPaths，tracked 脏文件阻断', (t) => {
+  const root = tempDir(t, 'atw-roadmap-recommit-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  fs.writeFileSync(path.join(repo, 'README.md'), '# recomit\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  const answers = path.join(root, 'answers.json');
+  writeJson(answers, {
+    coordinator: 'boss',
+    roadmap: { mode: 'enable', designDir: 'design', file: 'roadmap.md', milestonesDir: 'milestones' },
+    commitAuthorized: false,
+    createWorktrees: false,
+  });
+  const applied = runCli('init.mjs', ['--yes', '--answers', answers, '--dir', repo], { cwd: repo });
+  assert.equal(applied.status, 0, applied.stdout + applied.stderr);
+  const appliedJson = parseJson(applied);
+  assert.deepEqual(appliedJson.commitCommands, []);
+  assert.equal(fs.existsSync(path.join(repo, 'design', 'roadmap.md')), true);
+  assert.equal(fs.existsSync(path.join(repo, 'design', 'milestones', '.gitkeep')), true);
+  assert.equal(git(repo, ['ls-tree', '-r', '--name-only', 'HEAD', '--', 'design']), '');
+
+  writeJson(answers, {
+    coordinator: 'boss',
+    roadmap: { mode: 'enable', designDir: 'design', file: 'roadmap.md', milestonesDir: 'milestones' },
+    commitAuthorized: true,
+    createWorktrees: false,
+  });
+  const rerun = runCli('init.mjs', ['--plan', '--answers', answers, '--dir', repo], { cwd: repo });
+  assert.equal(rerun.status, 0, rerun.stdout + rerun.stderr);
+  const rerunJson = parseJson(rerun);
+  assert.deepEqual(rerunJson.blockers, []);
+  assert.equal(rerunJson.commitPaths.includes('design/roadmap.md'), true, JSON.stringify(rerunJson.commitPaths));
+  assert.equal(rerunJson.commitPaths.includes('design/milestones/.gitkeep'), true, JSON.stringify(rerunJson.commitPaths));
+  assert.equal(rerunJson.commitCommands.length, 2);
+  for (const command of rerunJson.commitCommands) {
+    assert.equal(command.cwd, repo);
+    git(repo, command.argv.slice(1));
+  }
+  const committed = git(repo, ['show', '--name-only', '--format=', 'HEAD']);
+  assert.ok(committed.split(/\r?\n/).includes('design/roadmap.md'), committed);
+  assert.ok(committed.split(/\r?\n/).includes('design/milestones/.gitkeep'), committed);
+
+  // 已跟踪 roadmap 文件被纳入提交时：未提交/已暂存用户编辑阻断，clean 允许
+  const moveEnough = path.join(root, 'move-milestones.json');
+  writeJson(moveEnough, {
+    coordinator: 'boss',
+    roadmap: { mode: 'enable', designDir: 'design', file: 'roadmap.md', milestonesDir: 'milestones2' },
+    commitAuthorized: true,
+  });
+  fs.appendFileSync(path.join(repo, 'design', 'roadmap.md'), '\nUSER-ROADMAP-EDIT\n');
+  const dirtyPlan = runCli('init.mjs', ['--plan', '--answers', moveEnough, '--dir', repo], { cwd: repo });
+  assert.notEqual(dirtyPlan.status, 0, dirtyPlan.stdout + dirtyPlan.stderr);
+  assert.ok(parseJson(dirtyPlan).blockers.some((blocker) => blocker.code === 'INIT_ROADMAP_FILE_DIRTY'));
+  const dirtyApply = runCli('init.mjs', ['--yes', '--answers', moveEnough, '--dir', repo], { cwd: repo });
+  assert.notEqual(dirtyApply.status, 0, dirtyApply.stdout + dirtyApply.stderr);
+  assert.match(dirtyApply.stderr, /INIT_ROADMAP_FILE_DIRTY/);
+  assert.equal(fs.existsSync(path.join(repo, 'design', 'milestones2')), false);
+
+  git(repo, ['add', 'design/roadmap.md']);
+  const stagedPlan = runCli('init.mjs', ['--plan', '--answers', moveEnough, '--dir', repo], { cwd: repo });
+  assert.notEqual(stagedPlan.status, 0, stagedPlan.stdout + stagedPlan.stderr);
+  assert.ok(parseJson(stagedPlan).blockers.some((blocker) => blocker.code === 'INIT_ROADMAP_FILE_DIRTY'));
+
+  git(repo, ['reset', '-q', 'HEAD', '--', 'design/roadmap.md']);
+  git(repo, ['checkout', '--', 'design/roadmap.md']);
+  const cleanPlan = runCli('init.mjs', ['--plan', '--answers', moveEnough, '--dir', repo], { cwd: repo });
+  assert.equal(cleanPlan.status, 0, cleanPlan.stdout + cleanPlan.stderr);
+  const cleanJson = parseJson(cleanPlan);
+  assert.deepEqual(cleanJson.blockers, []);
+  assert.equal(cleanJson.commitPaths.includes('design/roadmap.md'), true);
+  assert.equal(cleanJson.commitPaths.includes('design/milestones2/.gitkeep'), true);
+});
+
+test('init 框架复制树预检：内部文件为目录或目录为普通文件均 INIT_WRITE_TARGET_CONFLICT 且零写盘', (t) => {
+  const root = tempDir(t, 'atw-fw-subpath-conflict-');
+  const answers = path.join(root, 'answers.json');
+  writeJson(answers, { coordinator: 'boss', executors: ['neko'] });
+
+  const fileDirRepo = initGitRepo(path.join(root, 'file-dir'));
+  fs.writeFileSync(path.join(fileDirRepo, 'README.md'), '# fw subpath\n');
+  fs.mkdirSync(path.join(fileDirRepo, 'scripts', 'agentTeamWork', 'scripts', 'init.mjs'), { recursive: true });
+  git(fileDirRepo, ['add', 'README.md']);
+  git(fileDirRepo, ['commit', '-q', '-m', 'init']);
+  const fileDirBefore = snapshotTree(fileDirRepo);
+  const fileDirPlan = runCli('init.mjs', ['--plan', '--answers', answers, '--dir', fileDirRepo], { cwd: fileDirRepo });
+  assert.notEqual(fileDirPlan.status, 0, fileDirPlan.stdout + fileDirPlan.stderr);
+  assert.ok(parseJson(fileDirPlan).blockers.some((blocker) => blocker.code === 'INIT_WRITE_TARGET_CONFLICT'
+    && blocker.detail.includes('init.mjs')), fileDirPlan.stdout);
+  const fileDirApply = runCli('init.mjs', ['--yes', '--answers', answers, '--dir', fileDirRepo], { cwd: fileDirRepo });
+  assert.notEqual(fileDirApply.status, 0, fileDirApply.stdout + fileDirApply.stderr);
+  assert.match(fileDirApply.stderr, /INIT_WRITE_TARGET_CONFLICT/);
+  assert.deepEqual(snapshotTree(fileDirRepo), fileDirBefore);
+
+  const dirFileRepo = initGitRepo(path.join(root, 'dir-file'));
+  fs.writeFileSync(path.join(dirFileRepo, 'README.md'), '# docs file\n');
+  fs.mkdirSync(path.join(dirFileRepo, 'scripts', 'agentTeamWork'), { recursive: true });
+  fs.writeFileSync(path.join(dirFileRepo, 'scripts', 'agentTeamWork', 'docs'), 'not a directory\n');
+  git(dirFileRepo, ['add', 'README.md']);
+  git(dirFileRepo, ['commit', '-q', '-m', 'init']);
+  const dirFileBefore = snapshotTree(dirFileRepo);
+  const dirFilePlan = runCli('init.mjs', ['--plan', '--answers', answers, '--dir', dirFileRepo], { cwd: dirFileRepo });
+  assert.notEqual(dirFilePlan.status, 0, dirFilePlan.stdout + dirFilePlan.stderr);
+  assert.ok(parseJson(dirFilePlan).blockers.some((blocker) => blocker.code === 'INIT_WRITE_TARGET_CONFLICT'
+    && blocker.detail.includes('docs')), dirFilePlan.stdout);
+  const dirFileApply = runCli('init.mjs', ['--yes', '--answers', answers, '--dir', dirFileRepo], { cwd: dirFileRepo });
+  assert.notEqual(dirFileApply.status, 0, dirFileApply.stdout + dirFileApply.stderr);
+  assert.match(dirFileApply.stderr, /INIT_WRITE_TARGET_CONFLICT/);
+  assert.deepEqual(snapshotTree(dirFileRepo), dirFileBefore);
+});
+
+test('init copy containment：仓内 junction 指向仓根或仓内 vendor 目录也拒绝', (t) => {
+  const root = tempDir(t, 'atw-copy-inrepo-');
+  const fwRoot = path.join(root, 'framework');
+  copyFrameworkFixture(fwRoot);
+  const runFw = (args, cwd) => spawnSync(process.execPath, [
+    path.join(fwRoot, 'scripts', 'init.mjs'), ...args,
+  ], { cwd, encoding: 'utf8', windowsHide: true, timeout: 60_000 });
+
+  const rootTarget = initGitRepo(path.join(root, 'root-target'));
+  fs.writeFileSync(path.join(rootTarget, 'README.md'), '# root target\n');
+  git(rootTarget, ['add', '-A']);
+  git(rootTarget, ['commit', '-q', '-m', 'init']);
+  fs.mkdirSync(path.join(rootTarget, 'scripts'), { recursive: true });
+  assert.ok(makeDirLink(rootTarget, path.join(rootTarget, 'scripts', 'agentTeamWork')),
+    '应支持指向仓根的 junction/symlink');
+  const rRoot = runFw(['--yes', '--dir', rootTarget, '--coordinator', 'boss'], rootTarget);
+  assert.notEqual(rRoot.status, 0, rRoot.stdout + rRoot.stderr);
+  assert.match(rRoot.stderr, /INIT_COPY_CONTAINMENT/);
+  assert.equal(fs.readFileSync(path.join(rootTarget, 'README.md'), 'utf8'), '# root target\n');
+  assert.equal(fs.existsSync(path.join(rootTarget, 'teamwork.config.json')), false);
+  assert.equal(fs.existsSync(path.join(rootTarget, 'AGENTS.md')), false);
+  assert.equal(fs.existsSync(path.join(rootTarget, 'agentTeamWork')), false);
+
+  const vendorTarget = initGitRepo(path.join(root, 'vendor-target'));
+  fs.writeFileSync(path.join(vendorTarget, 'README.md'), '# vendor target\n');
+  fs.mkdirSync(path.join(vendorTarget, 'vendor'), { recursive: true });
+  fs.writeFileSync(path.join(vendorTarget, 'vendor', 'sentinel.txt'), 'VENDOR-KEEP\n');
+  git(vendorTarget, ['add', '-A']);
+  git(vendorTarget, ['commit', '-q', '-m', 'init']);
+  fs.mkdirSync(path.join(vendorTarget, 'scripts'), { recursive: true });
+  assert.ok(makeDirLink(path.join(vendorTarget, 'vendor'), path.join(vendorTarget, 'scripts', 'agentTeamWork')),
+    '应支持指向仓内 vendor 的 junction/symlink');
+  const rVendor = runFw(['--yes', '--dir', vendorTarget, '--coordinator', 'boss'], vendorTarget);
+  assert.notEqual(rVendor.status, 0, rVendor.stdout + rVendor.stderr);
+  assert.match(rVendor.stderr, /INIT_COPY_CONTAINMENT/);
+  assert.equal(fs.readFileSync(path.join(vendorTarget, 'vendor', 'sentinel.txt'), 'utf8'), 'VENDOR-KEEP\n');
+  assert.equal(fs.existsSync(path.join(vendorTarget, 'teamwork.config.json')), false);
+  assert.equal(fs.existsSync(path.join(vendorTarget, 'AGENTS.md')), false);
+  assert.equal(fs.existsSync(path.join(vendorTarget, 'agentTeamWork')), false);
+});
+
+test('init shared dirty：已跟踪 .gitignore/AGENTS 的 init 生成差异（含已暂存）允许，段外或额外用户改动阻断', (t) => {
+  const root = tempDir(t, 'atw-shared-generated-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  fs.writeFileSync(path.join(repo, 'README.md'), '# tracked shared\n');
+  fs.writeFileSync(path.join(repo, 'AGENTS.md'), '# 用户既有约定\nUSER-BASE\n');
+  fs.writeFileSync(path.join(repo, '.gitignore'), 'node_modules/\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  const init = runCli('init.mjs', [
+    '--yes', '--dir', repo, '--coordinator', 'boss', '--executor', 'neko',
+  ], { cwd: repo });
+  assert.equal(init.status, 0, init.stdout + init.stderr);
+  const generatedAgents = fs.readFileSync(path.join(repo, 'AGENTS.md'), 'utf8');
+  const generatedGitignore = fs.readFileSync(path.join(repo, '.gitignore'), 'utf8');
+  assert.match(generatedAgents, /agentTeamWork:START/);
+  assert.match(generatedGitignore, /\.teamwork-identity\.json/);
+  const status = git(repo, ['status', '--porcelain', '--', 'AGENTS.md', '.gitignore']);
+  assert.notEqual(status, '', '首次 apply 后共享文件应为已修改未提交');
+
+  const answers = path.join(root, 'answers.json');
+  writeJson(answers, {
+    coordinator: 'boss', executors: ['neko'], commitAuthorized: true, createWorktrees: false,
+  });
+  const plan = runCli('init.mjs', ['--plan', '--answers', answers, '--dir', repo], { cwd: repo });
+  assert.equal(plan.status, 0, plan.stdout + plan.stderr);
+  const planJson = parseJson(plan);
+  assert.deepEqual(planJson.blockers, []);
+
+  git(repo, ['add', 'AGENTS.md', '.gitignore']);
+  const stagedPlan = runCli('init.mjs', ['--plan', '--answers', answers, '--dir', repo], { cwd: repo });
+  assert.equal(stagedPlan.status, 0, stagedPlan.stdout + stagedPlan.stderr);
+  assert.deepEqual(parseJson(stagedPlan).blockers, []);
+
+  fs.writeFileSync(path.join(repo, 'AGENTS.md'), `${generatedAgents}\nUSER-OUTSIDE\n`);
+  const outsidePlan = runCli('init.mjs', ['--plan', '--answers', answers, '--dir', repo], { cwd: repo });
+  assert.notEqual(outsidePlan.status, 0, outsidePlan.stdout + outsidePlan.stderr);
+  assert.ok(parseJson(outsidePlan).blockers.some((blocker) => blocker.code === 'INIT_SHARED_FILE_DIRTY'
+    && blocker.detail.includes('AGENTS.md')), outsidePlan.stdout);
+  fs.writeFileSync(path.join(repo, 'AGENTS.md'), generatedAgents);
+  git(repo, ['add', 'AGENTS.md']);
+
+  fs.writeFileSync(path.join(repo, '.gitignore'), `${generatedGitignore}user-extra-ignore\n`);
+  const extraIgnorePlan = runCli('init.mjs', ['--plan', '--answers', answers, '--dir', repo], { cwd: repo });
+  assert.notEqual(extraIgnorePlan.status, 0, extraIgnorePlan.stdout + extraIgnorePlan.stderr);
+  assert.ok(parseJson(extraIgnorePlan).blockers.some((blocker) => blocker.code === 'INIT_SHARED_FILE_DIRTY'
+    && blocker.detail.includes('.gitignore')), extraIgnorePlan.stdout);
+  fs.writeFileSync(path.join(repo, '.gitignore'), generatedGitignore);
+
+  const restoredPlan = runCli('init.mjs', ['--plan', '--answers', answers, '--dir', repo], { cwd: repo });
+  assert.equal(restoredPlan.status, 0, restoredPlan.stdout + restoredPlan.stderr);
+  assert.deepEqual(parseJson(restoredPlan).blockers, []);
+});
+
+test('commitCommands 仅 commitAuthorized=true 输出：false 时 plan/apply 均空且保留 commitPaths', (t) => {
+  const root = tempDir(t, 'atw-commit-commands-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  fs.writeFileSync(path.join(repo, 'README.md'), '# commit cmds\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  const answers = path.join(root, 'answers.json');
+  writeJson(answers, {
+    coordinator: 'boss', executors: ['neko'], commitAuthorized: false, createWorktrees: true,
+  });
+  const planDenied = runCli('init.mjs', ['--plan', '--answers', answers, '--dir', repo], { cwd: repo });
+  assert.equal(planDenied.status, 0, planDenied.stdout + planDenied.stderr);
+  const deniedPlan = parseJson(planDenied);
+  assert.ok(deniedPlan.commitPaths.length > 0);
+  assert.deepEqual(deniedPlan.commitCommands, []);
+  assert.equal(deniedPlan.nextActions.some((action) => action.includes('提交落地')), false);
+
+  const applyDenied = runCli('init.mjs', ['--yes', '--answers', answers, '--dir', repo], { cwd: repo });
+  assert.equal(applyDenied.status, 0, applyDenied.stdout + applyDenied.stderr);
+  const deniedApplied = parseJson(applyDenied);
+  assert.ok(deniedApplied.commitPaths.length > 0);
+  assert.deepEqual(deniedApplied.commitCommands, []);
+  assert.equal(git(repo, ['rev-parse', 'HEAD']) !== '', true);
+
+  writeJson(answers, {
+    coordinator: 'boss', executors: ['neko'], commitAuthorized: true, createWorktrees: true,
+  });
+  const planAllowed = runCli('init.mjs', ['--plan', '--answers', answers, '--dir', repo], { cwd: repo });
+  assert.equal(planAllowed.status, 0, planAllowed.stdout + planAllowed.stderr);
+  const allowedPlan = parseJson(planAllowed);
+  assert.equal(allowedPlan.commitCommands.length, 2);
+  assert.deepEqual(allowedPlan.commitCommands[0].argv, ['git', 'add', '--', ...allowedPlan.commitPaths]);
+  assert.equal(allowedPlan.commitCommands[1].argv.includes('--'), true);
+  assert.equal(allowedPlan.nextActions.some((action) => action.startsWith('提交落地')), true);
+
+  const applyAllowed = runCli('init.mjs', ['--yes', '--answers', answers, '--dir', repo], { cwd: repo });
+  assert.equal(applyAllowed.status, 0, applyAllowed.stdout + applyAllowed.stderr);
+  const allowedApplied = parseJson(applyAllowed);
+  assert.equal(allowedApplied.commitCommands.length, 2);
+  assert.deepEqual(allowedApplied.commitCommands[0].argv.slice(0, 3), ['git', 'add', '--']);
+  assert.equal(allowedApplied.commitCommands[1].argv.includes('-m'), true);
+});
+
+test('init shared dirty：tracked AGENTS 生成段可随配置演进（含已暂存），段外用户新增仍阻断', (t) => {
+  const root = tempDir(t, 'atw-agents-segment-evolution-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  fs.writeFileSync(path.join(repo, 'README.md'), '# agents evolution\n');
+  fs.writeFileSync(path.join(repo, 'AGENTS.md'), '# 团队约定\nUSER-BASE-LINE\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  const firstAnswers = path.join(root, 'first.json');
+  writeJson(firstAnswers, {
+    coordinator: 'boss',
+    executors: ['neko'],
+    roadmap: { mode: 'disable' },
+    commitAuthorized: false,
+  });
+  const firstApply = runCli('init.mjs', ['--yes', '--answers', firstAnswers, '--dir', repo], { cwd: repo });
+  assert.equal(firstApply.status, 0, firstApply.stdout + firstApply.stderr);
+  const generatedAgents = fs.readFileSync(path.join(repo, 'AGENTS.md'), 'utf8');
+  assert.match(generatedAgents, /团队约定/);
+  assert.match(generatedAgents, /USER-BASE-LINE/);
+  assert.match(generatedAgents, /agentTeamWork:START/);
+  assert.match(generatedAgents, /当前未启用/);
+
+  const nextAnswers = path.join(root, 'next.json');
+  writeJson(nextAnswers, {
+    coordinator: 'boss',
+    executors: ['neko'],
+    roadmap: { mode: 'enable', designDir: 'design', file: 'roadmap.md', milestonesDir: 'milestones' },
+    commitAuthorized: true,
+  });
+  const plan = runCli('init.mjs', ['--plan', '--answers', nextAnswers, '--dir', repo], { cwd: repo });
+  assert.equal(plan.status, 0, plan.stdout + plan.stderr);
+  const planJson = parseJson(plan);
+  assert.deepEqual(planJson.blockers, []);
+  assert.equal(planJson.actions.agentsMd.action, 'update');
+  assert.equal(planJson.commitCommands.length, 2);
+
+  git(repo, ['add', 'AGENTS.md']);
+  const stagedPlan = runCli('init.mjs', ['--plan', '--answers', nextAnswers, '--dir', repo], { cwd: repo });
+  assert.equal(stagedPlan.status, 0, stagedPlan.stdout + stagedPlan.stderr);
+  assert.deepEqual(parseJson(stagedPlan).blockers, []);
+
+  fs.writeFileSync(path.join(repo, 'AGENTS.md'), `${generatedAgents}\nUSER-OUTSIDE-SEGMENT\n`);
+  const outsidePlan = runCli('init.mjs', ['--plan', '--answers', nextAnswers, '--dir', repo], { cwd: repo });
+  assert.notEqual(outsidePlan.status, 0, outsidePlan.stdout + outsidePlan.stderr);
+  assert.ok(parseJson(outsidePlan).blockers.some((blocker) => blocker.code === 'INIT_SHARED_FILE_DIRTY'
+    && blocker.detail.includes('AGENTS.md')), outsidePlan.stdout);
+  const outsideApply = runCli('init.mjs', ['--yes', '--answers', nextAnswers, '--dir', repo], { cwd: repo });
+  assert.notEqual(outsideApply.status, 0, outsideApply.stdout + outsideApply.stderr);
+  assert.match(outsideApply.stderr, /INIT_SHARED_FILE_DIRTY/);
+  assert.match(fs.readFileSync(path.join(repo, 'AGENTS.md'), 'utf8'), /USER-OUTSIDE-SEGMENT/);
+
+  fs.writeFileSync(path.join(repo, 'AGENTS.md'), generatedAgents);
+  const restoredPlan = runCli('init.mjs', ['--plan', '--answers', nextAnswers, '--dir', repo], { cwd: repo });
+  assert.equal(restoredPlan.status, 0, restoredPlan.stdout + restoredPlan.stderr);
+  assert.deepEqual(parseJson(restoredPlan).blockers, []);
 });

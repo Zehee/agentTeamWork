@@ -1,0 +1,936 @@
+#!/usr/bin/env node
+// doctor.mjs · agentTeamWork 只读体检（零依赖）
+//
+// 红线（与驾驶舱同源）：
+//   - 只读：不写信箱/stateDir/仓库，不取 gate-lock，不 ensure/stop/ack/wait，
+//     不 fetch/pull，不拉起或停止任何 watcher 进程。
+//   - 采集复用现有只读 CLI 子进程（chain-status / worktree-sync status /
+//     check-roadmap / mailbox-watch status），不重复实现协议推导。
+//   - 协议异常但 stdout 为合法 JSON（如 chain-status 有「异常」链时退出码 1）视为采集成功，
+//     不误判为源失败；只有无法解析/启动/超时才是源失败。
+//
+// 覆盖：config、运行文件完整、chain、worktree、roadmap、各本机 watcher worker 与 waitPresences。
+// watcher 每条明确区分 configured / workerRunning / waitObserved / blocked，且：
+//   - worker 在跑但没有 alive wait → status=worker-only（未完全布防，warning）；
+//   - remote executor / subagent 不要求本机 watcher/wait（列入 notRequired）。
+// waitObserved 只表述为「本机观测到 alive wait 进程」，不能证明它绑定到某个具体会话。
+//
+// 退出码：0 = ok；1 = warnings；2 = errors（含参数错误/不在 git 仓）。
+// 用法：
+//   node doctor.mjs [--dir <repo>] [--json]
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { FRAMEWORK_VERSION, cleanSubprocessEnv } from './init.mjs';
+import {
+  coordinatorOf,
+  hostKey,
+  isFederated,
+  machineForHost,
+  stripBom,
+  validateTeamworkConfig,
+} from './lib/teamwork-config.mjs';
+
+const SELF_DIR = path.dirname(fileURLToPath(import.meta.url));
+const SOURCE_ROOT = path.resolve(SELF_DIR, '..');
+
+const RUNTIME_REQUIRED = [
+  'scripts/init.mjs',
+  'scripts/doctor.mjs',
+  'scripts/mailbox-watch.mjs',
+  'scripts/chain-status.mjs',
+  'scripts/worktree-sync.mjs',
+  'scripts/identity.mjs',
+  'scripts/gate-lock.mjs',
+  'scripts/check-roadmap.mjs',
+  'scripts/roadmap-status.mjs',
+  'scripts/cockpit.mjs',
+  'cockpit.cmd',
+  'cockpit.sh',
+  'scripts/lib/teamwork-config.mjs',
+  'scripts/lib/roadmap.mjs',
+  'scripts/lib/mailbox-scopes.mjs',
+  'scripts/lib/task-protocol.mjs',
+  'scripts/lib/mailbox-snapshot.mjs',
+  'scripts/lib/transport.mjs',
+  'assets/cockpit.html',
+  'assets/cockpit.css',
+  'assets/cockpit.core.js',
+  'assets/cockpit.ui.js',
+  'templates/roadmap-template.md',
+  'templates/AGENTS.teamwork.md',
+];
+
+const WAIT_NOTE = 'waitObserved 仅表示本机观测到该身份的 alive wait 进程（本地进程观测），'
+  + '不能证明它绑定到某个具体会话。';
+
+function fail(code, message) {
+  const error = new Error(message);
+  error.code = code;
+  throw error;
+}
+
+function samePath(left, right) {
+  const a = path.resolve(left);
+  const b = path.resolve(right);
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function cleanEnv() {
+  return cleanSubprocessEnv({ GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' });
+}
+
+function extractErrorCode(stderr) {
+  const match = /(?:^|\n)\s*(?:[a-z_]+_error|watch_error)=([A-Z0-9_]+)/.exec(stderr ?? '');
+  return match ? match[1] : null;
+}
+
+function runTool(toolPath, args, { cwd, timeoutMs = 30_000, label = 'tool' }) {
+  if (!toolPath) {
+    return {
+      state: 'error', exit: null, code: 'DOCTOR_TOOL_MISSING',
+      detail: `找不到工具脚本：${label}`, json: null, stderr: '',
+    };
+  }
+  const result = spawnSync(process.execPath, [toolPath, ...args], {
+    cwd,
+    env: cleanEnv(),
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: timeoutMs,
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  const stdout = result.stdout ?? '';
+  const stderr = result.stderr ?? '';
+  if (result.error) {
+    const timeout = result.error.code === 'ETIMEDOUT';
+    return {
+      state: 'error',
+      exit: result.status ?? null,
+      code: timeout ? 'DOCTOR_TIMEOUT' : 'DOCTOR_SPAWN_FAILED',
+      detail: `${result.error.message ?? result.error}`,
+      json: null,
+      stderr,
+    };
+  }
+  let json = null;
+  try {
+    json = JSON.parse(stripBom(stdout));
+  } catch {
+    json = null;
+  }
+  if (json !== null) {
+    return {
+      state: 'ok', exit: result.status, code: null, detail: null, json, stderr,
+    };
+  }
+  const extracted = extractErrorCode(stderr);
+  const detail = (stderr.trim() || stdout.trim() || `exit=${result.status}`).slice(0, 800);
+  return {
+    state: 'error',
+    exit: result.status,
+    code: extracted ?? 'DOCTOR_BAD_OUTPUT',
+    detail,
+    json: null,
+    stderr,
+  };
+}
+
+function resolveToolPath(mainRoot, tool) {
+  const installedRoot = path.join(mainRoot, 'scripts', 'agentTeamWork');
+  if (fs.existsSync(installedRoot)) {
+    const candidate = path.join(installedRoot, 'scripts', tool);
+    return fs.existsSync(candidate) ? candidate : null;
+  }
+  if (samePath(SOURCE_ROOT, mainRoot)) {
+    const candidate = path.join(mainRoot, 'scripts', tool);
+    return fs.existsSync(candidate) ? candidate : null;
+  }
+  // 外部 doctor 对未安装目标仓只允许使用自身目录，绝不回退执行目标仓任意 scripts/<tool>。
+  const relToTarget = path.relative(path.resolve(mainRoot), path.resolve(SELF_DIR));
+  const insideTarget = relToTarget === ''
+    || (relToTarget.split(path.sep)[0] !== '..' && !path.isAbsolute(relToTarget));
+  if (!insideTarget) {
+    const candidate = path.join(SELF_DIR, tool);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+function locateMainRoot(targetDir) {
+  const result = spawnSync('git', ['worktree', 'list', '--porcelain'], {
+    cwd: targetDir,
+    env: cleanEnv(),
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 30_000,
+  });
+  if (result.error || result.status !== 0) {
+    return {
+      ok: false,
+      detail: result.error?.message ?? result.stderr?.trim() ?? `git exit=${result.status}`,
+    };
+  }
+  const line = (result.stdout ?? '').split(/\r?\n/).find((item) => item.startsWith('worktree '));
+  if (!line) return { ok: false, detail: 'git worktree list 未返回主工作树' };
+  return { ok: true, root: path.resolve(line.slice('worktree '.length)) };
+}
+
+function inspectConfig(mainRoot) {
+  const configPath = path.join(mainRoot, 'teamwork.config.json');
+  if (!fs.existsSync(configPath)) {
+    return {
+      path: configPath,
+      exists: false,
+      status: 'missing',
+      valid: false,
+      config: null,
+      error: {
+        code: 'CONFIG_MISSING',
+        detail: `未找到 teamwork.config.json（${configPath}）——框架不预设名册，请先运行 init`,
+      },
+    };
+  }
+  let raw;
+  try {
+    raw = JSON.parse(stripBom(fs.readFileSync(configPath, 'utf8')));
+  } catch (error) {
+    return {
+      path: configPath,
+      exists: true,
+      status: 'corrupt',
+      valid: false,
+      config: null,
+      error: {
+        code: 'CONFIG_UNREADABLE',
+        detail: `配置文件不可解析（${configPath}）：${error.message}`,
+      },
+    };
+  }
+  try {
+    const config = validateTeamworkConfig(raw, configPath);
+    return {
+      path: configPath, exists: true, status: 'ok', valid: true, config, error: null,
+    };
+  } catch (error) {
+    return {
+      path: configPath,
+      exists: true,
+      status: 'invalid',
+      valid: false,
+      config: null,
+      error: {
+        code: 'CONFIG_INVALID',
+        detail: `配置文件未通过校验：${error.message ?? error}`,
+      },
+    };
+  }
+}
+
+function publicConfig(configInfo) {
+  const config = configInfo.config;
+  if (!config) {
+    return {
+      path: configInfo.path,
+      exists: configInfo.exists,
+      status: configInfo.status,
+      valid: false,
+      format: null,
+      error: configInfo.error,
+      mailboxDir: null,
+      stateDir: null,
+      roadmap: null,
+      transport: null,
+    };
+  }
+  return {
+    path: configInfo.path,
+    exists: true,
+    status: 'ok',
+    valid: true,
+    format: isFederated(config) ? 'federated' : 'flat',
+    error: null,
+    mailboxDir: config.mailboxDir,
+    stateDir: config.stateDir,
+    roadmap: config.roadmap
+      ? {
+        enabled: true,
+        designDir: config.roadmap.designDir,
+        file: config.roadmap.file,
+        milestonesDir: config.roadmap.milestonesDir,
+      }
+      : { enabled: false },
+    transport: {
+      mode: config.transport.mode ?? null,
+      pullCommandConfigured: config.transport.pullCommand !== null && config.transport.pullCommand !== undefined,
+      watchPaths: config.transport.watchPaths,
+      pullIntervalMs: config.transport.pullIntervalMs,
+    },
+  };
+}
+
+function isRegularFile(file) {
+  try {
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function inspectRuntimeFiles(mainRoot) {
+  const installedRoot = path.join(mainRoot, 'scripts', 'agentTeamWork');
+  const sourceMode = !fs.existsSync(installedRoot) && samePath(SOURCE_ROOT, mainRoot);
+  const root = sourceMode ? mainRoot : installedRoot;
+  const missing = RUNTIME_REQUIRED.filter((rel) => !isRegularFile(path.join(root, rel)));
+  let version = null;
+  let versionStatus = 'source';
+  const versionFile = path.join(root, '.agentTeamWork-version');
+  if (sourceMode) {
+    version = FRAMEWORK_VERSION;
+  } else if (!fs.existsSync(versionFile)) {
+    missing.push('.agentTeamWork-version');
+    versionStatus = 'missing';
+  } else if (!isRegularFile(versionFile)) {
+    versionStatus = 'invalid';
+  } else {
+    let text = '';
+    try {
+      text = fs.readFileSync(versionFile, 'utf8').trim();
+    } catch {
+      text = '';
+    }
+    if (text === '') {
+      versionStatus = 'invalid';
+    } else {
+      version = text;
+      versionStatus = text === FRAMEWORK_VERSION ? 'ok' : 'mismatch';
+    }
+  }
+  const legacyResidue = [];
+  if (!sourceMode) {
+    for (const rel of [
+      'scripts/test', 'README.md',
+      'assets/architecture.svg', 'assets/hero.svg', 'assets/logo.svg', 'assets/cockpit-runtime.webp',
+    ]) {
+      if (fs.existsSync(path.join(root, rel))) legacyResidue.push(rel);
+    }
+  }
+  const ok = missing.length === 0 && versionStatus !== 'invalid' && versionStatus !== 'missing';
+  return {
+    root,
+    mode: sourceMode ? 'source' : 'installed',
+    ok,
+    version,
+    versionStatus,
+    checked: RUNTIME_REQUIRED.length + (sourceMode ? 0 : 1),
+    missing,
+    legacyResidue,
+  };
+}
+
+function collectChain(mainRoot, configInfo, configPath, addIssue) {
+  if (!configInfo.config) {
+    return {
+      state: 'blocked',
+      blocked: true,
+      reason: `config-${configInfo.status}`,
+      exit: null,
+      error: null,
+      scopes: [],
+    };
+  }
+  const tool = resolveToolPath(mainRoot, 'chain-status.mjs');
+  const result = runTool(tool, ['--json', '--config', configPath], { cwd: mainRoot, label: 'chain-status.mjs' });
+  if (result.state === 'error') {
+    addIssue('error', result.code, result.detail, 'chain');
+    return {
+      state: 'error',
+      blocked: false,
+      exit: result.exit,
+      error: { code: result.code, detail: result.detail },
+      scopes: [],
+    };
+  }
+  // 协议异常（e.g. 链状态「异常」）时 chain-status 退出码为 1，但 stdout 是合法 JSON：
+  // 这是成功采集到的数据，不是源失败。
+  const scopes = (Array.isArray(result.json.scopes) ? result.json.scopes : []).map((scope) => ({
+    machine: scope.machine ?? null,
+    chains: (Array.isArray(scope.chains) ? scope.chains : []).map((chain) => ({
+      base: chain.base,
+      status: chain.status,
+      version: chain.version ?? null,
+      assignee: chain.assignee ?? null,
+      errors: Array.isArray(chain.errors) ? chain.errors : [],
+    })),
+    problems: Array.isArray(scope.problems) ? scope.problems : [],
+    warnings: Array.isArray(scope.warnings) ? scope.warnings : [],
+    archiveWarnings: Array.isArray(scope.archiveWarnings) ? scope.archiveWarnings : [],
+  }));
+  for (const scope of scopes) {
+    const label = scope.machine ? `[${scope.machine}] ` : '';
+    for (const chain of scope.chains) {
+      if (chain.status === '异常') {
+        addIssue('error', 'CHAIN_ABNORMAL',
+          `${label}${chain.base}：${chain.errors.join('；') || '状态异常'}`, 'chain');
+      }
+    }
+    for (const problem of scope.problems) addIssue('error', problem.code, problem.detail, 'chain');
+    for (const warning of scope.warnings) addIssue('warning', warning.code, warning.detail, 'chain');
+    for (const warning of scope.archiveWarnings) addIssue('warning', warning.code, warning.detail, 'chain');
+  }
+  return {
+    state: 'ok',
+    blocked: false,
+    exit: result.exit,
+    error: null,
+    scopes,
+  };
+}
+
+function collectWorktrees(mainRoot, configInfo, configPath, addIssue, options = {}) {
+  if (!configInfo.config) {
+    return {
+      state: 'blocked',
+      blocked: true,
+      reason: `config-${configInfo.status}`,
+      exit: null,
+      error: null,
+      mainRoot: null,
+      localMailboxAbnormal: false,
+      localMailboxProblems: [],
+      items: [],
+    };
+  }
+  const tool = resolveToolPath(mainRoot, 'worktree-sync.mjs');
+  const result = runTool(tool, ['status', '--config', configPath], { cwd: mainRoot, label: 'worktree-sync.mjs' });
+  if (result.state === 'error') {
+    addIssue('error', result.code, result.detail, 'worktree');
+    return {
+      state: 'error',
+      blocked: false,
+      exit: result.exit,
+      error: { code: result.code, detail: result.detail },
+      mainRoot: null,
+      localMailboxAbnormal: false,
+      localMailboxProblems: [],
+      items: [],
+    };
+  }
+  const json = result.json;
+  const localProblems = Array.isArray(json.localMailbox?.problems) ? json.localMailbox.problems : [];
+  const items = (Array.isArray(json.worktrees) ? json.worktrees : []).map((row) => ({
+    alias: row.alias ?? null,
+    path: row.path ?? null,
+    remote: row.remote === true,
+    registered: row.registered === true,
+    missing: row.missing === true,
+    conflictsMain: row.conflictsMain === true,
+    dirty: Array.isArray(row.dirty) ? row.dirty : [],
+    syncEligible: row.syncEligible === true,
+    activeTasks: Array.isArray(row.activeTasks) ? row.activeTasks : [],
+    activeReports: Array.isArray(row.activeReports) ? row.activeReports : [],
+  }));
+  for (const item of items) {
+    const label = item.alias ?? item.path ?? '(unknown)';
+    if (item.missing) addIssue('error', 'WORKTREE_MISSING', `执行树 ${label} 已注册但目录不存在：${item.path}`, 'worktree');
+    if (item.conflictsMain) addIssue('error', 'WORKTREE_CONFLICTS_MAIN', `执行树 ${label} 与主仓目录同名：${item.path}`, 'worktree');
+    if (item.dirty.length > 0) addIssue('warning', 'WORKTREE_DIRTY', `执行树 ${label} 有 ${item.dirty.length} 个未提交改动`, 'worktree');
+    if (item.alias === null) addIssue('warning', 'WORKTREE_UNREGISTERED', `存在未在名册登记的额外工作树：${item.path}`, 'worktree');
+    if (item.alias !== null && !item.remote && !item.registered && !item.missing) {
+      addIssue('warning', 'WORKTREE_NOT_REGISTERED',
+        `本机固定执行树 ${item.alias} 尚未注册（${item.path ?? '无路径'}）：按 worktrees 计划执行 git worktree add --detach <路径> <基线> 完成建树`, 'worktree');
+    }
+  }
+  if (json.localMailbox?.abnormal === true && !options.chainCollected) {
+    const detail = localProblems.length > 0
+      ? localProblems.map((problem) => `${problem.code}: ${problem.detail}`).join('；')
+      : '本机信箱存在活跃异常链';
+    addIssue('error', 'WORKTREE_MAILBOX_ABNORMAL', detail, 'worktree');
+  }
+  return {
+    state: 'ok',
+    blocked: false,
+    exit: result.exit,
+    error: null,
+    mainRoot: json.mainRoot ?? mainRoot,
+    localMailboxAbnormal: json.localMailbox?.abnormal === true,
+    localMailboxProblems: localProblems,
+    items,
+  };
+}
+
+function collectRoadmap(mainRoot, configInfo, configPath, addIssue, options = {}) {
+  if (!configInfo.config) {
+    return {
+      state: 'blocked',
+      blocked: true,
+      reason: `config-${configInfo.status}`,
+      enabled: false,
+      exit: null,
+      error: null,
+      problems: [],
+      warnings: [],
+      archiveWarnings: [],
+      itemCount: null,
+    };
+  }
+  if (!configInfo.config.roadmap) {
+    return {
+      state: 'disabled',
+      blocked: false,
+      enabled: false,
+      exit: null,
+      error: null,
+      problems: [],
+      warnings: [],
+      archiveWarnings: [],
+      itemCount: 0,
+    };
+  }
+  const tool = resolveToolPath(mainRoot, 'check-roadmap.mjs');
+  const result = runTool(tool, ['--json', '--config', configPath], { cwd: mainRoot, label: 'check-roadmap.mjs' });
+  if (result.state === 'error') {
+    addIssue('error', result.code, result.detail, 'roadmap');
+    return {
+      state: 'error',
+      blocked: false,
+      enabled: true,
+      exit: result.exit,
+      error: { code: result.code, detail: result.detail },
+      problems: [],
+      warnings: [],
+      archiveWarnings: [],
+      itemCount: null,
+    };
+  }
+  const json = result.json;
+  if (json.enabled === false) {
+    return {
+      state: 'disabled',
+      blocked: false,
+      enabled: false,
+      exit: result.exit,
+      error: null,
+      problems: [],
+      warnings: [],
+      archiveWarnings: [],
+      itemCount: 0,
+    };
+  }
+  const problems = Array.isArray(json.problems) ? json.problems : [];
+  const warnings = Array.isArray(json.warnings) ? json.warnings : [];
+  const archiveWarnings = Array.isArray(json.archiveWarnings) ? json.archiveWarnings : [];
+  for (const problem of problems) {
+    if (options.chainCollected && String(problem.code).startsWith('CHAIN_')) continue;
+    addIssue('error', problem.code, problem.detail, 'roadmap');
+  }
+  for (const warning of warnings) {
+    if (options.chainCollected && String(warning.code).startsWith('CHAIN_')) continue;
+    addIssue('warning', warning.code, warning.detail, 'roadmap');
+  }
+  for (const warning of archiveWarnings) {
+    if (options.chainCollected && String(warning.code).startsWith('CHAIN_')) continue;
+    addIssue('warning', warning.code, warning.detail, 'roadmap');
+  }
+  return {
+    state: 'ok',
+    blocked: false,
+    enabled: true,
+    exit: result.exit,
+    error: null,
+    ok: json.ok === true,
+    strict: json.strict === true,
+    designDir: json.designDir ?? configInfo.config.roadmap.designDir,
+    file: json.file ?? configInfo.config.roadmap.file,
+    milestonesDir: json.milestonesDir ?? configInfo.config.roadmap.milestonesDir,
+    itemCount: Number.isInteger(json.itemCount) ? json.itemCount : null,
+    problems,
+    warnings,
+    archiveWarnings,
+  };
+}
+
+function collectWatchers(mainRoot, configInfo, configPath, machine, addIssue) {
+  const watchers = {
+    stateDir: null,
+    blocked: false,
+    blockedReason: null,
+    identities: [],
+    notRequired: [],
+  };
+  if (!configInfo.config) {
+    watchers.blocked = true;
+    watchers.blockedReason = `config-${configInfo.status}`;
+    return watchers;
+  }
+  const config = configInfo.config;
+  const stateDir = path.join(mainRoot, config.stateDir, 'mailbox-watch');
+  watchers.stateDir = stateDir;
+  if (!machine) {
+    watchers.blocked = true;
+    watchers.blockedReason = 'machine-unknown';
+    addIssue('error', 'WATCH_MACHINE_UNKNOWN',
+      `本机 ${os.hostname()} 未在名册 machines 中登记，无法解析本机监控身份`, 'watchers');
+    return watchers;
+  }
+  const tool = resolveToolPath(mainRoot, 'mailbox-watch.mjs');
+  const hereHost = machine.host ?? os.hostname();
+  const addIdentity = (mode, agent, role) => {
+    const source = `watcher:${mode}:${agent}`;
+    const args = ['status', '--mode', mode, '--state-dir', stateDir, '--config', configPath];
+    if (mode === 'task') args.push('--agent', agent);
+    const result = runTool(tool, args, { cwd: mainRoot, label: `mailbox-watch.mjs status (${mode}/${agent})` });
+    if (result.state === 'error') {
+      addIssue('error', result.code, result.detail, source);
+      watchers.identities.push({
+        mode,
+        agent,
+        role,
+        configured: true,
+        workerRunning: false,
+        waitObserved: false,
+        blocked: true,
+        armed: false,
+        status: 'blocked',
+        error: { code: result.code, detail: result.detail },
+        waitPresences: [],
+        waitObservation: 'local-process-observation',
+      });
+      return;
+    }
+    const json = result.json;
+    const waitPresences = (Array.isArray(json.waitPresences) ? json.waitPresences : [])
+      .filter((presence) => presence && presence.mode === mode && presence.agent === agent)
+      .map((presence) => ({
+        pid: presence.pid ?? null,
+        mode: presence.mode,
+        agent: presence.agent,
+        afterSequence: presence.afterSequence ?? null,
+        startedAt: presence.startedAt ?? null,
+        ageMs: presence.ageMs ?? null,
+        alive: presence.alive === true,
+      }));
+    const workerRunning = json.running === true;
+    const waitObserved = waitPresences.some((presence) => presence.alive);
+    const armed = workerRunning && waitObserved;
+    let status = 'stopped';
+    if (armed) status = 'armed';
+    else if (workerRunning) status = 'worker-only';
+    else if (waitObserved) status = 'wait-only';
+    if (json.handoverCorrupt === true) {
+      addIssue('warning', 'WATCH_HANDOVER_CORRUPT', `${mode}/${agent} 换代交接标记损坏`, source);
+    }
+    if (status === 'worker-only') {
+      addIssue('warning', 'WATCH_NOT_FULLY_ARMED',
+        `${mode}/${agent}：常驻 worker 运行中，但未观测到本机 alive wait 进程——未完全布防（worker-only）`, source);
+    } else if (status === 'stopped') {
+      addIssue('warning', 'WATCH_WORKER_NOT_RUNNING',
+        `${mode}/${agent}：未观测到常驻 worker 运行${json.stopRequested === true ? '（存在 stop 请求）' : ''}`, source);
+    } else if (status === 'wait-only') {
+      addIssue('warning', 'WATCH_WORKER_NOT_RUNNING',
+        `${mode}/${agent}：观测到本机 alive wait，但常驻 worker 未运行`, source);
+    }
+    if (json.handover?.state === 'failed') {
+      addIssue('warning', 'WATCH_HANDOVER_FAILED', `${mode}/${agent}：上次换代失败`, source);
+    }
+    watchers.identities.push({
+      mode,
+      agent,
+      role,
+      configured: true,
+      workerRunning,
+      waitObserved,
+      blocked: false,
+      armed,
+      status,
+      source: { state: 'ok', exit: result.exit },
+      sequence: Number.isInteger(json.sequence) ? json.sequence : 0,
+      pid: json.pid ?? null,
+      stopRequested: json.stopRequested === true,
+      pending: json.pending ?? null,
+      handover: json.handover ?? null,
+      handoverCorrupt: json.handoverCorrupt === true,
+      waitPresences,
+      waitObservation: 'local-process-observation',
+    });
+  };
+
+  const coordinator = coordinatorOf(config, machine);
+  addIdentity('report', coordinator.id, 'coordinator');
+  for (const agent of machine.agents) {
+    if (agent.role === 'subagent') {
+      watchers.notRequired.push({
+        agent: agent.id, role: 'subagent', reason: 'subagent', requiresLocalWatcher: false,
+      });
+      continue;
+    }
+    if (agent.role !== 'executor') continue;
+    const remote = Boolean(agent.host && hostKey(agent.host) !== hostKey(hereHost));
+    if (remote) {
+      watchers.notRequired.push({
+        agent: agent.id,
+        role: 'executor',
+        host: agent.host,
+        reason: 'remote-executor',
+        requiresLocalWatcher: false,
+      });
+      continue;
+    }
+    addIdentity('task', agent.id, 'executor');
+  }
+  return watchers;
+}
+
+function notInRepoReport(targetDir, detail) {
+  const issues = [{
+    severity: 'error',
+    code: 'DOCTOR_NOT_IN_REPO',
+    detail: `无法在 ${targetDir} 解析 git 工作树：${detail}`,
+    source: 'repo',
+  }];
+  return {
+    framework: 'agentTeamWork',
+    version: FRAMEWORK_VERSION,
+    mode: 'doctor',
+    readOnly: true,
+    repo: { root: null, targetDir },
+    host: {
+      hostname: os.hostname(), machineId: null, machineHost: null, resolved: false,
+    },
+    config: null,
+    runtimeFiles: null,
+    chain: null,
+    worktrees: null,
+    roadmap: null,
+    watchers: null,
+    issues,
+    summary: {
+      status: 'errors', ok: false, errors: 1, warnings: 0, exitCode: 2,
+    },
+    note: WAIT_NOTE,
+  };
+}
+
+function collectReport(mainRoot, targetDir) {
+  const issues = [];
+  const issueByKey = new Map();
+  const addIssue = (severity, code, detail, source) => {
+    const item = {
+      severity,
+      code: String(code ?? 'UNKNOWN'),
+      detail: String(detail ?? ''),
+      source,
+      sources: [source],
+    };
+    const key = `${item.severity}|${item.code}|${item.detail}`;
+    const existing = issueByKey.get(key);
+    if (existing) {
+      if (!existing.sources.includes(source)) existing.sources.push(source);
+      return;
+    }
+    issueByKey.set(key, item);
+    issues.push(item);
+  };
+
+  const configInfo = inspectConfig(mainRoot);
+  if (configInfo.error) addIssue('error', configInfo.error.code, configInfo.error.detail, 'config');
+  const config = configInfo.config;
+  const machine = config ? machineForHost(config) : null;
+  const host = {
+    hostname: os.hostname(),
+    machineId: machine?.id ?? null,
+    machineHost: machine?.host ?? null,
+    resolved: Boolean(machine),
+  };
+
+  const runtimeFiles = inspectRuntimeFiles(mainRoot);
+  if (runtimeFiles.missing.length > 0) {
+    addIssue('error', 'RUNTIME_FILES_MISSING',
+      `仓内运行文件不完整（${runtimeFiles.root}）：缺少或非普通文件 ${runtimeFiles.missing.join(', ')}`, 'runtimeFiles');
+  }
+  if (runtimeFiles.versionStatus === 'invalid') {
+    addIssue('error', 'RUNTIME_VERSION_INVALID',
+      `仓内框架副本版本文件不可读、为空或不是普通文件：${path.join(runtimeFiles.root, '.agentTeamWork-version')}`, 'runtimeFiles');
+  }
+  if (runtimeFiles.mode === 'installed' && runtimeFiles.versionStatus === 'mismatch'
+      && runtimeFiles.version) {
+    addIssue('warning', 'RUNTIME_VERSION_MISMATCH',
+      `仓内框架副本版本 ${runtimeFiles.version} 与 doctor 版本 ${FRAMEWORK_VERSION} 不一致`, 'runtimeFiles');
+  }
+  if (runtimeFiles.legacyResidue.length > 0) {
+    addIssue('warning', 'RUNTIME_LEGACY_COPY_RESIDUE',
+      `仓内框架副本存在旧版复制残留（不自动删除，作为 upgrade 阶段处理）：${runtimeFiles.legacyResidue.join(', ')}`,
+      'runtimeFiles');
+  }
+
+  const chain = collectChain(mainRoot, configInfo, configInfo.path, addIssue);
+  const chainCollected = chain.state === 'ok';
+  const worktrees = collectWorktrees(mainRoot, configInfo, configInfo.path, addIssue, { chainCollected });
+  const roadmap = collectRoadmap(mainRoot, configInfo, configInfo.path, addIssue, { chainCollected });
+  const watchers = collectWatchers(mainRoot, configInfo, configInfo.path, machine, addIssue);
+
+  const errors = issues.filter((item) => item.severity === 'error').length;
+  const warnings = issues.filter((item) => item.severity === 'warning').length;
+  const status = errors > 0 ? 'errors' : (warnings > 0 ? 'warnings' : 'ok');
+  const exitCode = errors > 0 ? 2 : (warnings > 0 ? 1 : 0);
+  return {
+    framework: 'agentTeamWork',
+    version: FRAMEWORK_VERSION,
+    mode: 'doctor',
+    readOnly: true,
+    repo: { root: mainRoot, targetDir },
+    host,
+    config: publicConfig(configInfo),
+    runtimeFiles,
+    chain,
+    worktrees,
+    roadmap,
+    watchers,
+    issues,
+    summary: {
+      status, ok: status === 'ok', errors, warnings, exitCode,
+    },
+    note: WAIT_NOTE,
+  };
+}
+
+function formatReport(report) {
+  const lines = [];
+  lines.push(`agentTeamWork doctor v${report.version}（只读体检）`);
+  lines.push(`repo: ${report.repo.root ?? '(未在 git 仓内)'}`);
+  if (!report.config) {
+    for (const issue of report.issues ?? []) {
+      lines.push(`  ${issue.severity} ${issue.code}: ${issue.detail}`);
+    }
+    lines.push(`summary: ${report.summary.status}（errors=${report.summary.errors}, warnings=${report.summary.warnings}, exit=${report.summary.exitCode}）`);
+    return lines.join('\n');
+  }
+  const configLine = report.config.status === 'ok'
+    ? `ok（${report.config.format}, mailboxDir=${report.config.mailboxDir}, stateDir=${report.config.stateDir}）`
+    : `${report.config.status}${report.config.error ? `：${report.config.error.detail}` : ''}`;
+  lines.push(`config: ${configLine}`);
+  const runtimeMissing = report.runtimeFiles.missing.length > 0
+    ? `，缺失/非法 ${report.runtimeFiles.missing.join(', ')}`
+    : '';
+  const runtimeVersion = report.runtimeFiles.versionStatus === 'invalid'
+    ? ', version=invalid'
+    : (report.runtimeFiles.version ? `, v${report.runtimeFiles.version}` : '');
+  const legacyResidue = report.runtimeFiles.legacyResidue?.length > 0
+    ? `，旧残留 ${report.runtimeFiles.legacyResidue.join(', ')}`
+    : '';
+  lines.push(`runtimeFiles: ${report.runtimeFiles.ok ? 'ok' : 'invalid'}（${report.runtimeFiles.mode}${runtimeVersion}${runtimeMissing}${legacyResidue}）`);
+  if (report.chain?.state === 'ok') {
+    const chainCount = report.chain.scopes.reduce((sum, scope) => sum + scope.chains.length, 0);
+    const abnormalChains = report.chain.scopes.reduce(
+      (sum, scope) => sum + scope.chains.filter((chain) => chain.status === '异常').length, 0);
+    const problemCount = report.chain.scopes.reduce((sum, scope) => sum + scope.problems.length, 0);
+    const warningCount = report.chain.scopes.reduce(
+      (sum, scope) => sum + scope.warnings.length + scope.archiveWarnings.length, 0);
+    const hasFindings = abnormalChains > 0 || problemCount > 0 || warningCount > 0;
+    lines.push(`chain: ${hasFindings ? 'collected' : 'ok'}（scopes=${report.chain.scopes.length}, chains=${chainCount}, 异常链=${abnormalChains}, problems=${problemCount}, warnings=${warningCount}, exit=${report.chain.exit}）`);
+    for (const scope of report.chain.scopes) {
+      const label = scope.machine ? `[${scope.machine}] ` : '';
+      for (const chain of scope.chains) {
+        lines.push(`  ${label}${chain.base}: ${chain.status}${chain.assignee ? ` → ${chain.assignee}` : ''}`);
+      }
+    }
+  } else {
+    lines.push(`chain: ${report.chain?.state ?? 'unknown'}${report.chain?.error ? `（${report.chain.error.code}: ${report.chain.error.detail}）` : ''}`);
+  }
+  if (report.worktrees?.state === 'ok') {
+    const items = report.worktrees.items;
+    const missing = items.filter((item) => item.missing).length;
+    const conflictsMain = items.filter((item) => item.conflictsMain).length;
+    const dirty = items.filter((item) => (item.dirty ?? []).length > 0).length;
+    const notRegisteredFixed = items.filter((item) => item.alias !== null && !item.remote
+      && !item.registered && !item.missing).length;
+    const extraUnregistered = items.filter((item) => item.alias === null).length;
+    const hasFindings = report.worktrees.localMailboxAbnormal || missing > 0 || conflictsMain > 0
+      || dirty > 0 || notRegisteredFixed > 0 || extraUnregistered > 0;
+    lines.push(`worktrees: ${hasFindings ? 'collected' : 'ok'}（${items.length} 条，localMailboxAbnormal=${report.worktrees.localMailboxAbnormal}, missing=${missing}, conflictsMain=${conflictsMain}, dirty=${dirty}, notRegistered=${notRegisteredFixed + extraUnregistered}）`);
+    for (const item of items) {
+      lines.push(`  ${item.alias ?? '(unregistered)'}${item.remote ? ' [remote]' : ''}: path=${item.path ?? '-'} registered=${item.registered} missing=${item.missing} conflictsMain=${item.conflictsMain} dirty=${(item.dirty ?? []).length} syncEligible=${item.syncEligible}`);
+    }
+  } else {
+    lines.push(`worktrees: ${report.worktrees?.state ?? 'unknown'}${report.worktrees?.error ? `（${report.worktrees.error.code}: ${report.worktrees.error.detail}）` : ''}`);
+  }
+  if (report.roadmap?.state === 'disabled') {
+    lines.push('roadmap: disabled');
+  } else if (report.roadmap?.state === 'ok') {
+    const archiveWarnings = report.roadmap.archiveWarnings?.length ?? 0;
+    const hasFindings = report.roadmap.ok === false || report.roadmap.problems.length > 0
+      || report.roadmap.warnings.length > 0 || archiveWarnings > 0;
+    lines.push(`roadmap: ${hasFindings ? 'collected' : 'ok'}（items=${report.roadmap.itemCount ?? '-'}, problems=${report.roadmap.problems.length}, warnings=${report.roadmap.warnings.length}, archiveWarnings=${archiveWarnings}, exit=${report.roadmap.exit}）`);
+  } else {
+    lines.push(`roadmap: ${report.roadmap?.state ?? 'unknown'}${report.roadmap?.error ? `（${report.roadmap.error.code}: ${report.roadmap.error.detail}）` : ''}`);
+  }
+  lines.push('watchers:');
+  if (report.watchers?.blocked) {
+    lines.push(`  blocked: ${report.watchers.blockedReason ?? 'unknown'}`);
+  }
+  for (const item of report.watchers?.identities ?? []) {
+    const suffix = item.status === 'worker-only' ? '（未完全布防）' : '';
+    lines.push(`  [${item.mode}] ${item.agent}: configured=${item.configured} workerRunning=${item.workerRunning} waitObserved=${item.waitObserved} blocked=${item.blocked} armed=${item.armed} -> ${item.status}${suffix}`);
+    if (item.waitPresences?.length > 0) {
+      lines.push(`    waitPresences: ${item.waitPresences.map((presence) => `pid=${presence.pid} alive=${presence.alive} afterSequence=${presence.afterSequence}`).join('; ')}`);
+    }
+  }
+  for (const item of report.watchers?.notRequired ?? []) {
+    lines.push(`  not-required ${item.agent}（${item.role}/${item.reason}${item.host ? `, host=${item.host}` : ''}）`);
+  }
+  lines.push(`note: ${report.note}`);
+  if (report.issues.length === 0) {
+    lines.push('issues: none');
+  } else {
+    lines.push('issues:');
+    for (const issue of report.issues) {
+      lines.push(`  ${issue.severity} ${issue.code}: ${issue.detail} [${issue.source}]`);
+    }
+  }
+  lines.push(`summary: ${report.summary.status}（errors=${report.summary.errors}, warnings=${report.summary.warnings}, exit=${report.summary.exitCode}）`);
+  return lines.join('\n');
+}
+
+function parseArgs(argv) {
+  const options = { dir: null, json: false };
+  for (let index = 0; index < argv.length; index += 1) {
+    const item = argv[index];
+    if (item === '--json') {
+      options.json = true;
+    } else if (item === '--dir') {
+      const value = argv[index + 1];
+      if (!value || value.startsWith('--')) fail('DOCTOR_BAD_ARGS', '--dir 需要 <repo> 路径');
+      options.dir = path.resolve(value);
+      index += 1;
+    } else if (item.startsWith('--dir=')) {
+      const value = item.slice('--dir='.length);
+      if (!value) fail('DOCTOR_BAD_ARGS', '--dir 需要 <repo> 路径');
+      options.dir = path.resolve(value);
+    } else {
+      fail('DOCTOR_BAD_ARGS', `未知参数：${item}（可用：--dir <repo> --json）`);
+    }
+  }
+  return options;
+}
+
+function main() {
+  const options = parseArgs(process.argv.slice(2));
+  const targetDir = options.dir ?? process.cwd();
+  const located = locateMainRoot(targetDir);
+  const report = located.ok
+    ? collectReport(located.root, targetDir)
+    : notInRepoReport(targetDir, located.detail);
+  process.stdout.write(`${options.json ? JSON.stringify(report, null, 2) : formatReport(report)}\n`);
+  return report.summary.exitCode;
+}
+
+try {
+  process.exitCode = main();
+} catch (error) {
+  console.error(`doctor_error=${error.code ?? 'DOCTOR_FAILED'}`);
+  console.error(String(error.message ?? error));
+  process.exitCode = 2;
+}

@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/badge/license-MIT-6366F1.svg?style=flat)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%E2%89%A518-22D3EE.svg?style=flat&logo=nodedotjs&logoColor=white)](#quick-start)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-FBBF24.svg?style=flat)](#features)
-[![Tests](https://img.shields.io/badge/tests-365%20passed-22C55E.svg?style=flat)](#verification)
+[![Tests](https://img.shields.io/badge/tests-399%20passed-22C55E.svg?style=flat)](#verification)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-8E9BD0.svg?style=flat)](#)
 [![Tag](https://img.shields.io/github/v/tag/Zehee/agentTeamWork?label=tag&color=6366F1&style=flat)](https://github.com/Zehee/agentTeamWork/tags)
 
@@ -20,6 +20,17 @@
 <sub>Multi-agent collaboration on a single Git repository — file mailboxes, coordinator/executor roles, fixed worktrees, gate mutex, chain status derivation.</sub>
 
 </div>
+
+---
+
+> **🤖 被用户指派为主脑（coordinator）的 AI 看这里**
+>
+> 如果用户把本仓库地址发给你并任命你为主脑（例如「按本仓库地址初始化协作，你是主脑」）：**你就是本次初始化的负责人，不是讲解员。**
+> 1. 把本仓库 clone 到**系统临时目录**（用户给本地路径则直接用），完整阅读并严格按 [`docs/agent-onboarding.md`](docs/agent-onboarding.md) 执行到底——它是一份主脑专用的一次性初始化手册（Runbook）。
+> 2. 需要用户拍板的信息**集中一轮问清并给出默认值**：先跑只读 `--inspect`，在系统临时目录写 answers JSON 后跑 `--plan --answers` 核对 `blockers`/`warnings`/`commitPaths`/`commitCommands`/`worktrees`，无 blocker 才 `--yes --answers`；随后按 `commitCommands` 的结构化 `{cwd,argv}` 做本地路径限定提交、按 `worktrees.items[].commands` 的结构化 argv 建树写身份、主脑布防、分层拉起执行者并用 `doctor --json` 验收；**不要把一串命令列给用户让用户自己跑**。
+> 3. 首次成功刷新仓内副本前用临时目录的 `<FW_TMP>/scripts/init.mjs`，之后所有运行期脚本与布防一律使用目标仓内的 `scripts/agentTeamWork/scripts/`；已完成接入的日常会话不要执行该手册或重跑 `init`。
+>
+> **给用户的极简用法**：在你的**目标业务项目**主脑对话框输入——「引入这个协作框架 `<本仓库地址>`，你是主脑，按它的文档完成初始化配置。」
 
 ---
 
@@ -45,7 +56,7 @@ agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报
 
 **适合你，如果：** 你有多个 Agent 会话、多台机器要并行改同一个仓库；你要每一次派单、每一份报告、每一条命令证据都留在 Git 里可审计；你不接受「Agent 说它做完了」这种自述。
 
-> 从一个真实电商中台项目的多 Agent 协作实践中提炼而来。全部机制经 **365 项端到端测试**实测：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次、同名工作树，预期全部被显式拒绝。
+> 从一个真实电商中台项目的多 Agent 协作实践中提炼而来。全部机制经 **399 项端到端测试**实测：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次、同名工作树，预期全部被显式拒绝。
 
 <a id="features"></a>
 
@@ -69,8 +80,8 @@ agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报
 <td>🗺️ <b>路线治理（可选）</b><br>三层路线模型（大事项/里程碑/事项）+ 任务坐标三行 + 双轴事项态 + open_questions 闸；机检可直接挂上门禁。</td>
 </tr>
 <tr>
-<td>⚙️ <b>零依赖开箱即用</b><br>仅 Node ≥ 18 内置模块 + git；<code>init</code> 一条命令接入目标仓库，框架整体随仓分发、仓内自洽。</td>
-<td>🧪 <b>测试即契约</b><br>365 项端到端测试：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次，预期全部显式拒绝。</td>
+<td>⚙️ <b>零依赖开箱即用</b><br>仅 Node ≥ 18 内置模块 + git；<code>init</code> 一条命令接入目标仓库，运行所需框架副本随仓分发、仓内自洽。</td>
+<td>🧪 <b>测试即契约</b><br>399 项端到端测试：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次，预期全部显式拒绝。</td>
 </tr>
 </table>
 
@@ -112,7 +123,7 @@ agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报
 
 - **只读、零持久化**：对框架与仓库只读——不写信箱与状态目录、不取 gate-lock、不触发 fetch/pull、不 spawn watcher、不调 `ensure` / `wait` / `stop` / `ack`；除进程退出即删的实例记录与可选 `--log` 外不落盘。
 - **三大页签**：**运行状态**（上图）、**控制台**（控制面，**尚未实现**）、**项目介绍**（渲染项目根 `README`）。
-- **启动**：`node scripts/cockpit.mjs --launch`（或仓库根的 `cockpit.cmd` / `cockpit.sh`）——启动或 attach 并打开页面，幂等唯一（`--replace` 换新）；页面关闭且无订阅者后服务按 `--idle-exit` 自行退出（`--no-idle-exit` 可关闭）。
+- **启动**：`node scripts/cockpit.mjs --launch`（或仓库根的 `cockpit.cmd` / `cockpit.sh`）——启动或 attach 并打开页面，幂等唯一（`--replace` 换新）；页面关闭且无订阅者后服务按 `--idle-exit` 自行退出（`--no-idle-exit` 可关闭）。经 `init` 接入的目标项目仓内已自带驾驶舱：在仓内目录运行 `node scripts/agentTeamWork/scripts/cockpit.mjs --launch` 即可；`cockpit.cmd` 与 `cockpit.sh` 会自动切到自身所在目录，从任意目录调用（或 `bash .../cockpit.sh`）也能定位主仓。
 - **数据来源**：全部走现有只读 CLI 的子进程采集（`config` / `chain` / `roadmap` / `worktree` / `gateLock` / `files` / 各身份 `mailbox-watch status`）；事件检测用 `(key, area, contentHash)`，红项仅来自机检结论并带 2 帧滞回。
 - 设计契约见 [`docs/cockpit-design.md`](docs/cockpit-design.md)；换代交接的状态机见 [`docs/watch-handover-design.md`](docs/watch-handover-design.md)。
 
@@ -122,19 +133,50 @@ agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报
 
 **前置条件**：[Node.js](https://nodejs.org) ≥ 18（仅内置模块，无需 `npm install`）+ [git](https://git-scm.com)。就这些。
 
-在**目标仓库根**执行（`<框架路径>` 换成本框架的本地路径）：
+### 方式 A：交给主脑一句话接入（推荐）
+
+在**你的目标业务项目**的主脑对话框里发一句（把地址换成本仓库的本地路径或远端 URL）：
+
+> 引入这个协作框架 `<框架地址>`，你是主脑，按它的文档完成初始化配置。
+
+主脑会从 README 顶部的 AI 入口跳转 [`docs/agent-onboarding.md`](docs/agent-onboarding.md)，按一次性初始化手册替你完成宿主能力确认、`--inspect` 只读检查、一轮集中提问、answers 计划与执行、路径限定本地提交、工作树与身份、主脑布防、执行者分层拉起（具备能力且经你单独授权时还可代操作桌面窗口，否则给自助操作卡），最后用 `doctor --json` 验收待命并交付总结。
+
+### 方式 B：手动命令行接入（inspect → plan → apply → doctor）
+
+在**目标仓库根**执行（`<框架路径>` = 本框架本地路径或系统临时目录里的 clone；`<ATW_SCRIPTS>` = `<主仓>/scripts/agentTeamWork/scripts`）：
 
 ```bash
-# 交互式（逐项询问主脑/执行者花名）
-node <框架路径>/scripts/init.mjs
+# 1. 只读检查：场景（fresh/join/existing/flat）、名册现值、roadmap/transport/upstream、blockers/warnings
+node "<框架路径>/scripts/init.mjs" --inspect --dir "<目标仓>"
 
+# 2. 在系统临时目录写 answers JSON（严格白名单，未知字段被 INIT_BAD_ANSWERS 拒绝）：
+#    coordinator / executors / machine / host / remoteExecutors / subagents /
+#    roadmap{mode:keep|disable|enable,...} / transport{mode:keep|disable|fetch} /
+#    commitAuthorized / createWorktrees
+#    已有名册省略 executors 表示沿用，显式 [] 才清空；布尔字段按授权显式写；驾驶舱不能写进配置
+
+# 3. 只读计划（有 blockers 不得 apply，exit 1）
+node "<框架路径>/scripts/init.mjs" --plan --answers "<ANSWERS>" --dir "<目标仓>"
+
+# 4. 执行（首次成功前用外部框架路径；刷新后改用 <ATW_SCRIPTS>/init.mjs）。
+#    init 不执行 git add/commit/worktree add/push：按 apply 输出 commitCommands 的结构化 {cwd,argv}
+#    原样执行路径限定 git add/commit（commitPaths 已精确到受管文件，不拼 shell，不 push），
+#    再按 worktrees.items[].commands 的结构化 argv（<INIT_SHA> 换真实 SHA）建树与写身份
+node "<框架路径>/scripts/init.mjs" --yes --answers "<ANSWERS>" --dir "<目标仓>"
+
+# 5. 只读体检：--json 机读，summary.ok 仅 status=ok 为 true，退出码 0=ok / 1=warnings / 2=errors
+node "<ATW_SCRIPTS>/doctor.mjs" --dir "<目标仓>" --json
+```
+
+完整步骤（一轮集中提问默认值、宿主能力契约、答案字段、提交与建树、主脑布防、执行者分层拉起、验收与总结）见 [`docs/agent-onboarding.md`](docs/agent-onboarding.md)。
+
+**旧 CLI 手动接入仍兼容**（非交互模式非 TTY 下缺 `--coordinator` 会显式报 `INIT_BAD_ARGS`）：
+
+```bash
+# --coordinator 主脑花名；--executor 本机固定树执行者；--remote-executor/--remote-host 他机执行者；
+# --subagent 本地子代理；--machine 指定机器段；--force 非破坏合并（同名字段与未列出的 remote executor/subagent 保留，本机固定 executor 按显式列表增删）
 # 或非交互一把梭
-# --coordinator        主脑花名（唯一，自动绑定当前机器）
-# --executor           本机固定树执行者（可逗号多个）
-# --remote-executor    他机无固定树执行者（状态中只读可见）
-# --remote-host        他机执行者所在机器名（有 --remote-executor 时必填）
-# --subagent           本地子代理（不配信箱）
-node <框架路径>/scripts/init.mjs --yes \
+node "<框架路径>/scripts/init.mjs" --yes \
   --coordinator akira \
   --executor neko \
   --remote-executor tora \
@@ -142,17 +184,22 @@ node <框架路径>/scripts/init.mjs --yes \
   --subagent helper-a
 ```
 
+真实终端里也可以跑交互式（逐项询问主脑/执行者花名；**仅限人类 TTY，AI 工具的非交互 shell 不要用它**）：
+
+```bash
+node "<框架路径>/scripts/init.mjs"
+```
+
 <details>
 <summary><b>init 一次性完成的 7 件事</b>（点击展开）</summary>
 
 1. 生成 `teamwork.config.json` 花名名册（主脑自动绑定当前机器名，重跑不覆盖）
 2. 建信箱 `agentTeamWork/<机器id>/{task,report}/archive/`（单机 flat 为 `agentTeamWork/{task,report}/archive/`）
-3. 框架整体复制进 `scripts/agentTeamWork/`（仓内自洽，可随仓分发）
+3. 复制运行所需框架副本进 `scripts/agentTeamWork/`（运行脚本与库、只读驾驶舱、`docs` 文档与初始化手册、模板与示例配置、LICENSE/CHANGELOG；不含开发测试与品牌资源，仓内自洽可随仓分发）
 4. 向 `AGENTS.md` 注入协作规则段落（标记包裹，幂等更新）
 5. `.gitignore` 登记身份文件与运行态目录
-6. 自检并打印下一步（提交 / 布防监控 / 各机入场 / 冒烟）
-7. （启用 `roadmap` 块时）建立设计目录骨架（默认项目外平级 `../design`）与惰性路线图，
-   绝不覆盖既有文件（`designDir: "."` 可改用仓内布局）
+6. 自检并打印下一步（提交 / 布防监控 / 各机入场 / 仓内 doctor 体检）
+7. （启用 `roadmap` 块时）在项目仓根建立设计目录骨架（默认 `design/`，位于仓内、框架目录之外，随项目 Git 同步）与惰性活路线图，绝不覆盖既有文件（`roadmap.designDir` 可指定其他仓内目录如 `docs` 或 `docs/design`）
 
 </details>
 
@@ -166,6 +213,8 @@ node <主仓>/scripts/agentTeamWork/scripts/mailbox-watch.mjs ack --mode task --
 # 主脑：身份只能由主树/身份文件解析，不传 --agent
 node <主仓>/scripts/agentTeamWork/scripts/mailbox-watch.mjs ensure --mode report --state-dir <主仓>/scripts/.run/mailbox-watch
 ```
+
+<sub>上面显式写的 `--state-dir <主仓>/scripts/.run/mailbox-watch` 是默认路径（`<主仓>/<config.stateDir>/mailbox-watch`）的展开：省略 `--state-dir` 时默认值就是它，二者等价；若你在配置里自定义了 `stateDir`，把命令里的 `<主仓>/scripts/.run/mailbox-watch` 换成 `<主仓>/<你的 stateDir>/mailbox-watch` 或直接省略该参数用默认。`--agent` 若在执行者身上显式传入，其值会优先于本树身份文件被解析，因此跨树查状态可用它指定目标执行者，在本树布防务必填本人花名或省略 `--agent` 走身份文件。</sub>
 
 跨机器布局时，**在各自执行树根**声明身份（切勿在主仓根执行，否则主树会被声明成执行者，主脑 `--mode report` 会报 `WATCH_BAD_ARGS`）：
 
@@ -222,6 +271,7 @@ $ node scripts/agentTeamWork/scripts/mailbox-watch.mjs ack --mode task --agent n
 | 换基 | `worktree-sync.mjs` | 只接受 SHA；活跃任务/脏树/未合入/缺失或同名树一律阻塞 |
 | 门禁互斥 | `gate-lock.mjs` | 同机跨树一把锁；活性通道 + token 握手，全平台统一（含 macOS 嵌套重入） |
 | 状态推导 | `chain-status.mjs` | 信箱即状态；异常显式红，不猜测 |
+| 只读体检 | `doctor.mjs` | 只读巡检 config / 运行文件 / chain / worktree / roadmap / 本机 watcher：区分 configured / workerRunning / waitObserved / blocked，`worker-only` 为未完全布防（`waitObserved` 只证明本机进程）；`summary.ok` 仅 `status=ok` 为 true，旧版复制残留以 warning+清单披露；退出码 0/1/2 |
 | 路线治理（可选） | `roadmap` 配置 + `roadmap-status.mjs` / `check-roadmap.mjs` | 三层坐标、双轴事项态、open_questions 闸与坐标机检；只读不写回 |
 
 <details>
@@ -260,7 +310,7 @@ node scripts/gate-lock.mjs status               # 只读查看脱敏后的锁记
   watcher 只扫本机域；文件照常入仓同步，任何机器 `chain-status` 可看全局进度
 - **机间**：大里程碑/模块委派走委派单 + Git PR（不走信箱），详见 `docs/protocol.md` §10
 - **他机加入**：在另一台机器的本仓克隆上运行
-  `node <框架路径>/scripts/init.mjs --coordinator <他机主脑花名>`，自动追加机器段
+  `node "<框架路径>/scripts/init.mjs" --coordinator <他机主脑花名>`，自动追加机器段
   （保留既有段），提交推送名册即可
 
 <a id="roadmap"></a>
@@ -275,7 +325,7 @@ node scripts/gate-lock.mjs status               # 只读查看脱敏后的锁记
 - **open_questions 闸**：待澄清事项禁止派活，机检显式红
 - **机检挂门禁**：`gate-lock run -- node check-roadmap.mjs`；`roadmap-status` 只读查询事项态
 - **完成 = 撤出**：验收全绿后归档证据并从活路线图撤出事项，工具只读、绝不写回
-- **设计文档外置**：设计文档默认落项目外平级 `design/` 文件夹（`roadmap.designDir` 可配）
+- **设计目录在仓内、随 Git 同步**：默认位于项目仓根下 `design/`（`roadmap.designDir`，在项目仓内、框架目录 `scripts/agentTeamWork/` 之外；也可指定 `doc`/`docs` 等已有仓内目录），随项目 Git 一起提交和同步；代码兼容显式配置的仓外路径，但仓外目录不受本仓 Git 跟踪、多机不共享，新配置不推荐
 
 详见 `docs/roadmap.md`（模块正文）与 `docs/roadmap-design.md`（工具契约：语法/接口/错误码）。
 
@@ -301,17 +351,19 @@ node scripts/gate-lock.mjs status               # 只读查看脱敏后的锁记
 | `smoke.mjs` | 251 | 身份 / 监控 / 锁 / 换基 / 链状态 / init / roadmap / fail-closed |
 | `lifecycle.test.mjs` | 17 | 版本更新 / notice 生命周期 / 取消 / 归档 / 快照 / ack / 自动继任 / 异步收信 |
 | `watcher-review.test.mjs` | 76 | 通知可见性 / notice 序号 / ack 幂等与竞态 / 多异常 / 扫描竞态 / stop / outbox 清理 / presence 严格匹配与清理 / 交接标记 v2 与 status handover / 换代状态机决策与 wait 运行期顺延 |
-| `integration-review.test.mjs` | 21 | roadmap / init / chain / 换基 / 配置 / 文档集成回归 / 发布一致性 |
+| `integration-review.test.mjs` | 55 | roadmap / init（inspect/plan/force/copy）/ chain / 换基 / doctor / 配置 / 文档与引导契约回归 / 发布一致性 |
 
 ```bash
 node scripts/test/smoke.mjs              # 251 例端到端冒烟
 node --test scripts/test/lifecycle.test.mjs        # 17 例生命周期
 node --test scripts/test/watcher-review.test.mjs   # 76 例 watcher 审查回归
-node --test scripts/test/integration-review.test.mjs   # 21 例集成审查回归
+node --test scripts/test/integration-review.test.mjs   # 55 例集成审查回归
 ```
 
 临时仓真跑（不是 mock），含故障注入：破坏身份、删锁文件、伪造轮次、同名工作树等，
-预期全部被显式拒绝。
+预期全部被显式拒绝。CI（`.github/workflows/test.yml`）在 `pull_request` 与 `push main` 上以
+`ubuntu-latest / windows-latest / macos-latest` × Node `18 / 24` 矩阵依次运行上述四套件
+（无需 `npm install`，`GIT_TERMINAL_PROMPT=0`，单个 job 超时 30 分钟）。
 
 <a id="docs"></a>
 
@@ -320,6 +372,8 @@ node --test scripts/test/integration-review.test.mjs   # 21 例集成审查回�
 | 文档 | 内容 |
 |---|---|
 | [`docs/protocol.md`](docs/protocol.md) | 协作协议正文（规则唯一事实源） |
+| [`docs/agent-onboarding.md`](docs/agent-onboarding.md) | 一次性初始化短手册（Runbook）：仅被任命为主脑的 AI 在首次接入时读取执行，覆盖 inspect → plan → apply → commitCommands 路径限定提交/结构化建树 → 布防 → `doctor --json` 验收 |
+| [`.github/workflows/test.yml`](.github/workflows/test.yml) | CI：`pull_request` 与 `push main` 上三 OS × Node 18/24 矩阵运行四套测试，只读权限、无发布/提交步骤 |
 | [`docs/watch-handover-design.md`](docs/watch-handover-design.md) | 换代交接状态机实现契约（状态、读者契约、迁移与测试契约） |
 | [`docs/cockpit-design.md`](docs/cockpit-design.md) | 驾驶舱（只读观测面）设计契约（数据源、快照 schema、事件与展示边界） |
 | [`docs/roadmap.md`](docs/roadmap.md) | 可选路线治理模块（三层模型/活路线图/归档撤出） |

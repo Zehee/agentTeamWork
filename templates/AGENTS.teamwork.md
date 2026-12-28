@@ -51,6 +51,7 @@
 - 统一用**主仓绝对路径**脚本，并显式传 `--mode` 与
   `--state-dir <主仓>/<config.stateDir>/mailbox-watch`（默认 `<主仓>/scripts/.run/mailbox-watch`）；
   **执行者**再传 `--agent <花名>`，**主脑不得传 `--agent`**（主脑身份只能由主树/身份文件解析）。
+  `--state-dir` 默认值就是 `<主仓>/<config.stateDir>/mailbox-watch`，省略与显式传默认值等价；显式 `--mode` 须与角色模式一致（否则 `WATCH_BAD_ARGS`）；执行者显式 `--agent` 会优先于树内身份文件被解析，本树布防须填本人花名（或省略 `--agent` 让本树身份文件解析），避免误监控他人信箱。
   同身份多实例按 `stop` → 核实无残留进程 → `ensure` → `pending`/`ack` → `wait` 收敛。
 - 定点 ack 幂等：`already_acknowledged` 表示已确认；`superseded` 表示旧批次被取代且未确认后继，
   读取 `supersededBy` 对应批次后仍须显式 ack。只有未知/伪造 id 才报 `WATCH_ACK_MISMATCH`，不得盲目循环 ack。

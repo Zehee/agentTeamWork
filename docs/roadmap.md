@@ -9,19 +9,23 @@
 
 - 路线三层 = **大事项（initiative）→ 里程碑（milestone）→ 任务（task）**；
   临时小项进入独立任务集，不允许无坐标任务。
-- 配置（`teamwork.config.json` 可选块；设计文档默认落在项目外平级 `design` 文件夹）：
+- 配置（`teamwork.config.json` 可选块；设计目录默认在项目仓根下 `design/`，随项目 Git 同步）：
 
   ```json
   "roadmap": {
-    "designDir": "../design",
-    "file": "开发路线图.md",
+    "designDir": "design",
+    "file": "roadmap.md",
     "milestonesDir": "milestones"
   }
   ```
 
-- `designDir` = 设计文档文件夹（默认 `../design`，即**项目外平级 design 文件夹**；
-  允许绝对路径或含 `..` 的相对路径——设计文档可以落在项目外；`"."` = 仓内布局）。
-  `file` / `milestonesDir` 均相对 `designDir`，不得再含 `..` 逃逸设计文件夹。
+- `designDir` = 设计目录（默认 `design`，即项目仓根下 `design/`）。它位于**项目仓内、框架副本目录
+  `scripts/agentTeamWork/` 之外，随项目 Git 一起提交和同步**，各机主脑与执行者读到同一份路线事实。
+  引导配置优先用仓内相对目录（如 `"design"`、`"docs"`、`"docs/design"`）；指向已有目录时若已存在
+  同名 `file` 或 `milestonesDir`，init 只补缺、绝不覆盖。为兼容旧配置，代码仍允许绝对路径、含 `..`
+  的相对路径或 `"."`（仓根），但**仓外目录不在本仓工作区内、不受本仓 Git 跟踪、多机无法共享**，新配置不推荐。
+  `file` / `milestonesDir` 均相对 `designDir`（不要在里面重复加 `design/` 前缀，以免形成 `design/design` 嵌套），
+  且不得再含 `..` 逃逸设计目录。
 - `file` = **唯一活路线图**：只记待完成目标，不记状态——任务状态由信箱与归档推导
   （protocol §8），路线图不是第二状态正本。事项 ID 语义化且稳定（kebab-case），
   任务书的「路线图事项」必须引用其中的有效事项 ID。
@@ -66,7 +70,8 @@
   （双轴只读推导）。语法、接口、错误码与推导规则的完整契约见
   **`docs/roadmap-design.md`**。两工具只读、不写回；未启用 `roadmap` 块时 exit 0
   并明确提示（门禁可直接接入 `gate-lock run -- node check-roadmap.mjs`）。
-- init 不追问本模块；需要时在名册配置中手工加 `roadmap` 块，重跑 init 后 AGENTS
+- 主脑首次引导接入（[`agent-onboarding.md`](agent-onboarding.md)）会在初始化询问阶段确认是否启用
+  本模块与设计目录；手动场景在名册配置中加 `roadmap` 块后重跑 init（不带 `--force`），AGENTS
   段落会回读并写入实际路线文件与任务图路径，并列出机检/查询命令。
 
 ## 5. 不整合的内容

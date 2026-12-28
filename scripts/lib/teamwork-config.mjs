@@ -32,7 +32,8 @@
 //                收信失败记警告并继续用本地快照扫描，不杀死 watcher
 //   dependencyHooks / verifyLinks  见 worktree-sync.mjs 头部说明
 //   roadmap      可选路线治理模块（docs/roadmap.md）：缺省 null = 不启用。
-//                designDir 相对主仓根或为绝对路径；file / milestonesDir 相对 designDir，
+//                designDir 默认 'design'（项目仓内设计目录，随项目 Git 同步；兼容绝对路径或
+//                含 '..' 路径的显式旧配置）；file / milestonesDir 相对 designDir，
 //                且不得逃逸设计目录。任务书/报告的路线坐标三行不受启用与否影响。
 //
 // 本机身份声明：每台机器在各自工作树根放 .teamwork-identity.json（不入仓，
@@ -170,9 +171,9 @@ function assertRepoRelative(value, field) {
 }
 
 /** 可选路线治理模块：缺省 null = 不启用。
- *  designDir = 设计文档文件夹（默认 '../design'，即项目外平级 design 文件夹）：
- *    允许绝对路径或含 '..' 的相对路径（相对主仓根）——设计文档可以落在项目外；
- *    `designDir: '.'` 表示沿用仓内布局（设计文档在仓根下）。
+ *  designDir = 设计文档文件夹（默认 'design'，即项目仓根下 design/，随项目 Git 同步）：
+ *    推荐位于项目仓内、框架副本目录之外；为兼容旧配置也允许绝对路径或含 '..' 的相对路径；
+ *    `designDir: '.'` 表示设计文件夹直接取仓根。
  *  file / milestonesDir 相对 designDir，仍是不得逃逸的仓内式相对路径
  *  （任务图与路线图必须位于设计文件夹内，不许再用 '..' 二次逃逸）。 */
 function validateRoadmap(raw) {
@@ -181,11 +182,11 @@ function validateRoadmap(raw) {
     throw new TeamworkConfigError('roadmap 必须是对象（可选路线治理模块，见 docs/roadmap.md）');
   }
   assertKnownNestedKeys(raw, ['designDir', 'file', 'milestonesDir'], 'roadmap');
-  let designDir = '../design';
+  let designDir = 'design';
   if (raw.designDir !== undefined && raw.designDir !== null) {
     if (typeof raw.designDir !== 'string' || raw.designDir.trim() === '') {
       throw new TeamworkConfigError(
-        'roadmap.designDir 必须是非空字符串（绝对路径或相对主仓根，默认 ../design）',
+        'roadmap.designDir 必须是非空字符串（相对主仓根路径或绝对路径，默认 design）',
       );
     }
     designDir = raw.designDir.trim();
@@ -200,6 +201,7 @@ function validateRoadmap(raw) {
   return roadmap;
 }
 
+/** 校验并返回规范化配置对象。注意：嵌套 `$comment` 不保留在返回对象中；调用方若要保留 `$comment` 写盘，须自行写回修改后的原 raw 对象。 */
 export function validateTeamworkConfig(raw, source = '<inline>') {
   if (!isPlainObject(raw)) throw new TeamworkConfigError(`配置必须是 JSON 对象（${source}）`);
   const knownKeys = new Set([

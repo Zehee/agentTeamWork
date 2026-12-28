@@ -840,6 +840,9 @@ let machineId = null;
   const scope = path.join(repo2, 'agentTeamWork', machineId);
   fs.mkdirSync(repo2);
   git(repo2, ['init', '-b', 'master']);
+  fs.writeFileSync(path.join(repo2, 'README.md'), '# fresh\n');
+  git(repo2, ['add', '-A']);
+  git(repo2, ['commit', '-m', 'init']);
   const init = run('init.mjs', ['--yes', '--dir', repo2, '--coordinator', 'akira',
     '--executor', 'neko', '--remote-executor', 'remote-one', '--remote-host', 'OTHER-MACHINE',
     '--subagent', 'helper-a'], { cwd: repo2 });
@@ -853,8 +856,12 @@ let machineId = null;
   check('信箱骨架按机器域建', fs.existsSync(path.join(scope, 'task', 'archive'))
     && fs.existsSync(path.join(scope, 'report', 'archive')));
   check('委派目录骨架已建', fs.existsSync(path.join(repo2, 'delegations', 'archive')));
-  check('框架整体入仓', fs.existsSync(path.join(repo2, 'scripts', 'agentTeamWork', 'scripts', 'mailbox-watch.mjs'))
+  check('框架整体入仓（含驾驶舱与初始化手册）', fs.existsSync(path.join(repo2, 'scripts', 'agentTeamWork', 'scripts', 'mailbox-watch.mjs'))
+    && fs.existsSync(path.join(repo2, 'scripts', 'agentTeamWork', 'scripts', 'cockpit.mjs'))
+    && fs.existsSync(path.join(repo2, 'scripts', 'agentTeamWork', 'cockpit.cmd'))
+    && fs.existsSync(path.join(repo2, 'scripts', 'agentTeamWork', 'cockpit.sh'))
     && fs.existsSync(path.join(repo2, 'scripts', 'agentTeamWork', 'docs', 'protocol.md'))
+    && fs.existsSync(path.join(repo2, 'scripts', 'agentTeamWork', 'docs', 'agent-onboarding.md'))
     && fs.existsSync(path.join(repo2, 'scripts', 'agentTeamWork', 'templates', 'task-template.md')));
   const agentsMd = fs.readFileSync(path.join(repo2, 'AGENTS.md'), 'utf8');
   check('AGENTS.md 段落已注入（含真实花名）', agentsMd.includes('<!-- agentTeamWork:START -->')
@@ -867,8 +874,14 @@ let machineId = null;
   check('AGENTS.md 脚本命令路径真实存在', agentScriptRefs.length >= 5
     && agentScriptRefs.every((rel) => fs.existsSync(path.join(repo2, rel))), agentScriptRefs.join(', '));
   const nextStepRefs = [...new Set([...String(init.stdout).matchAll(/node (scripts\/[^ `）]+\.mjs)/g)].map((match) => match[1]))];
+  const initSummary = JSON.parse(init.stdout);
   check('init nextSteps 命令路径真实存在', nextStepRefs.length >= 2
-    && nextStepRefs.every((rel) => fs.existsSync(path.join(repo2, rel))), nextStepRefs.join(', '));
+    && nextStepRefs.every((rel) => fs.existsSync(path.join(repo2, rel)))
+    && initSummary.nextSteps[0].startsWith('提交落地（路径限定')
+    && Array.isArray(initSummary.commitCommands?.[0]?.argv)
+    && initSummary.commitCommands[0].argv.slice(0, 3).join(' ') === 'git add --'
+    && initSummary.commitCommands[1].argv.slice(0, 3).join(' ') === 'git commit -m'
+    && initSummary.commitCommands[1].argv.includes('--'), nextStepRefs.join(', '));
   const gi = fs.readFileSync(path.join(repo2, '.gitignore'), 'utf8');
   check('.gitignore 已登记', gi.includes('.teamwork-identity.json') && gi.includes('scripts/.run/'));
 
@@ -960,6 +973,9 @@ console.log('== init 空 host 回退本机名 ==');
   const repo5 = path.join(root, 'empty-host-repo');
   fs.mkdirSync(repo5);
   git(repo5, ['init', '-b', 'master']);
+  fs.writeFileSync(path.join(repo5, 'README.md'), '# empty host\n');
+  git(repo5, ['add', '-A']);
+  git(repo5, ['commit', '-m', 'init']);
   const initEmptyHost = run('init.mjs', ['--yes', '--dir', repo5, '--coordinator', 'boss', '--host', ''], { cwd: repo5 });
   const hostValue = initEmptyHost.status === 0
     ? JSON.parse(fs.readFileSync(path.join(repo5, 'teamwork.config.json'), 'utf8')).machines[0]?.host
@@ -1247,8 +1263,9 @@ console.log('== 轻量收信 fetchAndSync（bare 远端实测） ==');
     ...base,
     roadmap: { file: 'design/开发路线图.md', milestonesDir: 'design/milestones' },
   });
-  check('合法 roadmap 块被接受并规范化', valid.roadmap?.file === 'design/开发路线图.md'
-    && valid.roadmap?.milestonesDir === 'design/milestones');
+  check('合法 roadmap 块被接受并规范化（默认 designDir=design）', valid.roadmap?.file === 'design/开发路线图.md'
+    && valid.roadmap?.milestonesDir === 'design/milestones'
+    && valid.roadmap?.designDir === 'design');
   const rejected = (label, roadmap) => {
     let threw = false;
     try {
@@ -1815,7 +1832,7 @@ console.log('== 轻量收信 fetchAndSync（bare 远端实测） ==');
       && alt.parsed?.items?.find((entry) => entry.id === 'cart-item-a')?.execution === '实施中', alt.stdout + alt.stderr);
   }
 
-  // 8i) 设计文档外置：默认 designDir=../design（项目外平级 design 文件夹）
+  // 8i) 设计目录默认仓内化：默认 designDir=design（项目仓根下 design/，随项目 Git 同步）
   {
     const extRepo = path.join(root, 'ext-repo');
     fs.mkdirSync(extRepo);
@@ -1826,44 +1843,46 @@ console.log('== 轻量收信 fetchAndSync（bare 远端实测） ==');
     run('init.mjs', ['--yes', '--dir', extRepo, '--coordinator', 'boss', '--executor', 'neko'], { cwd: extRepo });
     const extCfgPath = path.join(extRepo, 'teamwork.config.json');
     const extCfg = JSON.parse(fs.readFileSync(extCfgPath, 'utf8'));
-    // 不配置 designDir = 默认 ../design（项目外平级布局）
+    // 不配置 designDir = 默认 design（项目仓根下 design/，随项目 Git 同步）
     extCfg.roadmap = { file: 'roadmap.md', milestonesDir: 'milestones' };
     fs.writeFileSync(extCfgPath, `${JSON.stringify(extCfg, null, 2)}\n`);
     const extInit = run('init.mjs', ['--yes', '--dir', extRepo, '--coordinator', 'boss'], { cwd: extRepo });
     let extInitJson = null;
     try { extInitJson = JSON.parse(extInit.stdout); } catch { /* noop */ }
-    const extDesignRoot = path.resolve(root, 'design');
-    check('默认 designDir：骨架落在项目外平级 design 文件夹', extInit.status === 0
+    const extDesignRoot = path.join(extRepo, 'design');
+    check('默认 designDir：骨架落在项目仓根内 design/ 且纳入提交路径提示', extInit.status === 0
       && fs.existsSync(path.join(extDesignRoot, 'roadmap.md'))
       && fs.existsSync(path.join(extDesignRoot, 'milestones'))
-      && !fs.existsSync(path.join(extRepo, 'design'))
-      && extInitJson?.roadmapScaffold?.designRoot === extDesignRoot, extInit.stderr);
+      && extInitJson?.roadmapScaffold?.designDir === 'design'
+      && extInitJson?.roadmapScaffold?.designRoot === extDesignRoot
+      && (extInitJson?.commitPaths ?? []).includes('design/roadmap.md')
+      && (extInitJson?.commitCommands?.[0]?.argv ?? []).includes('design/roadmap.md'), extInit.stderr);
     const extCheck = run('check-roadmap.mjs', ['--json'], { cwd: extRepo });
     let extCheckJson = null;
     try { extCheckJson = JSON.parse(extCheck.stdout); } catch { /* noop */ }
-    check('外置惰性路线图机检通过', extCheck.status === 0 && extCheckJson?.ok === true
-      && extCheckJson?.designDir === '../design', extCheck.stdout + extCheck.stderr);
+    check('默认仓内惰性路线图机检通过', extCheck.status === 0 && extCheckJson?.ok === true
+      && extCheckJson?.designDir === 'design', extCheck.stdout + extCheck.stderr);
     const extStatus = run('roadmap-status.mjs', ['--json'], { cwd: extRepo });
     let extStatusJson = null;
     try { extStatusJson = JSON.parse(extStatus.stdout); } catch { /* noop */ }
-    check('roadmap-status 读取外置路线图', extStatus.status === 0
+    check('roadmap-status 读取默认仓内路线图', extStatus.status === 0
       && Array.isArray(extStatusJson?.items) && extStatusJson?.enabled === true
-      && extStatusJson?.designDir === '../design', extStatus.stdout + extStatus.stderr);
-    // 采用路径：经 init 复制进仓的框架副本同样可用（外置设计目录）
+      && extStatusJson?.designDir === 'design', extStatus.stdout + extStatus.stderr);
+    // 采用路径：经 init 复制进仓的框架副本同样可用（默认仓内设计目录）
     const copiedTools = path.join(extRepo, 'scripts', 'agentTeamWork', 'scripts');
     const copiedCheck = spawnSync('node', [path.join(copiedTools, 'check-roadmap.mjs'), '--json'], {
       cwd: extRepo, encoding: 'utf8', windowsHide: true, env: BASE_ENV,
     });
     let copiedCheckJson = null;
     try { copiedCheckJson = JSON.parse(copiedCheck.stdout); } catch { /* noop */ }
-    check('仓内副本 check-roadmap 可用（外置设计目录）', copiedCheck.status === 0
+    check('仓内副本 check-roadmap 可用（默认仓内设计目录）', copiedCheck.status === 0
       && copiedCheckJson?.ok === true && copiedCheckJson?.itemCount === 0, copiedCheck.stdout + copiedCheck.stderr);
     const copiedStatus = spawnSync('node', [path.join(copiedTools, 'roadmap-status.mjs'), '--json'], {
       cwd: extRepo, encoding: 'utf8', windowsHide: true, env: BASE_ENV,
     });
     let copiedStatusJson = null;
     try { copiedStatusJson = JSON.parse(copiedStatus.stdout); } catch { /* noop */ }
-    check('仓内副本 roadmap-status 可用（外置设计目录）', copiedStatus.status === 0
+    check('仓内副本 roadmap-status 可用（默认仓内设计目录）', copiedStatus.status === 0
       && Array.isArray(copiedStatusJson?.items), copiedStatus.stdout + copiedStatus.stderr);
   }
 
