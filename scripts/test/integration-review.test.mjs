@@ -910,7 +910,7 @@ test('文档与配置：短 Runbook 契约与 README/CI 自洽（inspect/plan/ap
   const workflow = fs.readFileSync(path.join(repoRoot, '.github', 'workflows', 'test.yml'), 'utf8');
   for (const required of [
     'pull_request:', 'branches: [main]', 'fail-fast: false',
-    'ubuntu-latest', 'windows-latest', 'macos-14', "'18'", "'24'",
+    'ubuntu-latest', 'windows-latest', 'macos-13', "'18'", "'24'",
     'timeout-minutes: 30', 'GIT_TERMINAL_PROMPT', 'contents: read',
     'node scripts/test/smoke.mjs',
     'node --test scripts/test/lifecycle.test.mjs',

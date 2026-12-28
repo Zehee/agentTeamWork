@@ -362,7 +362,7 @@ node --test scripts/test/integration-review.test.mjs   # 56 例集成审查回�
 
 临时仓真跑（不是 mock），含故障注入：破坏身份、删锁文件、伪造轮次、同名工作树等，
 预期全部被显式拒绝。CI（`.github/workflows/test.yml`）在 `pull_request` 与 `push main` 上以
-`ubuntu-latest / windows-latest / macos-14` × Node `18 / 24` 矩阵依次运行上述四套件
+`ubuntu-latest / windows-latest / macos-13` × Node `18 / 24` 矩阵依次运行上述四套件
 （无需 `npm install`，`GIT_TERMINAL_PROMPT=0`，单个 job 超时 30 分钟）。
 
 <a id="docs"></a>
