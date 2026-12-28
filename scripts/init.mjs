@@ -188,8 +188,16 @@ function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+function stripWindowsExtendedPathPrefix(value) {
+  const text = String(value ?? '');
+  if (process.platform !== 'win32') return text;
+  if (/^\\\\\?\\UNC\\/i.test(text)) return `\\\\${text.slice(8)}`;
+  if (/^\\\\\?\\/i.test(text)) return text.slice(4);
+  return text;
+}
+
 function resolvePathKey(value) {
-  const resolved = path.resolve(value);
+  const resolved = path.resolve(stripWindowsExtendedPathPrefix(String(value ?? '')));
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
@@ -276,7 +284,7 @@ function isWithin(parent, child) {
 
 /** 对不存在的末段向上找最近已存在祖先解析 realpath（含 junction/符号链接），再拼回末段。 */
 function realPathWithTail(targetPath) {
-  let cur = path.resolve(targetPath);
+  let cur = path.resolve(stripWindowsExtendedPathPrefix(String(targetPath ?? '')));
   const tail = [];
   while (!fs.existsSync(cur)) {
     const parent = path.dirname(cur);
@@ -285,7 +293,10 @@ function realPathWithTail(targetPath) {
     cur = parent;
   }
   let base = cur;
-  try { base = fs.realpathSync(cur); } catch { /* 解析失败退回字面路径 */ }
+  try {
+    const real = fs.realpathSync.native ?? fs.realpathSync;
+    base = stripWindowsExtendedPathPrefix(real(cur));
+  } catch { /* 解析失败退回字面路径 */ }
   return path.resolve(base, ...tail);
 }
 

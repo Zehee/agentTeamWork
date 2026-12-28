@@ -3638,6 +3638,27 @@ test('init 路径别名自复制：经 /var↔/private/var、junction/symlink �
       `路径别名自复制不得改写文件内容：${rel}`);
   }
 
+  if (process.platform === 'win32') {
+    const ps = spawnSync('powershell', [
+      '-NoProfile', '-Command',
+      `(New-Object -ComObject Scripting.FileSystemObject).GetFolder(${JSON.stringify(installedRoot)}).ShortPath`,
+    ], { encoding: 'utf8', windowsHide: true, timeout: 30_000 });
+    const shortFw = ps.status === 0 ? ps.stdout.trim() : '';
+    if (shortFw && path.resolve(shortFw).toLowerCase() !== path.resolve(installedRoot).toLowerCase()) {
+      const shortInit = spawnSync(process.execPath, [
+        path.join(shortFw, 'scripts', 'init.mjs'),
+        '--yes', '--dir', repo, '--coordinator', 'boss',
+      ], { cwd: repo, env: baseEnv(), encoding: 'utf8', windowsHide: true, timeout: 60_000 });
+      assert.equal(shortInit.status, 0, shortInit.stdout + shortInit.stderr);
+      assert.match(shortInit.stdout, /跳过自复制/, `Windows 8.3 短名别名应跳过自复制：${shortInit.stdout}`);
+      assert.deepEqual(parseJson(shortInit).scriptsCopied.files, ['（仓内副本运行，跳过自复制）']);
+      for (const rel of trackedFiles) {
+        assert.equal(fs.readFileSync(path.join(installedRoot, rel), 'utf8'), beforeContents[rel],
+          `Windows 8.3 短名调用不得改写文件内容：${rel}`);
+      }
+    }
+  }
+
   const aliasPlan = spawnSync(process.execPath, [
     '--preserve-symlinks-main', aliasInitPath,
     '--plan', '--dir', repo, '--coordinator', 'boss',

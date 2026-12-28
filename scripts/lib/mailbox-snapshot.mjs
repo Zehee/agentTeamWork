@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
@@ -17,6 +18,54 @@ import {
   taskVersionLabel,
   validateNoticeSet,
 } from './task-protocol.mjs';
+
+function stripWindowsExtendedPathPrefix(value) {
+  const text = String(value ?? '');
+  if (process.platform !== 'win32') return text;
+  if (/^\\\\\?\\UNC\\/i.test(text)) return `\\\\${text.slice(8)}`;
+  if (/^\\\\\?\\/i.test(text)) return text.slice(4);
+  return text;
+}
+
+/** 信箱根真实路径规范化（/var↔/private/var、junction/symlink、8.3 短名、Windows 大小写归一）。 */
+export function canonicalMailboxScopeRoot(value) {
+  let resolved = path.resolve(stripWindowsExtendedPathPrefix(String(value ?? '')));
+  try {
+    const native = fsSync.realpathSync.native ?? fsSync.realpathSync;
+    resolved = stripWindowsExtendedPathPrefix(native(resolved));
+  } catch { /* 路径不存在时回退字面 resolve */ }
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+export function mailboxScopeKey({ mode, agent, machine, mailboxRoot }) {
+  const machineId = typeof machine === 'string' ? machine : (machine?.id ?? null);
+  return JSON.stringify({
+    mode,
+    agent,
+    machine: machineId,
+    mailboxRoot: canonicalMailboxScopeRoot(mailboxRoot),
+  });
+}
+
+/** 兼容旧 state.scope 中的字面路径：比较前对新旧 scope 的 mailboxRoot 都做真实路径规范化。 */
+export function sameMailboxScope(existingScope, expectedScope) {
+  if (existingScope === expectedScope) return true;
+  let left;
+  let right;
+  try {
+    left = JSON.parse(existingScope);
+    right = JSON.parse(expectedScope);
+  } catch {
+    return false;
+  }
+  if (!left || !right || typeof left !== 'object' || typeof right !== 'object') return false;
+  return left.mode === right.mode
+    && left.agent === right.agent
+    && (left.machine ?? null) === (right.machine ?? null)
+    && typeof left.mailboxRoot === 'string'
+    && typeof right.mailboxRoot === 'string'
+    && canonicalMailboxScopeRoot(left.mailboxRoot) === canonicalMailboxScopeRoot(right.mailboxRoot);
+}
 
 const DEFAULT_ACK_RETRY_MS = 60_000;
 const NOTIFICATION_HISTORY_LIMIT = 100;
@@ -987,7 +1036,7 @@ export function createDelivery({
       failure.code = 'WATCH_STATE_CORRUPT';
       throw failure;
     }
-    if (latest.scope && latest.scope !== scan.scope) {
+    if (latest.scope && !sameMailboxScope(latest.scope, scan.scope)) {
       const failure = new Error(`确认时信箱 scope 已变化：${scan.statePath}`);
       failure.code = 'WATCH_STATE_SCOPE_CONFLICT';
       throw failure;

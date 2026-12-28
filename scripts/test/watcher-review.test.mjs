@@ -10,7 +10,7 @@ import {
   HANDOVER_TIMEOUT_MS, decideHandoverStart, decideWaitRuntime, ensureNextHint, ensureReport,
   formatMailboxEvent, readHandoverState, scanMailboxOnce, writeHandoverFailed, writeHandoverMarker,
 } from '../mailbox-watch.mjs';
-import { readDeliveryState, writeAcknowledgement } from '../lib/mailbox-snapshot.mjs';
+import { canonicalMailboxScopeRoot, readDeliveryState, writeAcknowledgement } from '../lib/mailbox-snapshot.mjs';
 
 const scriptsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const watchScript = path.join(scriptsDir, 'mailbox-watch.mjs');
@@ -1127,12 +1127,24 @@ test('有未确认 pending 时 ensure 的 next 给出具体批次序号，ack �
 
   const acked = run(['ack', '--notification', pending.id]);
   assert.equal(acked.status, 0, acked.stderr);
-  const again = run(['ensure', '--no-auto-rearm']);
-  assert.equal(again.status, 0, again.stderr);
-  const json2 = JSON.parse(again.stdout);
-  assert.equal(json2.pendingNotificationId, null);
-  assert.equal(json2.pendingSequence, null, '无 pending 时 pendingSequence 应为 null');
-  assert.ok(json2.next.includes('你最后已处理的序号'), json2.next);
+  const deadline = Date.now() + 10_000;
+  let json2 = null;
+  let lastDiagnostic = '';
+  while (Date.now() < deadline) {
+    const again = run(['ensure', '--no-auto-rearm']);
+    lastDiagnostic = JSON.stringify({ status: again.status, stdout: again.stdout, stderr: again.stderr });
+    assert.equal(again.status, 0, `ensure 轮询失败：${lastDiagnostic}`);
+    const parsed = JSON.parse(again.stdout);
+    if (parsed.pendingNotificationId === null) {
+      json2 = parsed;
+      break;
+    }
+    await new Promise((resolve) => { setTimeout(resolve, 100); });
+  }
+  assert.ok(json2, `ack 后 pending 未在超时内被 worker 消费清空：${lastDiagnostic}`);
+  assert.equal(json2.pendingNotificationId, null, `pending 应已清空：${lastDiagnostic}`);
+  assert.equal(json2.pendingSequence, null, `无 pending 时 pendingSequence 应为 null：${lastDiagnostic}`);
+  assert.ok(json2.next.includes('你最后已处理的序号'), `next 应恢复最后已处理序号：${lastDiagnostic}`);
   await stopAndWait(run);
 });
 
@@ -2061,5 +2073,57 @@ test('超时锚点与标记同构守卫：HANDOVER_TIMEOUT_MS = HANDOVER_FRESH_M
     const body = src.slice(start, end);
     assert.ok(body.includes('Math.min(marker.at + timeoutMs, now + timeoutMs)'),
       `${fn} 的 deadline 必须以 marker.at 为锚并按「从现在起最多一个新鲜期」封顶`);
+  }
+});
+
+test('信箱路径别名（/var↔/private/var、junction/symlink）：兼容旧字面 scope、写回规范 scope，异目录/身份仍报冲突', async (t) => {
+  const { root, scan } = libraryFixture(t);
+  const statePath = path.join(root, 'state', 'task-neko.json');
+  fs.writeFileSync(path.join(root, 'task', 'task-one-boss@neko.md'), 'v0');
+  const first = await scan();
+  assert.ok(first, '首个任务应产生 delivery');
+  await first.confirm({ requireAck: true });
+
+  const alias = path.join(path.dirname(root), `${path.basename(root)}-alias`);
+  fs.symlinkSync(root, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  t.after(() => {
+    try {
+      if (process.platform === 'win32') fs.rmdirSync(alias);
+      else fs.unlinkSync(alias);
+    } catch { /* 已清理 */ }
+  });
+
+  const baseState = fs.readFileSync(statePath, 'utf8');
+  const legacyScope = JSON.parse(JSON.parse(baseState).scope);
+  legacyScope.mailboxRoot = path.resolve(alias);
+  fs.writeFileSync(statePath, JSON.stringify({ ...JSON.parse(baseState), scope: JSON.stringify(legacyScope) }));
+
+  fs.writeFileSync(path.join(root, 'task', 'task-two-boss@neko.md'), 'v1');
+  const viaAlias = await scan({ mailboxRoot: alias });
+  assert.ok(viaAlias, '旧字面 scope 经路径别名扫描应被兼容');
+  await viaAlias.confirm({ requireAck: true });
+  const canonicalState = await readDeliveryState(statePath);
+  assert.equal(JSON.parse(canonicalState.scope).mailboxRoot, canonicalMailboxScopeRoot(root),
+    'confirm 后应写回规范化真实路径 scope');
+
+  const otherDir = path.join(path.dirname(root), `${path.basename(root)}-other`);
+  fs.mkdirSync(otherDir, { recursive: true });
+  t.after(() => fs.rmSync(otherDir, { recursive: true, force: true }));
+  await assert.rejects(
+    () => scan({ mailboxRoot: otherDir }),
+    (error) => error.code === 'WATCH_STATE_SCOPE_CONFLICT',
+  );
+
+  for (const [field, value] of [['mode', 'report'], ['agent', 'boss'], ['machine', 'another-machine']]) {
+    const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    const scope = JSON.parse(state.scope);
+    scope.mailboxRoot = path.resolve(alias);
+    scope[field] = value;
+    fs.writeFileSync(statePath, JSON.stringify({ ...state, scope: JSON.stringify(scope) }));
+    await assert.rejects(
+      () => scan({ mailboxRoot: alias }),
+      (error) => error.code === 'WATCH_STATE_SCOPE_CONFLICT',
+      `scope.${field} 变化应报冲突`,
+    );
   }
 });

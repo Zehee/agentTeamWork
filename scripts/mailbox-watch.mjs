@@ -63,10 +63,12 @@ import {
   finalizeAcknowledgement,
   hasAcknowledgement,
   historicalAcknowledgement,
+  mailboxScopeKey,
   readDeliveryState,
   readNotificationAfter,
   reconcileNotifications,
   removeNotificationsOf,
+  sameMailboxScope,
   writeAcknowledgement,
   writeDeliveryState,
 } from './lib/mailbox-snapshot.mjs';
@@ -186,16 +188,14 @@ export async function scanMailboxOnce({
 }) {
   const scopeMachine = machine === undefined ? machineForHost(config) : machine;
   const statePath = statePathFor(stateDir, mode, agent);
-  const scope = JSON.stringify({
-    mode, agent, machine: scopeMachine?.id ?? null, mailboxRoot: path.resolve(mailboxRoot),
-  });
+  const scope = mailboxScopeKey({ mode, agent, machine: scopeMachine, mailboxRoot });
   let state;
   try {
     state = await readDeliveryState(statePath);
   } catch (error) {
     fail('WATCH_STATE_CORRUPT', `${statePath}: ${error.message}`);
   }
-  if (state.scope && state.scope !== scope) {
+  if (state.scope && !sameMailboxScope(state.scope, scope)) {
     fail('WATCH_STATE_SCOPE_CONFLICT', `${statePath}: 状态属于另一信箱或身份；请显式备份后重建快照`);
   }
   let scan;

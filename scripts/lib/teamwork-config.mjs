@@ -59,7 +59,7 @@ export function hostKey(value) {
   return process.platform === 'win32' ? text.toLowerCase() : text;
 }
 
-/** CLI 入口判定按真实路径等价比较：兼容 /var↔/private/var、junction、symlink 路径别名。 */
+/** CLI 入口判定按真实路径等价比较：兼容 /var↔/private/var、junction、symlink、8.3 短名与 \\?\ 前缀。 */
 export function isMainModule(metaUrl = import.meta.url, argv1 = process.argv[1]) {
   if (!argv1) return false;
   let modulePath;
@@ -68,10 +68,18 @@ export function isMainModule(metaUrl = import.meta.url, argv1 = process.argv[1])
   } catch {
     return false;
   }
+  const stripExtended = (value) => {
+    const text = String(value ?? '');
+    if (process.platform !== 'win32') return text;
+    if (/^\\\\\?\\UNC\\/i.test(text)) return `\\\\${text.slice(8)}`;
+    if (/^\\\\\?\\/i.test(text)) return text.slice(4);
+    return text;
+  };
   const real = (value) => {
-    let resolved = path.resolve(value);
+    let resolved = path.resolve(stripExtended(value));
     try {
-      resolved = fs.realpathSync.native ? fs.realpathSync.native(resolved) : fs.realpathSync(resolved);
+      const native = fs.realpathSync.native ?? fs.realpathSync;
+      resolved = stripExtended(native(resolved));
     } catch { /* 路径不存在时回退字面 resolve */ }
     return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
   };
