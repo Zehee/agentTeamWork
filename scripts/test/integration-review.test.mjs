@@ -3593,3 +3593,89 @@ test('init shared dirty：tracked AGENTS 生成段可随配置演进（含已暂
   assert.equal(restoredPlan.status, 0, restoredPlan.stdout + restoredPlan.stderr);
   assert.deepEqual(parseJson(restoredPlan).blockers, []);
 });
+
+test('init 路径别名自复制：经 /var↔/private/var、junction/symlink 调用仓内 init 仍跳过自复制且后续工具与 watcher 可用', (t) => {
+  const root = tempDir(t, 'atw-alias-selfcopy-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  fs.writeFileSync(path.join(repo, 'README.md'), '# alias self-copy\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  const initAnswers = path.join(root, 'init-answers.json');
+  writeJson(initAnswers, {
+    coordinator: 'boss',
+    executors: ['neko'],
+    roadmap: { mode: 'enable', designDir: 'design', file: 'roadmap.md', milestonesDir: 'milestones' },
+    commitAuthorized: false,
+  });
+  const init = runCli('init.mjs', ['--yes', '--answers', initAnswers, '--dir', repo], { cwd: repo });
+  assert.equal(init.status, 0, init.stdout + init.stderr);
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'framework']);
+
+  const installedRoot = path.join(repo, 'scripts', 'agentTeamWork');
+  const aliasFw = path.join(root, 'alias-fw');
+  assert.ok(makeDirLink(installedRoot, aliasFw), '应支持框架副本目录的 junction/symlink 别名');
+  const trackedFiles = [
+    'scripts/init.mjs',
+    'scripts/doctor.mjs',
+    'scripts/lib/teamwork-config.mjs',
+    '.agentTeamWork-version',
+  ];
+  const beforeContents = Object.fromEntries(trackedFiles.map((rel) => [
+    rel, fs.readFileSync(path.join(installedRoot, rel), 'utf8'),
+  ]));
+  const aliasInitPath = path.join(aliasFw, 'scripts', 'init.mjs');
+  const selfCopy = spawnSync(process.execPath, [
+    '--preserve-symlinks-main', aliasInitPath,
+    '--yes', '--dir', repo, '--coordinator', 'boss',
+  ], { cwd: repo, env: baseEnv(), encoding: 'utf8', windowsHide: true, timeout: 60_000 });
+  assert.equal(selfCopy.status, 0, selfCopy.stdout + selfCopy.stderr);
+  assert.match(selfCopy.stdout, /跳过自复制/);
+  const selfCopyJson = parseJson(selfCopy);
+  assert.deepEqual(selfCopyJson.scriptsCopied.files, ['（仓内副本运行，跳过自复制）']);
+  for (const rel of trackedFiles) {
+    assert.equal(fs.readFileSync(path.join(installedRoot, rel), 'utf8'), beforeContents[rel],
+      `路径别名自复制不得改写文件内容：${rel}`);
+  }
+
+  const aliasPlan = spawnSync(process.execPath, [
+    '--preserve-symlinks-main', aliasInitPath,
+    '--plan', '--dir', repo, '--coordinator', 'boss',
+  ], { cwd: repo, env: baseEnv(), encoding: 'utf8', windowsHide: true, timeout: 60_000 });
+  assert.equal(aliasPlan.status, 0, aliasPlan.stdout + aliasPlan.stderr);
+  const aliasPlanJson = parseJson(aliasPlan);
+  assert.equal(aliasPlanJson.actions.framework.mode, 'skip-self');
+  assert.deepEqual(aliasPlanJson.actions.framework.entries, []);
+  assert.deepEqual(aliasPlanJson.blockers, []);
+
+  const copiedCheck = spawnSync(process.execPath, [
+    path.join(aliasFw, 'scripts', 'check-roadmap.mjs'), '--json',
+  ], { cwd: repo, env: baseEnv(), encoding: 'utf8', windowsHide: true, timeout: 60_000 });
+  const copiedCheckJson = parseJson(copiedCheck);
+  assert.equal(copiedCheck.status, 0, copiedCheck.stdout + copiedCheck.stderr);
+  assert.equal(copiedCheckJson?.ok, true);
+  assert.equal(copiedCheckJson?.designDir, 'design');
+  const copiedStatus = spawnSync(process.execPath, [
+    path.join(aliasFw, 'scripts', 'roadmap-status.mjs'), '--json',
+  ], { cwd: repo, env: baseEnv(), encoding: 'utf8', windowsHide: true, timeout: 60_000 });
+  const copiedStatusJson = parseJson(copiedStatus);
+  assert.equal(copiedStatus.status, 0, copiedStatus.stdout + copiedStatus.stderr);
+  assert.equal(copiedStatusJson?.enabled, true);
+  assert.equal(copiedStatusJson?.designDir, 'design');
+  assert.deepEqual(copiedStatusJson?.items, []);
+
+  const wt = path.resolve(repo, '..', `${path.basename(repo)}-neko`);
+  git(repo, ['worktree', 'add', '--detach', wt, 'HEAD']);
+  const ident = spawnSync(process.execPath, [
+    path.join(aliasFw, 'scripts', 'identity.mjs'), 'init', '--agent', 'neko',
+  ], { cwd: wt, env: baseEnv(), encoding: 'utf8', windowsHide: true, timeout: 60_000 });
+  assert.equal(ident.status, 0, ident.stdout + ident.stderr);
+  const machineId = JSON.parse(fs.readFileSync(path.join(repo, 'teamwork.config.json'), 'utf8')).machines[0].id;
+  const taskFile = path.join(repo, 'agentTeamWork', machineId, 'task', 'task-alias-boss@neko.md');
+  fs.writeFileSync(taskFile, '# 别名路径任务\n');
+  const watch = spawnSync(process.execPath, [
+    path.join(aliasFw, 'scripts', 'mailbox-watch.mjs'), '--interval-ms', '100',
+  ], { cwd: wt, env: baseEnv(), encoding: 'utf8', windowsHide: true, timeout: 30_000 });
+  assert.equal(watch.status, 0, JSON.stringify({ stdout: watch.stdout, stderr: watch.stderr }));
+  assert.match(watch.stdout, /taskname=alias/);
+});

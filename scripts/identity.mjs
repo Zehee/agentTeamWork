@@ -22,6 +22,7 @@ import {
   coordinatorHostViolation,
   coordinatorOf,
   currentHost,
+  isMainModule,
   loadTeamworkConfig,
   machineForHost,
   readLocalIdentity,
@@ -175,7 +176,7 @@ async function main() {
   throw new Error('用法：identity.mjs init --agent <花名> | whoami [--config <path>]');
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta.url)) {
   main().then(
     (code) => { process.exitCode = code; },
     (error) => {

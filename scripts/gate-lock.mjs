@@ -55,7 +55,7 @@ import { fileURLToPath } from 'node:url';
 const ciDir = path.dirname(fileURLToPath(import.meta.url));
 const scriptRepoRoot = path.resolve(ciDir, '..');
 
-import { loadTeamworkConfig } from './lib/teamwork-config.mjs';
+import { isMainModule, loadTeamworkConfig } from './lib/teamwork-config.mjs';
 
 export const LOCK_PATH_ENV = 'TEAMWORK_GATE_LOCK_PATH';
 export const LOCK_TOKEN_ENV = 'TEAMWORK_GATE_LOCK_TOKEN';
@@ -1141,7 +1141,7 @@ async function main() {
   throw new Error(`未知子命令：${cmd}（run -- <command...> | acquire <owner> | release --token=<t> | status）`);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta.url)) {
   main().then(
     (code) => { process.exitCode = code ?? 0; },
     (err) => {

@@ -51,6 +51,7 @@ import {
   allAgentsOf,
   hostKey,
   isFederated,
+  isMainModule,
   machinesOf,
   mailboxScopeDir,
   stripBom,
@@ -293,6 +294,16 @@ function isInsidePath(parentDir, childPath) {
   return rel === '' || (rel.split(path.sep)[0] !== '..' && !path.isAbsolute(rel));
 }
 
+/** 源/目标经真实路径解析后是否同为本仓受管框架目录（覆盖 /var↔/private/var、junction、symlink 别名）。 */
+function isInRepositoryFrameworkSelfCopy(sourceRoot, targetRoot, repoRoot) {
+  const realSource = realPathWithTail(sourceRoot);
+  const realTarget = realPathWithTail(targetRoot);
+  if (copyPathKey(realSource) !== copyPathKey(realTarget)) return false;
+  const realRepo = realPathWithTail(repoRoot);
+  const expectedRealTarget = path.join(realRepo, 'scripts', 'agentTeamWork');
+  return copyPathKey(realTarget) === copyPathKey(expectedRealTarget);
+}
+
 function hasControlChars(value) {
   return /[\u0000-\u001f\u007f]/.test(String(value ?? ''));
 }
@@ -343,12 +354,15 @@ function excludedCopyFile(name) {
 function preflightCopyTarget(destDir, repoRoot = null) {
   const sourceRoot = path.resolve(frameworkRoot);
   const targetRoot = path.resolve(destDir);
-  if (copyPathKey(sourceRoot) === copyPathKey(targetRoot)) return;
   const root = path.resolve(repoRoot ?? path.resolve(targetRoot, '..', '..'));
   const realSource = realPathWithTail(sourceRoot);
   const realTarget = realPathWithTail(targetRoot);
   const realRepo = realPathWithTail(root);
   const expectedRealTarget = path.join(realRepo, 'scripts', 'agentTeamWork');
+  if (copyPathKey(realSource) === copyPathKey(realTarget)
+      && copyPathKey(realTarget) === copyPathKey(expectedRealTarget)) {
+    return;
+  }
   if (!isInsidePath(realRepo, realTarget)) {
     fail('INIT_COPY_CONTAINMENT',
       `真实复制目标 ${realTarget}（${targetRoot}）不在真实仓库 ${realRepo} 内——疑似 junction/符号链接逃逸，已拒绝`);
@@ -509,7 +523,9 @@ function preflightRoadmapMigration(roadmap, repoRoot, scriptRel) {
 function copyFramework(destDir, repoRoot = null) {
   const sourceRoot = path.resolve(frameworkRoot);
   const targetRoot = path.resolve(destDir);
-  if (copyPathKey(sourceRoot) === copyPathKey(targetRoot)) {
+  const root = path.resolve(repoRoot ?? path.resolve(targetRoot, '..', '..'));
+  if (isInRepositoryFrameworkSelfCopy(sourceRoot, targetRoot, root)
+      || copyPathKey(sourceRoot) === copyPathKey(targetRoot)) {
     return ['（仓内副本运行，跳过自复制）'];
   }
   preflightCopyTarget(destDir, repoRoot);
@@ -2669,7 +2685,8 @@ function buildPlanInternal(base, answers, options = {}) {
 
   const scopePosix = toPosix(scopeRel);
   const frameworkTarget = path.join(repoRoot, scriptRel);
-  const frameworkMode = copyPathKey(frameworkTarget) === copyPathKey(frameworkRoot) ? 'skip-self' : 'copy';
+  const frameworkMode = isInRepositoryFrameworkSelfCopy(frameworkRoot, frameworkTarget, repoRoot)
+    || copyPathKey(frameworkTarget) === copyPathKey(frameworkRoot) ? 'skip-self' : 'copy';
   const mailboxRoot = path.join(repoRoot, scopeRel);
   const mailboxDirs = ['task', 'task/archive', 'report', 'report/archive']
     .map((rel) => `${scopePosix}/${rel}`);
@@ -3165,7 +3182,7 @@ async function main() {
   return output.selfCheck.configLoaded && output.selfCheck.chainStatusExit === 0 ? 0 : 1;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta.url)) {
   main().then(
     (code) => { process.exitCode = code; },
     (error) => {

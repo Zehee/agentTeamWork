@@ -2049,7 +2049,7 @@ test('阶段 2 边界守卫：决策路径消费 state、四个警告码就位�
 
 test('超时锚点与标记同构守卫：HANDOVER_TIMEOUT_MS = HANDOVER_FRESH_MS = 5000，deadline 以标记 at 为锚', () => {
   assert.equal(HANDOVER_TIMEOUT_MS, 5000, '阶段 1/2 超时必须等于新鲜期（阶段 3 才放宽）');
-  const src = fs.readFileSync(watchScript, 'utf8');
+  const src = fs.readFileSync(watchScript, 'utf8').replace(/\r\n/g, '\n');
   assert.ok(src.includes('const HANDOVER_FRESH_MS = 5000;'), '新鲜期常量');
   assert.ok(src.includes('export const HANDOVER_TIMEOUT_MS = HANDOVER_FRESH_MS;'), '超时必须与新鲜期同源');
 

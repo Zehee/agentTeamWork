@@ -49,6 +49,7 @@ import {
   coordinatorOf,
   currentHost,
   loadTeamworkConfig,
+  isMainModule,
   machineForHost,
   mailboxScopeDir,
   readLocalIdentity,
@@ -1602,7 +1603,7 @@ async function main() {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta.url)) {
   main().then(
     (code) => { process.exitCode = code; },
     (error) => {

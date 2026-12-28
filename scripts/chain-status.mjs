@@ -33,6 +33,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   coordinatorOf,
+  isMainModule,
   loadTeamworkConfig,
   machineForHost,
 } from './lib/teamwork-config.mjs';
@@ -373,7 +374,7 @@ async function main() {
   return hasError ? 1 : 0;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta.url)) {
   main().then(
     (code) => { process.exitCode = code; },
     (error) => {

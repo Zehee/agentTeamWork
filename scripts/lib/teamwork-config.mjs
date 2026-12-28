@@ -42,6 +42,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export const CONFIG_ENV = 'TEAMWORK_CONFIG';
 export const AGENT_ENV = 'TEAMWORK_AGENT';
@@ -56,6 +57,25 @@ export const ROLES = Object.freeze(['coordinator', 'executor', 'subagent']);
 export function hostKey(value) {
   const text = String(value ?? '');
   return process.platform === 'win32' ? text.toLowerCase() : text;
+}
+
+/** CLI 入口判定按真实路径等价比较：兼容 /var↔/private/var、junction、symlink 路径别名。 */
+export function isMainModule(metaUrl = import.meta.url, argv1 = process.argv[1]) {
+  if (!argv1) return false;
+  let modulePath;
+  try {
+    modulePath = fileURLToPath(metaUrl);
+  } catch {
+    return false;
+  }
+  const real = (value) => {
+    let resolved = path.resolve(value);
+    try {
+      resolved = fs.realpathSync.native ? fs.realpathSync.native(resolved) : fs.realpathSync(resolved);
+    } catch { /* 路径不存在时回退字面 resolve */ }
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  return real(modulePath) === real(argv1);
 }
 
 export const DEFAULT_CONFIG = Object.freeze({

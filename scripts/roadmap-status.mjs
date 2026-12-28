@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { collectChains } from './chain-status.mjs';
 import { resolveMailboxScopes } from './lib/mailbox-scopes.mjs';
 import { aggregateRoadmap, parseRoadmap, resolveRoadmapPaths } from './lib/roadmap.mjs';
-import { loadTeamworkConfig, machineForHost, stripBom } from './lib/teamwork-config.mjs';
+import { isMainModule, loadTeamworkConfig, machineForHost, stripBom } from './lib/teamwork-config.mjs';
 
 function fail(code, message) {
   const error = new Error(message);
@@ -154,7 +154,7 @@ async function main() {
   return failed ? 1 : 0;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta.url)) {
   main().then(
     (code) => { process.exitCode = code; },
     (error) => {

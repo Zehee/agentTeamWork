@@ -42,6 +42,7 @@ import {
   coordinatorOf,
   currentHost,
   hostKey,
+  isMainModule,
   loadTeamworkConfig,
   machineForHost,
   mailboxScopeDir,
@@ -585,7 +586,7 @@ async function main() {
   throw new Error('用法：worktree-sync.mjs status | sync <执行者|--all-idle> --to <提交SHA> [--config <path>]');
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta.url)) {
   main().then(
     (code) => { process.exitCode = code; },
     (error) => { console.error(`[worktree-sync] ${error.message ?? error}`); process.exitCode = 1; },

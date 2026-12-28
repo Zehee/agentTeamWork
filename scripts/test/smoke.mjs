@@ -17,6 +17,17 @@ import { validateTeamworkConfig } from '../lib/teamwork-config.mjs';
 const scriptsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const HERE = os.hostname();
 
+function samePath(left, right) {
+  const normalize = (value) => {
+    let resolved = path.resolve(value);
+    try {
+      resolved = fs.realpathSync.native ? fs.realpathSync.native(resolved) : fs.realpathSync(resolved);
+    } catch { /* 路径不存在时回退字面 resolve */ }
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  return normalize(left) === normalize(right);
+}
+
 // 环境隔离：TEAMWORK_* 是进程级注入缝，绝不能从宿主开发环境泄漏进测试子进程
 //（否则 --config/--agent/host 会被外部设置劫持，冒烟在开发机上不可复现，R9 P2）。
 const BASE_ENV = { ...process.env, TEAMWORK_WATCH_NO_REARM: '1' };
@@ -464,6 +475,7 @@ console.log('== gate-lock ==');
   const remoteHandle = await acquireGateLock('remote-library', { lockPath, allowRemoteRelease: true });
   fs.rmSync(lockPath, { force: true });
   const orphanRelease = await releaseRemoteGateLock(lockPath, remoteHandle.token);
+  await remoteHandle.releasePromise;
   check('库层默认处理器可远程释放孤儿通道', orphanRelease.released === true
     && orphanRelease.reason === 'remote-orphan-release' && remoteHandle.state === 'released',
   JSON.stringify(orphanRelease));
@@ -624,7 +636,7 @@ console.log('== gate-lock 修复回归（R5 P2） ==');
     const name = sample.split(/[\\/]/).pop();
     const pid36 = process.pid.toString(36);
     check('P2-4 通道名长度 ≤40 且保留 pid 与代标识',
-      name.length <= 40 && name.includes(pid36) && /-[0-9a-f]{6}$/.test(name),
+      name.length <= 40 && name.includes(pid36) && /-[0-9a-f]{6}(?:\.sock)?$/.test(name),
       `len=${name.length} name=${name}`);
     const unixPathLen = os.tmpdir().length + 1 + name.length + (process.platform === 'win32' ? 0 : 5);
     check('P2-4 unix 通道路径长度留有余量（≤103）', unixPathLen <= 103, `len=${unixPathLen}`);
@@ -929,8 +941,16 @@ let machineId = null;
   // 仓内副本重跑 init 不崩溃（跳过自复制，P2-1）
   const selfCopy = spawnSync('node', [path.join(repo2, 'scripts', 'agentTeamWork', 'scripts', 'init.mjs'),
     '--yes', '--dir', repo2, '--coordinator', 'akira'], { cwd: repo2, encoding: 'utf8', windowsHide: true, env: BASE_ENV });
+  let selfCopyJson = null;
+  try { selfCopyJson = JSON.parse(selfCopy.stdout); } catch { /* noop */ }
   check('仓内副本重跑不崩（跳过自复制）', selfCopy.status === 0
-    && selfCopy.stdout.includes('跳过自复制'), selfCopy.stdout + selfCopy.stderr);
+    && selfCopy.stdout.includes('跳过自复制'),
+  JSON.stringify({
+    status: selfCopy.status,
+    scriptsCopied: selfCopyJson?.scriptsCopied,
+    stdout: selfCopy.stdout,
+    stderr: selfCopy.stderr,
+  }));
 
   // 仓内脚本可用：chain-status 空信箱绿；执行者身份文件 + 监控收事件
   const cs = spawnSync('node', [path.join(repo2, 'scripts', 'agentTeamWork', 'scripts', 'chain-status.mjs')], {
@@ -953,7 +973,17 @@ let machineId = null;
   const watch = spawnSync('node', [path.join(neko2, 'scripts', 'agentTeamWork', 'scripts', 'mailbox-watch.mjs'), '--interval-ms', '100'], {
     cwd: neko2, encoding: 'utf8', windowsHide: true, timeout: 30_000, env: BASE_ENV,
   });
-  check('执行者经仓内监控收到任务', watch.status === 0 && watch.stdout.includes('taskname=hello'), watch.stdout + watch.stderr);
+  check('执行者经仓内监控收到任务', watch.status === 0 && watch.stdout.includes('taskname=hello'),
+    JSON.stringify({
+      status: watch.status,
+      stdout: watch.stdout,
+      stderr: watch.stderr,
+      identStatus: ident.status,
+      identStdout: ident.stdout,
+      identStderr: ident.stderr,
+      worktree: neko2,
+      mailboxTask: path.join(scope, 'task', 'task-hello-akira@neko.md'),
+    }));
 }
 
 console.log('== 他机执行者参数完整性 ==');
@@ -1854,9 +1884,20 @@ console.log('== 轻量收信 fetchAndSync（bare 远端实测） ==');
       && fs.existsSync(path.join(extDesignRoot, 'roadmap.md'))
       && fs.existsSync(path.join(extDesignRoot, 'milestones'))
       && extInitJson?.roadmapScaffold?.designDir === 'design'
-      && extInitJson?.roadmapScaffold?.designRoot === extDesignRoot
+      && typeof extInitJson?.roadmapScaffold?.designRoot === 'string'
+      && samePath(extInitJson.roadmapScaffold.designRoot, extDesignRoot)
       && (extInitJson?.commitPaths ?? []).includes('design/roadmap.md')
-      && (extInitJson?.commitCommands?.[0]?.argv ?? []).includes('design/roadmap.md'), extInit.stderr);
+      && (extInitJson?.commitCommands?.[0]?.argv ?? []).includes('design/roadmap.md'),
+    JSON.stringify({
+      status: extInit.status,
+      roadmapScaffold: extInitJson?.roadmapScaffold,
+      expectedDesignRoot: extDesignRoot,
+      designRootMatches: typeof extInitJson?.roadmapScaffold?.designRoot === 'string'
+        ? samePath(extInitJson.roadmapScaffold.designRoot, extDesignRoot) : false,
+      commitPathsHasDesign: (extInitJson?.commitPaths ?? []).includes('design/roadmap.md'),
+      commitCommandsHasDesign: (extInitJson?.commitCommands?.[0]?.argv ?? []).includes('design/roadmap.md'),
+      stderr: extInit.stderr,
+    }));
     const extCheck = run('check-roadmap.mjs', ['--json'], { cwd: extRepo });
     let extCheckJson = null;
     try { extCheckJson = JSON.parse(extCheck.stdout); } catch { /* noop */ }
@@ -1876,14 +1917,16 @@ console.log('== 轻量收信 fetchAndSync（bare 远端实测） ==');
     let copiedCheckJson = null;
     try { copiedCheckJson = JSON.parse(copiedCheck.stdout); } catch { /* noop */ }
     check('仓内副本 check-roadmap 可用（默认仓内设计目录）', copiedCheck.status === 0
-      && copiedCheckJson?.ok === true && copiedCheckJson?.itemCount === 0, copiedCheck.stdout + copiedCheck.stderr);
+      && copiedCheckJson?.ok === true && copiedCheckJson?.itemCount === 0,
+    JSON.stringify({ status: copiedCheck.status, json: copiedCheckJson, stdout: copiedCheck.stdout, stderr: copiedCheck.stderr }));
     const copiedStatus = spawnSync('node', [path.join(copiedTools, 'roadmap-status.mjs'), '--json'], {
       cwd: extRepo, encoding: 'utf8', windowsHide: true, env: BASE_ENV,
     });
     let copiedStatusJson = null;
     try { copiedStatusJson = JSON.parse(copiedStatus.stdout); } catch { /* noop */ }
     check('仓内副本 roadmap-status 可用（默认仓内设计目录）', copiedStatus.status === 0
-      && Array.isArray(copiedStatusJson?.items), copiedStatus.stdout + copiedStatus.stderr);
+      && Array.isArray(copiedStatusJson?.items),
+    JSON.stringify({ status: copiedStatus.status, json: copiedStatusJson, stdout: copiedStatus.stdout, stderr: copiedStatus.stderr }));
   }
 
   // 8k) file 支持相对 designDir 的子目录路径
