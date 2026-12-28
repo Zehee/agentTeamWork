@@ -16,7 +16,8 @@ const repoRoot = path.resolve(scriptsDir, '..');
 const HERE = os.hostname();
 
 function tempDir(t, prefix) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const created = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const root = fs.realpathSync.native(created);
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   return root;
 }
@@ -838,7 +839,7 @@ test('文档与配置：短 Runbook 契约与 README/CI 自洽（inspect/plan/ap
   assert.ok(readme.includes('node "<框架路径>/scripts/init.mjs" --yes'), '旧 CLI 非交互命令路径须双引号包裹');
   assert.ok(readme.includes('node "<框架路径>/scripts/init.mjs"'), '交互式旧 CLI 命令路径须双引号包裹');
 
-  const runbook = fs.readFileSync(path.join(repoRoot, 'docs', 'agent-onboarding.md'), 'utf8');
+  const runbook = fs.readFileSync(path.join(repoRoot, 'docs', 'agent-onboarding.md'), 'utf8').replace(/\r\n/g, '\n');
   const runbookLines = runbook.split('\n').length - (runbook.endsWith('\n') ? 1 : 0);
   assert.ok(runbookLines >= 150 && runbookLines <= 220, `Runbook 行数应在 150～220，实际 ${runbookLines}`);
 
