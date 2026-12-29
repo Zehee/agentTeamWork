@@ -122,7 +122,7 @@ function localMailboxState(mainRoot, config, machine) {
   const scopeDir = path.join(mainRoot, mailboxScopeDir(config, machine));
   const collected = collectChains(scopeDir, config, machine);
   const abnormalChains = collected.chains
-    .filter((chain) => chain.status === '异常')
+    .filter((chain) => chain.blocking === true)
     .map((chain) => ({ base: chain.base, errors: chain.errors ?? [] }));
   const problems = [
     ...collected.problems,

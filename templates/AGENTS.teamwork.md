@@ -38,11 +38,11 @@
   `node scripts/agentTeamWork/scripts/mailbox-watch.mjs ensure`，同身份仅一份且幂等。
   watcher 正常事件退出前自动创建继任者，并将通知写入持久 outbox。Agent 将
   `mailbox-watch.mjs wait --after-sequence <已处理序号>` 作为受跟踪后台任务；新通知使 wait
-  输出并退出。收到通知后先 ensure，接住整批并保存计划/TODO，再 ack，随后以本次序号重新 wait。
+  输出并退出。收到通知后先 ensure，接住整批并保存计划/TODO，再 ack，随后以 ack 返回的 `nextAfterSequence` 重新 wait。
   人工 `pending` 轮询模式不挂 `wait`，按 pending → 保存计划 → ack 闭环，`worker-only` 属预期。
 - **自动模式结束回合 / 交报告前必检**：在本轮回复结束前，确认会话任务列表里有一条正在运行的
-  `mailbox-watch.mjs wait --after-sequence <最新已处理序号>`；刚处理完通知时必须先用本次已 ack 的
-  最大 `sequence` 重挂新的 `wait`，不要用旧序号重挂。交完报告而会话内没有 `wait` 在等时，后续任务
+  `mailbox-watch.mjs wait --after-sequence <已处理序号>`；刚处理完通知时必须用刚 ack 批次返回的
+  `nextAfterSequence` 重挂新的 `wait`（不要按 status 最大序号猜，以免跳过 ack 后并发的新批次）。交完报告而会话内没有 `wait` 在等时，后续任务
   通知只会写进 outbox、不会唤醒会话——而 worker 进程仍然健康，外部健康检查全绿，极易误判为「布防正常」。
 - 每台机器首次参与：在各自工作树根执行
   `node scripts/agentTeamWork/scripts/identity.mjs init --agent <花名>`。
@@ -59,7 +59,7 @@
   缺失/不运行或 pending 无人消费时触发。无 blocker 的 worker 缺失先 `ensure`；仅在用户单独明确授权
   桌面 GUI 自动化后（「全部默认」与初始化总授权均不包含），可用 Computer Use 或同等看屏+键鼠能力
   定位该成员已有会话，按模式提醒：自动模式 `ensure` → 读取 pending 整批并保存计划后 `ack`
-  → 以实际已 ack 批次序号重挂当前会话受跟踪 `wait`；人工模式 `ensure` → pending → 保存计划 → ack
+  → 以 ack 返回的 `nextAfterSequence` 重挂当前会话受跟踪 `wait`；人工模式 `ensure` → pending → 保存计划 → ack
   → 继续手动 pending 轮询，不挂 `wait`。随后核对 `currentAssignments` 与工作树现状再继续原任务。
   不得代成员 ack、
   开重复窗口或借恢复扩任务。配置/身份/锁/状态损坏或原因不明时停止自动恢复、保留现场并上报，
@@ -69,7 +69,8 @@
   `armed` 闭合，人工轮询模式核对 `workerRunning` 与人工 pending；提醒已发送或 worker 存在均不等于恢复完成。
 - 定点 ack 幂等：`already_acknowledged` 表示已确认；`superseded` 表示旧批次被取代且未确认后继，
   读取 `supersededBy` 对应批次后仍须显式 ack。只有未知/伪造 id 才报 `WATCH_ACK_MISMATCH`，不得盲目循环 ack。
-  `task_archived`/`report_archived` 是终态通知：无新任务时只需 ack + 重新 wait。
+  ack 返回 `nextAfterSequence`；已落盘 ack 的批次立即从 `pending`/`status.pending` 隐藏。`task_archived`/`report_archived`
+  是终态通知：无新任务时只需 ack + 重新 wait；若 `action_hint` 列出剩余待实施任务（`actionableTasks`），直接按提示开工，勿重做已交报告任务。
 
 ## 任务书与报告
 
@@ -83,7 +84,9 @@
   `mutated_without_version_bump`。更正用新 R 轮或新 v 文件名，不覆盖活跃文件。
 - 执行者本地提交并自审后报告、停写；内容修订使用新 v，返工使用新 R。
   多任务叠加时先读取并调度：同基线且边界、依赖、验收兼容可组成执行批次，其余进入 TODO；
+  `task_appended` 带 `schedulable`/`blockingTasks`/`triageHint` 与批次 `action_hint` 时按其判断排队与剩余任务。
   不同基线不得自行换基。取消通知优先，停止新操作、保留现场并交取消回执。
+  同一执行者串行派单推荐：上一链合入验收 → 归档 task/report → 再投递下一任务书，避免前序仍活跃时连投歧义。
   主脑复审后 `git merge --no-ff` 合主树，全绿才推送、归档。
 
 ## 工作树与换基
@@ -108,6 +111,7 @@
 ## 门禁互斥
 
 - 门禁/长管线与针对性测试经 `node scripts/agentTeamWork/scripts/gate-lock.mjs run -- <命令>` 互斥，
-  同机跨树共享一把锁；门禁期间禁止并发重负载。生产数据长写窗口使用项目自身数据锁与窗口标志，
+  同机跨树共享一把锁；可用 `--wait <秒>` 预算等待、`--max-hold-seconds <秒>` 自我限时（超时会杀整棵子进程树；该上限设在最外层根命令，POSIX 重入内层单设会被拒绝），
+  `status` 看 `script_sha`、`history --limit N` 看最近锁事件。门禁期间禁止并发重负载。生产数据长写窗口使用项目自身数据锁与窗口标志，
   不长占 gate-lock；测试包装须等待数据窗口结束，不能只看门禁锁空闲。
 - 任务链状态只读查询：`node scripts/agentTeamWork/scripts/chain-status.mjs`。

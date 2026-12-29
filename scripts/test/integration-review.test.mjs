@@ -7,7 +7,9 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { normalizeAnswers, sanitizeMachineId } from '../init.mjs';
+import {
+  checkAgentsMarkers, normalizeAnswers, renderFullAgentsMd, sanitizeMachineId,
+} from '../init.mjs';
 import { parseRoadmap } from '../lib/roadmap.mjs';
 import { validateTeamworkConfig } from '../lib/teamwork-config.mjs';
 
@@ -736,6 +738,9 @@ test('文档与模板：任务模板、AGENTS 与 watcher 恢复契约自洽', (
   const template = fs.readFileSync(path.join(repoRoot, 'templates', 'task-template.md'), 'utf8');
   assert.match(template, /<mailboxDir>\/<machineId>\/report\/report-/);
   assert.match(template, /flat[\s\S]*省略/);
+  assert.match(template, /pipefail/);
+  const reportTemplate = fs.readFileSync(path.join(repoRoot, 'templates', 'report-template.md'), 'utf8');
+  assert.match(reportTemplate, /^- 路线图事项：.*\n- 大事项：.*\n- 里程碑：/m);
 
   const agentsTemplate = fs.readFileSync(path.join(repoRoot, 'templates', 'AGENTS.teamwork.md'), 'utf8');
   assert.match(agentsTemplate, /任务版本（R\/v）/);
@@ -1633,7 +1638,7 @@ test('init --inspect：fresh/existing/自定义机器段/损坏配置结构化�
   assert.equal(freshJson.local.machineId, sanitizeMachineId(HERE));
   assert.equal(freshJson.local.registered, false);
   assert.equal(freshJson.installedFramework.exists, false);
-  assert.equal(freshJson.sourceFramework.version, '0.4.1');
+  assert.equal(freshJson.sourceFramework.version, '0.5.0');
   assert.ok(freshJson.sourceFramework.commit === null || /^[0-9a-f]{40}$/.test(freshJson.sourceFramework.commit));
   assert.deepEqual(snapshotTree(fresh), freshBefore, 'inspect 不得写盘或改 git index');
 
@@ -3768,4 +3773,441 @@ test('init 路径别名自复制：经 /var↔/private/var、junction/symlink �
   ], { cwd: wt, env: baseEnv(), encoding: 'utf8', windowsHide: true, timeout: 30_000 });
   assert.equal(watch.status, 0, JSON.stringify({ stdout: watch.stdout, stderr: watch.stderr }));
   assert.match(watch.stdout, /taskname=alias/);
+});
+
+test('blocking 单一事实源与 doctor 归档审计分流：默认降噪、--audit 升级、活跃异常仍判红阻断', async (t) => {
+  const root = tempDir(t, 'atw-blocking-audit-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  fs.writeFileSync(path.join(repo, 'README.md'), '# blocking\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  const init = runCli('init.mjs', ['--yes', '--dir', repo, '--coordinator', 'boss', '--executor', 'neko'], { cwd: repo });
+  assert.equal(init.status, 0, init.stdout + init.stderr);
+  const config = JSON.parse(fs.readFileSync(path.join(repo, 'teamwork.config.json'), 'utf8'));
+  const scopeDir = config.machines
+    ? path.join(repo, config.mailboxDir, config.machines[0].id)
+    : path.join(repo, config.mailboxDir);
+
+  const baselineDoctor = runCli('doctor.mjs', ['--dir', repo, '--json'], { cwd: repo });
+  const baseline = parseJson(baselineDoctor);
+  assert.equal(baseline.summary.warnings > 0, true, '基线含未启动 watcher 等行动 warning');
+
+  fs.mkdirSync(path.join(scopeDir, 'task', 'archive'), { recursive: true });
+  fs.mkdirSync(path.join(scopeDir, 'report', 'archive'), { recursive: true });
+  fs.writeFileSync(path.join(scopeDir, 'task', 'archive', 'task-archR1-boss@neko.md'), '# archived R1\n');
+  fs.writeFileSync(path.join(scopeDir, 'task', 'archive', 'task-archR1-boss@puma.md'), '# dup R1\n');
+  fs.writeFileSync(path.join(scopeDir, 'report', 'archive', 'report-arch-orphan-neko@boss.md'), '# orphan\n');
+  fs.writeFileSync(path.join(scopeDir, 'report', 'archive', 'bad-archive-name.md'), '# unparsed\n');
+
+  const chainResult = parseJson(runCli('chain-status.mjs', ['--json'], { cwd: repo }));
+  const scope = chainResult.scopes[0];
+  assert.equal(scope.blockingCount, 0);
+  assert.equal(scope.hasBlockingAbnormal, false);
+  assert.ok(scope.chains.every((chain) => chain.blocking === false));
+  assert.ok(scope.archiveWarnings.length > 0);
+  assert.equal(parseJson(runCli('worktree-sync.mjs', ['status'], { cwd: repo })).localMailbox.abnormal, false);
+
+  const filtered = parseJson(runCli('chain-status.mjs', ['--json', '--chain', 'arch'], { cwd: repo }));
+  assert.equal(filtered.scopes[0].blockingCount, 0);
+
+  const defaultDoctorResult = runCli('doctor.mjs', ['--dir', repo, '--json'], { cwd: repo });
+  const defaultDoctor = parseJson(defaultDoctorResult);
+  assert.equal(defaultDoctorResult.status, baselineDoctor.status,
+    '纯归档审计不得改变 doctor 默认退出码');
+  assert.equal(defaultDoctor.summary.warnings, baseline.summary.warnings);
+  assert.ok(defaultDoctor.summary.auditNotesCount >= 3);
+  assert.equal(defaultDoctor.auditNotes.length, defaultDoctor.summary.auditNotesCount);
+  assert.ok(defaultDoctor.auditNotes.every((item) => item.severity === 'info'));
+  assert.ok(defaultDoctor.actionIssues.every((item) => item.severity !== 'info'));
+  assert.equal(defaultDoctor.actionIssues.some((item) => String(item.code).startsWith('CHAIN_ARCHIVE_')), false);
+  assert.ok(defaultDoctor.issues.some((item) => item.severity === 'info' && String(item.code).startsWith('CHAIN_ARCHIVE_')));
+  const doctorText = runCli('doctor.mjs', ['--dir', repo], { cwd: repo });
+  assert.match(doctorText.stdout, /auditNotes（仅审计，不计入默认退出码）/);
+
+  const auditDoctorResult = runCli('doctor.mjs', ['--dir', repo, '--json', '--audit'], { cwd: repo });
+  const auditDoctor = parseJson(auditDoctorResult);
+  assert.equal(auditDoctor.summary.warnings, baseline.summary.warnings + defaultDoctor.summary.auditNotesCount);
+  assert.equal(auditDoctor.summary.auditNotesCount, 0);
+  assert.deepEqual(auditDoctor.auditNotes, []);
+  assert.ok(auditDoctor.actionIssues.some((item) => item.severity === 'warning' && item.code === 'CHAIN_ARCHIVE_INCONSISTENT'));
+
+  fs.writeFileSync(path.join(scopeDir, 'report', 'report-live-orphan-neko@boss.md'), '# active orphan\n');
+  const activeChainJson = parseJson(runCli('chain-status.mjs', ['--json'], { cwd: repo }));
+  assert.ok(activeChainJson.scopes[0].blockingCount >= 1);
+  assert.equal(activeChainJson.scopes[0].hasBlockingAbnormal, true);
+  assert.ok(activeChainJson.scopes[0].chains.some((chain) => chain.blocking === true));
+  const activeSyncStatus = parseJson(runCli('worktree-sync.mjs', ['status'], { cwd: repo }));
+  assert.equal(activeSyncStatus.localMailbox.abnormal, true);
+  const activeDoctor = parseJson(runCli('doctor.mjs', ['--dir', repo, '--json'], { cwd: repo }));
+  assert.equal(activeDoctor.summary.exitCode, 2);
+  assert.ok(activeDoctor.actionIssues.some((item) => item.code === 'CHAIN_ABNORMAL'));
+  assert.ok(activeDoctor.auditNotes.some((item) => String(item.code).startsWith('CHAIN_ARCHIVE_')));
+});
+
+test('gate-lock run --wait / --max-hold-seconds 杀整棵进程树、script_sha 与有界审计历史', async (t) => {
+  const root = tempDir(t, 'atw-gate-cli-features-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  fs.writeFileSync(path.join(repo, 'README.md'), '# gate\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  const lockPath = path.join(repo, 'scripts', '.run', 'custom-gate.lock');
+  const env = { TEAMWORK_GATE_LOCK_PATH: lockPath };
+  const gateModule = await import('../gate-lock.mjs');
+
+  const holder = await gateModule.acquireGateLock('holder', { lockPath });
+  let marker = path.join(root, 'should-not-exist.txt');
+  let waited;
+  try {
+    const defaultBusy = runCli('gate-lock.mjs', [
+      'run', '--', process.execPath, '-e', 'process.exit(99)',
+    ], { cwd: repo, env });
+    assert.equal(defaultBusy.status, 1);
+    assert.match(defaultBusy.stderr, /GATE_LOCK_BUSY/, '未传 --wait 时必须保持原有 GATE_LOCK_BUSY');
+    assert.doesNotMatch(defaultBusy.stderr, /GATE_LOCK_WAIT_TIMEOUT/);
+
+    waited = runCli('gate-lock.mjs', [
+      'run', '--wait', '0.4', '--', process.execPath, '-e',
+      `require('fs').writeFileSync(${JSON.stringify(marker)}, 'ran')`,
+    ], { cwd: repo, env });
+    assert.equal(waited.status, 1, waited.stdout + waited.stderr);
+    assert.match(waited.stderr, /GATE_LOCK_WAIT_TIMEOUT/);
+    assert.equal(fs.existsSync(marker), false, '等待超时绝不执行子命令');
+  } finally {
+    await gateModule.releaseGateLock(holder);
+  }
+
+  const passThrough = runCli('gate-lock.mjs', [
+    'run', '--wait=2', '--max-hold-seconds=5', '--', process.execPath, '-e', 'process.exit(7)',
+  ], { cwd: repo, env });
+  assert.equal(passThrough.status, 7, passThrough.stderr);
+
+  const pidFile = path.join(root, 'grandchild.pid');
+  const grandCode = "process.on('SIGTERM',()=>{});setTimeout(()=>{},30000);";
+  const childCode = [
+    "const fs=require('fs'),{spawn}=require('child_process');",
+    `const g=spawn(process.execPath,['-e',${JSON.stringify(grandCode)}],{stdio:'ignore'});`,
+    `fs.writeFileSync(${JSON.stringify(pidFile)},String(g.pid));`,
+    'process.on(\'SIGTERM\',()=>process.exit(0));setTimeout(()=>{},30000);',
+  ].join('');
+  const holdStart = Date.now();
+  const held = runCli('gate-lock.mjs', [
+    'run', '--max-hold-seconds', '0.6', '--', process.execPath, '-e', childCode,
+  ], { cwd: repo, env });
+  assert.ok(Date.now() - holdStart < 8000, '直接子进程退出后应立即补杀残留进程组而非等满兜底超时');
+  assert.equal(held.status, 1, held.stdout + held.stderr);
+  assert.match(held.stderr, /GATE_LOCK_HOLD_TIMEOUT/);
+
+  const grandPid = Number(fs.readFileSync(pidFile, 'utf8'));
+  t.after(() => { try { process.kill(grandPid, 'SIGKILL'); } catch { /* 已退出 */ } });
+  let grandAlive = true;
+  for (let attempt = 0; attempt < 15; attempt += 1) {
+    try { process.kill(grandPid, 0); } catch { grandAlive = false; break; }
+    await new Promise((resolve) => { setTimeout(resolve, 200); });
+  }
+  assert.equal(grandAlive, false, '持锁超时后孙进程必须一并终止');
+
+  const status = parseJson(runCli('gate-lock.mjs', ['status'], { cwd: repo, env }));
+  assert.equal(status.record, null, '超时收尾后必须释放根锁');
+  assert.match(status.scriptSha, /^[a-f0-9]{12}$/);
+
+  // 拒绝校验在 reenter 历史写入之前：库级重入回调失败不得留下 reenter 历史
+  const rootForValidate = await gateModule.acquireGateLock('root-for-validate', { lockPath });
+  try {
+    const historyBeforeRejected = fs.readFileSync(path.join(path.dirname(lockPath), 'custom-gate.history.jsonl'), 'utf8')
+      .split('\n').filter(Boolean).length;
+    await assert.rejects(
+      () => gateModule.acquireGateLock('inner', {
+        lockPath,
+        env: { [gateModule.LOCK_TOKEN_ENV]: rootForValidate.token },
+        validateReentrant: () => {
+          const err = new Error('reject before reenter log');
+          err.code = 'GATE_LOCK_REENTRANT_HOLD_LIMIT';
+          throw err;
+        },
+      }),
+      /reject before reenter log/,
+    );
+    const historyAfterRejected = fs.readFileSync(path.join(path.dirname(lockPath), 'custom-gate.history.jsonl'), 'utf8')
+      .split('\n').filter(Boolean).length;
+    assert.equal(historyAfterRejected, historyBeforeRejected, '被 validateReentrant 拒绝时不得追加 reenter 历史');
+  } finally {
+    await gateModule.releaseGateLock(rootForValidate);
+  }
+
+  const hist = parseJson(runCli('gate-lock.mjs', ['history', '--limit', '50'], { cwd: repo, env }));
+  const names = hist.events.map((event) => event.event);
+  for (const expected of ['acquire', 'wait_timeout', 'hold_timeout', 'release']) {
+    assert.ok(names.includes(expected), `history 缺少 ${expected}：${JSON.stringify(names)}`);
+  }
+  assert.ok(hist.events.every((event) => typeof event.script_sha === 'string'));
+  assert.equal(hist.events.filter((event) => event.event === 'wait_timeout').length, 1,
+    '默认 --wait=0 的 BUSY 不得记 wait_timeout 事件');
+  const historyRaw = fs.readFileSync(hist.path, 'utf8');
+  assert.equal(historyRaw.includes(holder.token), false, '历史审计绝不记录 token');
+
+  const badLimit = runCli('gate-lock.mjs', ['history', '--limit', '0'], { cwd: repo, env });
+  assert.equal(badLimit.status, 1);
+  assert.match(badLimit.stderr, /GATE_LOCK_BAD_ARGS/);
+  const badWait = runCli('gate-lock.mjs', ['run', '--wait', '-1', '--', process.execPath, '-e', ''], { cwd: repo, env });
+  assert.equal(badWait.status, 1);
+  assert.match(badWait.stderr, /GATE_LOCK_BAD_ARGS/);
+
+  assert.throws(
+    () => gateModule.assertHoldLimitAllowed({ reentrant: true, maxHoldMs: 1000, platform: 'linux' }),
+    (error) => error.code === 'GATE_LOCK_REENTRANT_HOLD_LIMIT',
+  );
+  assert.throws(
+    () => gateModule.assertHoldLimitAllowed({ reentrant: true, maxHoldMs: 1000, platform: 'darwin' }),
+    (error) => error.code === 'GATE_LOCK_REENTRANT_HOLD_LIMIT',
+  );
+  gateModule.assertHoldLimitAllowed({ reentrant: true, maxHoldMs: 1000, platform: 'win32' });
+  gateModule.assertHoldLimitAllowed({ reentrant: false, maxHoldMs: 1000, platform: 'linux' });
+
+  for (const args of [
+    ['run', '--wait', '0x10', '--', process.execPath, '-e', ''],
+    ['run', '--wait', '1', '--wait', '2', '--', process.execPath, '-e', ''],
+    ['run', '--max-hold-seconds', '0.0004', '--', process.execPath, '-e', ''],
+    ['history', '--limit', '5.0'],
+    ['history', '--limit', '0x10'],
+    ['history', '--limit', '2', '--limit=3'],
+  ]) {
+    const bad = runCli('gate-lock.mjs', args, { cwd: repo, env });
+    assert.equal(bad.status, 1, `${args.join(' ')} 应拒绝：${bad.stdout}`);
+    assert.match(bad.stderr, /GATE_LOCK_BAD_ARGS/, args.join(' '));
+  }
+});
+
+test('治理 profile 与 extraGovernanceRules：独立受管段、幂等、段外保留、预算/非法字符阻断零写盘', (t) => {
+  const root = tempDir(t, 'atw-governance-profile-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  fs.writeFileSync(path.join(repo, 'README.md'), '# governance\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  const initBase = runCli('init.mjs', [
+    '--yes', '--dir', repo, '--coordinator', 'boss', '--executor', 'neko',
+  ], { cwd: repo });
+  assert.equal(initBase.status, 0, initBase.stdout + initBase.stderr);
+  const configPath = path.join(repo, 'teamwork.config.json');
+  const agentsPath = path.join(repo, 'AGENTS.md');
+  const coreSlice = (text) => text.slice(
+    text.indexOf('<!-- agentTeamWork:START -->'),
+    text.indexOf('<!-- agentTeamWork:END -->') + '<!-- agentTeamWork:END -->'.length,
+  );
+  const coreBefore = coreSlice(fs.readFileSync(agentsPath, 'utf8'));
+
+  const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  config.governanceProfile = 'review-strict';
+  config.extraGovernanceRules = ['自定义规则甲'];
+  writeJson(configPath, config);
+
+  const inspect = parseJson(runCli('init.mjs', ['--inspect', '--dir', repo], { cwd: repo }));
+  assert.equal(inspect.agentsBlockBudget.governance.ok, true);
+  assert.equal(inspect.agentsBlockBudget.governance.rules, 1);
+
+  const applyStrict = runCli('init.mjs', [
+    '--yes', '--coordinator', 'boss', '--executor', 'neko',
+  ], { cwd: repo });
+  assert.equal(applyStrict.status, 0, applyStrict.stdout + applyStrict.stderr);
+  let agents = fs.readFileSync(agentsPath, 'utf8');
+  assert.equal(agents.split('<!-- agentTeamWork:governance:START -->').length - 1, 1);
+  assert.ok(agents.includes('自定义规则甲'));
+  assert.ok(agents.includes('发布前事实核查') && agents.includes('测试分级'));
+  assert.equal(coreSlice(agents), coreBefore, '治理扩展不得改变核心受管段');
+  const rerun = runCli('init.mjs', [
+    '--yes', '--coordinator', 'boss', '--executor', 'neko',
+  ], { cwd: repo });
+  assert.equal(rerun.status, 0, rerun.stderr);
+  assert.equal(fs.readFileSync(agentsPath, 'utf8'), agents, '重跑幂等');
+
+  fs.writeFileSync(agentsPath, `${agents}\n## 手写段外规则\n- 永不丢失\n`);
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init governance']);
+  config.extraGovernanceRules = ['自定义规则乙'];
+  writeJson(configPath, config);
+  assert.equal(runCli('init.mjs', ['--yes', '--coordinator', 'boss', '--executor', 'neko'], { cwd: repo }).status, 0);
+  agents = fs.readFileSync(agentsPath, 'utf8');
+  assert.ok(agents.includes('自定义规则乙') && !agents.includes('自定义规则甲'));
+  assert.ok(agents.includes('## 手写段外规则'));
+
+  const answersPath = path.join(root, 'answers.json');
+  writeJson(answersPath, {
+    coordinator: 'boss', governanceProfile: 'review-strict', extraGovernanceRules: ['超'.repeat(201)],
+  });
+  const overflowPlan = runCli('init.mjs', ['--plan', '--answers', answersPath], { cwd: repo });
+  assert.equal(overflowPlan.status, 1);
+  assert.ok(parseJson(overflowPlan).blockers.some((item) => item.code === 'INIT_GOVERNANCE_BUDGET_EXCEEDED'));
+  const beforeConfig = fs.readFileSync(configPath, 'utf8');
+  const overflowApply = runCli('init.mjs', ['--yes', '--answers', answersPath], { cwd: repo });
+  assert.equal(overflowApply.status, 1);
+  assert.match(overflowApply.stderr, /INIT_GOVERNANCE_BUDGET_EXCEEDED/);
+  assert.equal(fs.readFileSync(configPath, 'utf8'), beforeConfig, '预算阻断不得写 config');
+  assert.equal(fs.readFileSync(agentsPath, 'utf8'), agents, '预算阻断不得写 AGENTS');
+
+  writeJson(answersPath, { coordinator: 'boss', extraGovernanceRules: ['bad --> marker'] });
+  const badRulePlan = runCli('init.mjs', ['--plan', '--answers', answersPath], { cwd: repo });
+  assert.equal(badRulePlan.status, 1);
+  assert.ok(parseJson(badRulePlan).blockers.some((item) => item.code === 'INIT_CONFIG_INVALID'));
+
+  writeJson(answersPath, { coordinator: 'boss', governanceProfile: 'default', extraGovernanceRules: [] });
+  const cleared = runCli('init.mjs', ['--yes', '--answers', answersPath], { cwd: repo });
+  assert.equal(cleared.status, 0, cleared.stdout + cleared.stderr);
+  agents = fs.readFileSync(agentsPath, 'utf8');
+  assert.equal(agents.includes('agentTeamWork:governance'), false);
+  assert.ok(agents.includes('## 手写段外规则') && agents.includes('- 永不丢失'));
+  const clearedConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  assert.equal(clearedConfig.governanceProfile, 'default');
+  assert.deepEqual(clearedConfig.extraGovernanceRules, []);
+
+  assert.throws(() => validateTeamworkConfig({
+    agents: [{ id: 'boss', role: 'coordinator' }], governanceProfile: 'unknown',
+  }), /governanceProfile/);
+});
+
+test('AGENTS 标记损坏 fail-closed 零写盘、CRLF/未跟踪幂等、预算 unavailable 与配置控制字符', (t) => {
+  const root = tempDir(t, 'atw-agents-markers-safe-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  fs.writeFileSync(path.join(repo, 'README.md'), '# markers\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  const initBase = runCli('init.mjs', [
+    '--yes', '--dir', repo, '--coordinator', 'boss', '--executor', 'neko',
+  ], { cwd: repo });
+  assert.equal(initBase.status, 0, initBase.stdout + initBase.stderr);
+
+  const answersPath = path.join(root, 'answers.json');
+  writeJson(answersPath, {
+    coordinator: 'boss', governanceProfile: 'review-strict', extraGovernanceRules: ['规则甲'],
+  });
+  const first = runCli('init.mjs', ['--yes', '--answers', answersPath], { cwd: repo });
+  assert.equal(first.status, 0, first.stdout + first.stderr);
+  assert.ok(fs.existsSync(path.join(repo, 'AGENTS.md')));
+
+  // 未跟踪 AGENTS（未 git add）只改受管治理规则，不得被 INIT_SHARED_FILE_DIRTY 误伤
+  writeJson(answersPath, {
+    coordinator: 'boss', governanceProfile: 'review-strict', extraGovernanceRules: ['规则乙'],
+  });
+  const untrackedSecond = runCli('init.mjs', ['--yes', '--answers', answersPath], { cwd: repo });
+  assert.equal(untrackedSecond.status, 0, untrackedSecond.stdout + untrackedSecond.stderr);
+  assert.ok(fs.readFileSync(path.join(repo, 'AGENTS.md'), 'utf8').includes('规则乙'));
+
+  const agentsPath = path.join(repo, 'AGENTS.md');
+  const cleanCrlf = fs.readFileSync(agentsPath, 'utf8').replace(/\r?\n/g, '\r\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'base with governance']);
+
+  // 段外手写 4 连换行原样保留；CRLF 插入后清除精确还原原 CRLF 文本
+  const baseCore = cleanCrlf.slice(
+    cleanCrlf.indexOf('<!-- agentTeamWork:START -->'),
+    cleanCrlf.indexOf('<!-- agentTeamWork:END -->') + '<!-- agentTeamWork:END -->'.length,
+  );
+  const baseWithSpacing = `# 仓库工作约定\r\n\r\n${baseCore}\r\n\r\n## 手写\r\nA\r\n\r\n\r\n\r\nB\r\n`;
+  const govText = [
+    '<!-- agentTeamWork:governance:START -->', '## 项目治理扩展', '- 自定义', '<!-- agentTeamWork:governance:END -->',
+  ].join('\n');
+  const inserted = renderFullAgentsMd(baseWithSpacing, baseCore, govText);
+  assert.equal(checkAgentsMarkers(inserted).ok, true);
+  assert.ok(!/(?<!\r)\n/.test(inserted), 'CRLF 文档插入治理段后不得混入裸 LF');
+  assert.ok(inserted.includes('A\r\n\r\n\r\n\r\nB'), '段外连续空行不得被折叠');
+  assert.equal(renderFullAgentsMd(inserted, baseCore, ''), baseWithSpacing, '清除治理段应为插入的精确逆运算');
+  const lfSection = renderFullAgentsMd(baseWithSpacing, 'L1\nL2', '');
+  assert.ok(lfSection.includes('L1\r\nL2') && !/(?<!\r)\n/.test(lfSection), 'LF section 写入 CRLF 文档也应转为 CRLF');
+
+  const tight = '# h\n<!-- agentTeamWork:START -->\nCORE\n<!-- agentTeamWork:END -->手写\n';
+  const tightCore = tight.slice(
+    tight.indexOf('<!-- agentTeamWork:START -->'),
+    tight.indexOf('<!-- agentTeamWork:END -->') + '<!-- agentTeamWork:END -->'.length,
+  );
+  const tightInserted = renderFullAgentsMd(tight, tightCore, govText);
+  assert.equal(renderFullAgentsMd(tightInserted, tightCore, ''), tight, 'END 后无换行紧接手写文字也必须精确还原');
+  assert.equal(checkAgentsMarkers(govText).ok, false, '只有治理段没有核心段标记必须判为非法');
+
+  const coreBlock = cleanCrlf.slice(
+    cleanCrlf.indexOf('<!-- agentTeamWork:START -->'),
+    cleanCrlf.indexOf('<!-- agentTeamWork:END -->') + '<!-- agentTeamWork:END -->'.length,
+  );
+  const orphanCore = `${cleanCrlf}\r\n<!-- agentTeamWork:START -->`;
+  const duplicateCore = cleanCrlf.replace('<!-- agentTeamWork:START -->', `${coreBlock}\r\n<!-- agentTeamWork:START -->`);
+  const orphanGovStart = `${cleanCrlf}\r\n<!-- agentTeamWork:governance:START -->`;
+  const orphanGovEnd = `${cleanCrlf}\r\n<!-- agentTeamWork:governance:END -->`;
+  const reversedGov = cleanCrlf
+    .replace('<!-- agentTeamWork:START -->', '<!-- agentTeamWork:governance:END -->\r\n<!-- agentTeamWork:START -->')
+    + '\r\n<!-- agentTeamWork:governance:START -->';
+  for (const bad of [orphanCore, duplicateCore, orphanGovStart, orphanGovEnd, reversedGov]) {
+    assert.equal(checkAgentsMarkers(bad).ok, false);
+  }
+
+  for (const badContent of [orphanGovStart, orphanGovEnd, govText]) {
+    fs.writeFileSync(agentsPath, badContent);
+    const plan = runCli('init.mjs', ['--plan', '--answers', answersPath], { cwd: repo });
+    assert.equal(plan.status, 1);
+    assert.ok(parseJson(plan).blockers.some((item) => item.code === 'INIT_AGENTS_MARKERS_CORRUPT'));
+    const yes = runCli('init.mjs', ['--yes', '--answers', answersPath], { cwd: repo });
+    assert.equal(yes.status, 1);
+    assert.equal(fs.readFileSync(agentsPath, 'utf8'), badContent, '标记损坏阻断时不得改写 AGENTS.md');
+  }
+
+  // CRLF 文件：启用 → 重跑 → 清除 → 重跑幂等且不误报自身脏
+  const cleanTracked = `${git(repo, ['show', 'HEAD:AGENTS.md'])}\n`.replace(/\r?\n/g, '\r\n');
+  fs.writeFileSync(agentsPath, cleanTracked);
+  assert.equal(runCli('init.mjs', ['--yes', '--answers', answersPath], { cwd: repo }).status, 0);
+  writeJson(answersPath, {
+    coordinator: 'boss', governanceProfile: 'review-strict', extraGovernanceRules: ['  规则丙  '],
+  });
+  assert.equal(runCli('init.mjs', ['--yes', '--answers', answersPath], { cwd: repo }).status, 0);
+  const configNow = JSON.parse(fs.readFileSync(path.join(repo, 'teamwork.config.json'), 'utf8'));
+  assert.deepEqual(configNow.extraGovernanceRules, ['规则丙'], 'answers 写入配置前必须 trim');
+  const once = fs.readFileSync(agentsPath, 'utf8');
+  assert.equal(runCli('init.mjs', ['--yes', '--answers', answersPath], { cwd: repo }).status, 0);
+  assert.equal(fs.readFileSync(agentsPath, 'utf8'), once, 'CRLF 治理段重跑内容不变');
+
+  writeJson(answersPath, { coordinator: 'boss', governanceProfile: 'default', extraGovernanceRules: [] });
+  const clear1 = runCli('init.mjs', ['--yes', '--answers', answersPath], { cwd: repo });
+  assert.equal(clear1.status, 0, clear1.stdout + clear1.stderr);
+  const afterClear = fs.readFileSync(agentsPath, 'utf8');
+  assert.equal(afterClear.includes('agentTeamWork:governance'), false);
+  const clear2 = runCli('init.mjs', ['--yes', '--answers', answersPath], { cwd: repo });
+  assert.equal(clear2.status, 0, `CRLF 清除后再次 init 不得报脏：${clear2.stderr}`);
+  assert.equal(fs.readFileSync(agentsPath, 'utf8'), afterClear);
+
+  // HEAD 与索引（:AGENTS.md）标记损坏、工作区有效时同样 plan 阻断、--yes 零写盘
+  fs.writeFileSync(agentsPath, orphanGovStart);
+  git(repo, ['add', 'AGENTS.md']);
+  git(repo, ['commit', '-q', '-m', 'corrupt head markers']);
+  fs.writeFileSync(agentsPath, afterClear);
+  const badHeadPlan = runCli('init.mjs', ['--plan', '--coordinator', 'boss'], { cwd: repo });
+  assert.equal(badHeadPlan.status, 1);
+  assert.ok(parseJson(badHeadPlan).blockers.some((item) => item.code === 'INIT_AGENTS_MARKERS_CORRUPT'));
+  assert.equal(runCli('init.mjs', ['--yes', '--coordinator', 'boss'], { cwd: repo }).status, 1);
+  assert.equal(fs.readFileSync(agentsPath, 'utf8'), afterClear);
+
+  fs.writeFileSync(agentsPath, afterClear);
+  git(repo, ['add', 'AGENTS.md']);
+  git(repo, ['commit', '-q', '-m', 'restore good head']);
+  fs.writeFileSync(agentsPath, orphanGovEnd);
+  git(repo, ['add', 'AGENTS.md']);
+  fs.writeFileSync(agentsPath, afterClear);
+  const badIndexPlan = runCli('init.mjs', ['--plan', '--coordinator', 'boss'], { cwd: repo });
+  assert.equal(badIndexPlan.status, 1);
+  assert.ok(parseJson(badIndexPlan).blockers.some((item) => item.code === 'INIT_AGENTS_MARKERS_CORRUPT'));
+  assert.equal(runCli('init.mjs', ['--yes', '--coordinator', 'boss'], { cwd: repo }).status, 1);
+  assert.equal(fs.readFileSync(agentsPath, 'utf8'), afterClear);
+  git(repo, ['add', 'AGENTS.md']);
+
+  // 控制字符扩展面与损坏配置预算不可用语义
+  for (const bad of ['a\u2028b', 'a\u2029b', 'a\u0085b']) {
+    assert.throws(() => validateTeamworkConfig({
+      agents: [{ id: 'boss', role: 'coordinator' }], extraGovernanceRules: [bad],
+    }), /extraGovernanceRules/);
+  }
+  const configPath = path.join(repo, 'teamwork.config.json');
+  fs.writeFileSync(configPath, '{broken');
+  const corruptInspect = parseJson(runCli('init.mjs', ['--inspect'], { cwd: repo }));
+  assert.equal(corruptInspect.agentsBlockBudget.available, false);
+  assert.equal(corruptInspect.agentsBlockBudget.bytes, null);
+  assert.equal(corruptInspect.agentsBlockBudget.coreOk, null);
+  assert.equal(corruptInspect.agentsBlockBudget.governance.available, false);
+  assert.equal(corruptInspect.agentsBlockBudget.governance.ok, null);
+
+  const blockedPlan = runCli('init.mjs', ['--plan', '--coordinator', 'boss', '--host', 'other-host'], { cwd: repo });
+  assert.ok(parseJson(blockedPlan).agentsBlockBudget !== null, '早期 blocked plan 也必须给出 agentsBlockBudget 对象');
 });

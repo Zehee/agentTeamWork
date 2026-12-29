@@ -112,7 +112,7 @@ async function main() {
     warnings.push(...(collected.warnings ?? []));
     archiveWarnings.push(...(collected.archiveWarnings ?? []));
     for (const chain of collected.chains) {
-      if (chain.status === '异常') {
+      if (chain.blocking === true) {
         problems.push({
           code: 'CHAIN_ABNORMAL',
           detail: `${machine?.id ? `[${machine.id}] ` : ''}${chain.base}：${(chain.errors ?? []).join('；')}`,

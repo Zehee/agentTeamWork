@@ -6,6 +6,26 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)（1.0 前为 0.x，API/协议
 不保证兼容）；版本事实源 = git tag `v<semver>`（不另设 VERSION 文件，避免漂移）。
 
+## [0.5.0] - 2026-12-29
+
+> 吸收 SGXMB v0.4.1 实战反馈（G1–G6）的批判性全局化版本；反馈原件仅在本地 `feedback/`（gitignored），不入仓。
+
+### 修复与一致性
+
+- **阻断异常单一事实源（G1 修正版）**：`chain-status` 每条链新增 `blocking`（=`status === '异常'`，即存在涉及活跃条目的致命 `errors`），`collectChains` 汇总 `blockingCount` 与 `hasBlockingAbnormal`（仅链级）；`chain-status` CLI 退出码（`--chain` 过滤后重算）、`worktree-sync`、`check-roadmap`、`roadmap-status` 与路线事项异常推导同源消费。核查确认 v0.4.1 `deriveChain` 对纯归档链已不可能产出 `status:'异常'`，下游本地额外 `.filter(active)` 属冗余补丁，本版不照搬该补丁而是统一字段出口。
+- **`doctor` 告警降噪**：`archiveWarnings` 默认作为 `severity:'info'` 进入 `auditNotes` 与 `issues`（全量），另提供 `actionIssues`（纯行动项）与 `summary.auditNotesCount`；`summary.warnings/errors/status/ok/exitCode` 只按行动项计算。`ROADMAP_ARCHIVED_BUT_OPEN` 与活跃链/非归档 `warnings` 保留为 warning（活路线图仍需主脑收尾），`--audit` 可将归档审计升级为 warning。`chain` 输出链 `blocking` 并对旧版缺字段工具回退 `status==='异常'`。注意：`issues` 现可含 `info` 项，机读行动项请用 `actionIssues` 或过滤 `severity !== 'info'`。
+- **ack 读时一致性与安全游标（G2 修正版）**：ack 文件记录目标批次 `sequence`，投递状态新增有界（100 条）`acknowledgementHistory`；`ack` 三种 exit 0 返回（`acknowledged`/`already_acknowledged`/`superseded`）均附 `nextAfterSequence`。游标取**被确认/目标批次的序号**而非重读的 `state.sequence` 最大值（后者在并发新 pending 到达时会漏跳过新批次），超界极旧历史回退 `0`。`status.pending`、子命令 `pending` 与 `ensureReport` 统一只读过滤已落盘 ack 的批次，磁盘 state 仍归 worker 写。`confirm` 在 consume 之后检测到旧 pending 的迟到 ack 文件时并入确认历史（不记 superseded），且 worker 每次扫描把 >300s 孤儿 ack 先并入内存历史、待 state（或新投递）成功提交后由 `finalizeAcknowledgement` 才删文件（未 confirm/写盘失败不删、下轮重入库，彻底消除确认历史漏记窗口）；`historicalAcknowledgement` 优先返回真实已确认状态；`formatMailboxEvent` 的 `next=` 与核心 AGENTS 明确引导使用 `nextAfterSequence`；`wait` 心跳 presence 的 `afterSequence` 更新为当前游标；`WATCH_AFTER_SEQUENCE_AHEAD` 文案优先推荐 `--after-sequence 0`。
+
+### 新增
+
+- **执行者排队与清场提示（G3）**：task 模式批次与 `pendingNotification` 增加 `remainingActiveTasks`、`actionableTasks`（仅「待实施/返工中」，排除已交报告待复审链）与 `actionHint`；`task_appended` 事件增加 `schedulable`、`blockingChains`、`blockingTasks`、`triageHint`（按是否仍有未交报告的实现/返工链判断，而非误用基线分诊字段 `disposition`）。`wait` 文本输出 `schedulable=` / `blocking_tasks=` 与 `action_hint=`；子命令 `pending`/`status.pending` 读取时按当前链状态刷新本执行者（仅 `entry.to === agent`、按 `compareTaskVersions` 取最高活跃版本）的调度注解副本（不等下次重投，不混入其他执行者任务）。协议与模板补「上一链合入验收 → 归档 → 再派下一单」串行纪律及验收命令 `pipefail` 警示；报告模板三行坐标已预置，测试增加契约断言。未采纳 `notifyOnArchive` 与 `reportDebounceMs`（避免污染终态快照语义、掩盖真实原地改写）。
+- **`gate-lock` 通用可靠性（G4-A 真正缺口）**：新增 `run --wait <秒>`（缺省 0 保持原 `GATE_LOCK_BUSY`；>0 只重试 `GATE_LOCK_BUSY` 的预算内等待，超时 `GATE_LOCK_WAIT_TIMEOUT` exit 1 不执行子命令）与 `--max-hold-seconds <秒>`（持有者自身子进程上限，非锁 TTL；POSIX 独立进程组 `SIGTERM→SIGKILL`，退出时补杀组内残留，确认子进程退出后才释放本持有者根锁、未确认退出持续补杀不放锁；POSIX 重入显式拒绝独立 `--max-hold-seconds`（`GATE_LOCK_REENTRANT_HOLD_LIMIT`，要求统一设在外层根命令以避免部分杀树残留，外层根组超时仍覆盖嵌套子进程），Windows 重入 `taskkill /T /F`；抛 `GATE_LOCK_HOLD_TIMEOUT`）。POSIX 对 `SIGHUP`/`SIGQUIT` 代为转发到子进程组并兜底 SIGKILL。参数严格十进制校验并拒绝重复 flag。锁记录与 `status` 增加 `script_sha` / `scriptSha`；新增旁路滚动审计（按锁名派生：默认 `gate.lock` → `gate.history.jsonl`，其他 `<名>.history.jsonl`，256 KiB 滚动 `.1`，best-effort 不阻塞仲裁、不记 token）与只读 `history [--limit N]` 子命令；框架仓 `.gitignore` 补 `scripts/.run/`。`roadmap` 投影补齐 `blocking` 字段真实接线。显式配置损坏 fail-closed、`stateDir` 相对路径校验与 `isMainModule` realpath/UNC 处理经核对上游本已具备，不重复添加。**未采纳 G4-B 自动按哈希 re-exec 主仓脚本与薄入口拆分**：锁路径已锚定主仓，隐式替换执行脚本会引入路径假设与代码替换风险，且破坏单文件隔离测试；跨树脚本一致性改由 `script_sha` 诊断 + 归档后 `worktree-sync` 保证。
+- **治理配置化扩展（G5 改良版）**：`teamwork.config.json` 与 `--answers` 新增 `governanceProfile: "default" | "review-strict"` 和 `extraGovernanceRules: string[]`（省略保留既有值，显式 default/`[]` 清空，写盘 trim 归一）。治理规则生成在核心精简段之外的**独立受管段** `<!-- agentTeamWork:governance:START/END -->`，不占用核心段预算（核心段仅把重挂指引改为 `nextAfterSequence`，标准联邦+roadmap 夹具实测约 4463B/50 行 ≤ 4500B/50 行；50 行已满，后续加行须先精简）。预算上限：20 条、单条 200 码点、总 6000 字节、40 行；`--inspect` 与所有 `--plan` 输出 `agentsBlockBudget`（含 `available`/`coreOk`，配置不可用时数值为 `null`、`governance.ok:null` 不假绿），治理段超预算以 `INIT_GOVERNANCE_BUDGET_EXCEEDED` 在写盘前阻断、绝不静默截断；非法换行/控制字符（含 U+0085/U+2028/U+2029）/`<!--`/`-->` 按 `INIT_CONFIG_INVALID` 阻断。受管标记（核心与治理两组）损坏（孤立、重复、逆序、交叉）一律以 `INIT_AGENTS_MARKERS_CORRUPT` fail-closed 零写盘阻断；插入/清除按原文件 EOL 精确逆运算，段外手写规则与连续空行逐字保留，未跟踪或 CRLF AGENTS 重跑不误报 `INIT_SHARED_FILE_DIRTY`。完整 `review-strict` 规则定义见 `docs/protocol.md`。
+
+### 验证
+
+- smoke 251 + lifecycle 17 + watcher-review 80 + integration-review 60，共 408 项测试。
+
 ## [0.4.1] - 2026-12-29
 
 ### 新增
@@ -211,7 +231,7 @@
   设计文档默认外置（`roadmap.designDir`，默认 `../design`）
 - `init` 开箱即用：名册/信箱骨架/框架随仓分发/AGENTS 注入/设计目录惰性模板
 
-[Unreleased]: https://github.com/Zehee/agentTeamWork/compare/v0.4.1...HEAD
+[0.5.0]: https://github.com/Zehee/agentTeamWork/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/Zehee/agentTeamWork/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Zehee/agentTeamWork/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/Zehee/agentTeamWork/compare/v0.3.0...v0.3.1

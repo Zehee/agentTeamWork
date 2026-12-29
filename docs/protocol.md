@@ -108,6 +108,33 @@
   序号数值升序逐条归档**，任一移动失败即停止该组后续移动；不得提前归档未 ack notice，不得删除归档历史。
   模板见 `templates/notice-template.md`。
 
+### 治理扩展与 review-strict profile（governanceProfile / extraGovernanceRules）
+
+项目级治理规则通过 `teamwork.config.json` 配置（也可在 `init --answers` 同名给出）声明，**不需要改 `init.mjs` 或模板**：
+
+- `governanceProfile`：`'default'`（默认）或 `'review-strict'`。`review-strict` 官方规则完整定义如下：
+  1. **发布前事实核查**：任务书每条基线事实断言须标明 `主脑读码核实（文件:行号）` 或 `主脑实测（探针构造与落点）`；
+     读码不可定论项（终态可达性、精确异常类型、精确计数等）主脑发布前先在临时目录跑探针核实（重负载经 gate-lock、用完清理），
+     与基线冲突先修订任务书条款再派单，不留给执行者停工兜底。
+  2. **测试分级**：执行者只跑与改动直接相关的针对性测试文件/用例（经 gate-lock 互斥）；全量回归由主脑在合入验收时统一执行。
+     纯代码单元测试与项目要求的快速门禁不受全量测试限制，全量门禁的具体命令由项目任务书/协议指定。
+- `extraGovernanceRules`：单行纯文本规则数组（缺省 `[]`）。元素须非空、写盘前 trim、不得含换行/控制字符（含 C0/C1、U+0085、
+  U+2028、U+2029）或 `<!--`、`-->` 标记；以纯文本 bullet 渲染，不执行任何命令。`answers` 中省略这两个字段 = 保留既有配置；
+  显式 `governanceProfile:"default"`、`extraGovernanceRules:[]` = 清空对应定制。
+- **双受管段隔离与标记 fail-closed**：核心段 `<!-- agentTeamWork:START/END -->` 保持精简约束（标准夹具 ≤50 行、≤4500 字节），
+  自定义/扩展规则写入紧随核心段 END 之后的独立受管段 `<!-- agentTeamWork:governance:START/END -->`（上限：20 条规则、单条 ≤200
+  Unicode 码点、总计 ≤6000 字节、≤40 行）。默认 `default` + 空数组时不生成治理扩展段；配置清空后重跑 init 精确还原（按原文件多数 EOL
+  渲染核心段与治理段（CRLF/LF 多数决），段外手写规则、连续空行乃至核心 END 后紧接无换行文字的边界均逐字保留）。init 在 `--inspect`/`--plan`/`--yes`
+  校验两套标记各自至多一对、成对且 START 在 END 前、治理段必须依附核心段存在且位于核心 END 之后、不与核心段重叠；孤立、重复、逆序、交叉或「只有治理段
+  无核心段」标记一律在 `blockers` 返回 `INIT_AGENTS_MARKERS_CORRUPT` 并零写盘阻断。`--plan`/`--yes` 还会同时检查 **HEAD 与索引（`:AGENTS.md`）** 中的
+  标记完整性：任一位置标记损坏即报 `INIT_AGENTS_MARKERS_CORRUPT` 拒绝覆盖暂存区或历史版本，绝不猜测配对或误删段外内容。
+- **预算预检不静默截断**：`init --inspect` 与所有 `--plan` 结果（含 blocked）输出 `agentsBlockBudget` 对象：核心指标为
+  `available / bytes / maxBytes / lines / maxLines / coreOk`（不可计算时 `available:false` 且 `bytes/lines/coreOk` 为 `null`，如配置损坏或
+  本机段未登记）；`governance` 含 `available / bytes / maxBytes / lines / maxLines / rules / maxRules / maxRuleChars / ok / issues`
+  （配置不可用时 `available:false`、`ok:null` 与数值 `null`）。只有 `governance.available && governance.ok === false` 才在 `blockers`
+  返回 `INIT_GOVERNANCE_BUDGET_EXCEEDED` 并在 `--yes` 写盘前拒绝；核心段指标仅透明披露（不阻断正常长路径/host）。治理规则含非法字符或未知字段
+  按 `INIT_CONFIG_INVALID` 阻断。
+
 ## 4. 报告（执行者 → 主脑）
 
 报告必录：
@@ -144,7 +171,7 @@
 - watcher 正常事件退出前默认创建继任进程，并将每代综合通知原子写入有界 outbox。
   Agent 把 `mailbox-watch.mjs wait --after-sequence <已处理序号>` 作为受跟踪后台任务；
   新序号通知落盘时 wait 输出并退出，从而唤醒 Agent。收到唤醒后先 `ensure`，处理并 ack，
-  再以本次序号重新运行 wait。收到 `stop` 后 watcher 与 wait 均退出。
+  再以 `ack` 返回的 `nextAfterSequence` 重新运行 wait。收到 `stop` 后 watcher 与 wait 均退出。
   配置、身份、锁或状态损坏不自动重启；瞬时信箱错误有限退避重试。
 - outbox 只保留**可投递**的通知：pending 存在时只保留当前 pending 的文件，pending 为空时只保留
   无需 ack 的通知；合并新事件取代旧 pending、`ack`（CLI 写入即清）、worker 消费 ack、以及每次扫描
@@ -155,7 +182,7 @@
   `WATCH_ACK_MISMATCH`，不会把 pending 当作已 ack 而永久跳过。
 - **整体清空即重置**：状态文件与 outbox 同时被清空后序号从 1 重新开始（无其它隐式兜底）。持旧游标
   的 `wait --after-sequence <N>`（N 大于当前序号）会显式失败 `WATCH_AFTER_SEQUENCE_AHEAD`，不会
-  静默跳过新通知；恢复流程应先 `status` 取 `sequence`（或用 `--after-sequence 0`）再重新起 `wait`。
+  静默跳过新通知；恢复流程优先用 `--after-sequence 0`（`wait` 会跳过不可投递旧文件并交付当前 pending）或先处理 pending。
 - `wait` 必须作为**宿主 Agent 会话的受跟踪后台任务**运行：游离/脱管的 node 进程即使收到通知
   退出也不会唤醒会话。自检：确认 `wait` 由当前会话的后台任务工具启动、且在任务列表中可见。
 - `status` 的 `waitPresences` 数组列出**本 stateDir 内**落了 presence 的 `wait` 进程
@@ -180,8 +207,9 @@
   起 `wait`。两种情况都要求每次 ack 后以**刚 ack 的那一批**的序号重挂（不要按当前最大序号去猜）、
   交报告结束回合前确认其仍在运行。这些字段在**输出前重读一次状态**后给出；重读失败退回 `ensure` 开头的
   快照（`delivered` 分支还会并入已投递事件自身的序号与通知 id，保证不低于它），**不会**让已布好防的
-  `ensure` 变成失败。重读后的值仍可能与随后发生的并发变化有偏差：拿到 pending 就先读、先 ack，再按返回的
-  `pendingSequence` 重挂；`ack` 返回 `superseded` 时改查 `pending` 取新批次。
+  `ensure` 变成失败。重读后的值仍可能与随后发生的并发变化有偏差：拿到 pending 就先读、先 ack，再按 `ack` 返回的
+  `nextAfterSequence` 重挂；`ack` 返回 `superseded` 时改查 `pending` 取新批次。`ensure` 与 `status`/`pending` 同样
+  过滤已落盘 ack 的 pending。
 - `wait` 可能以非零退出并把 `watch_error=...` 写到 **stderr**（如 `WATCH_WORKER_DEAD`、
   `WATCH_STATE_CORRUPT`）；收到 `stop` 时以 exit 0 输出 `{"status":"stopped"}`。两者都不是通知：
   消费者必须先检查退出码与 stdout 是否为通知格式再处理。
@@ -195,7 +223,7 @@
   适合跨树查状态，但在本树布防若填错花名会静默指向他人信箱，务必填本人花名。从执行树调用与从主仓调用
   解析到的身份与默认参数可能不同，混用会形成同身份两条 worker 链互踢。
 - 发现同身份多实例时的标准收敛：`stop`（显式 `--state-dir`）→ 核实无同身份残留 node 进程 →
-  `ensure` → `pending`/`ack` → `wait --after-sequence <本次已 ack 或最近已处理的序号>`（有 pending 先按上文
+  `ensure` → `pending`/`ack` → `wait --after-sequence <ack 返回的 nextAfterSequence 或最近已处理序号>`（有 pending 先按上文
   处理，不要用「当前最大序号」）。worker 换代时先写交接标记
   （`<mode>-<agent>.handover`，继任者落锁即清除）、再拉起继任者、最后释放锁；继任者落锁前仍有约
   0.2–1 秒无锁窗口——**v0.3.1 起的等待与接管规则见下文「读者按 `state` 决策」条目**（v0.2.6 的
@@ -209,8 +237,8 @@
   仅 worker 缺失/不运行或 pending 无人消费时触发。需要恢复时优先定位该成员的原 Agent 会话。
   ② 仅在用户单独明确授权桌面 GUI 自动化后（不包含在任何「全部默认」或初始化总授权中），主脑可使用
   Computer Use 或同等「能看屏 + 模拟键鼠」能力定位该成员已有会话，按模式提醒：
-  自动模式执行 `ensure` → 读取 `pending` 整批并保存计划/TODO 后 `ack` → 以实际已 ack 批次的
-  `sequence` 重挂当前会话受跟踪 `wait`；人工模式执行 `ensure` → `pending` → 保存计划 → `ack`
+  自动模式执行 `ensure` → 读取 `pending` 整批并保存计划/TODO 后 `ack` → 以 ack 返回的 `nextAfterSequence`
+  重挂当前会话受跟踪 `wait`；人工模式执行 `ensure` → `pending` → 保存计划 → `ack`
   → 继续手动 `pending` 轮询，不挂 `wait`。随后核对 `currentAssignments` 与工作树现状再继续原任务。
   优先恢复原会话，不开重复窗口；主脑不得代成员 ack，也不得借「继续」扩任务、改 R/v、重置、强制换基、
   重做已完成报告或推送。
@@ -252,11 +280,35 @@
   `stop` 文件 > 锁 running > `handover`（`status` 输出原始字段、不做掩盖）。
 - `ack` 定点操作幂等：已确认 id 返回 exit 0 + `already_acknowledged`；本 watcher 发出过但已被后继批次
   取代的 id 返回 exit 0 + `superseded` 与 `supersededBy`，**不会顺带 ack 后继通知**，主脑读取后继后仍须
-  显式 ack 新 id。确认/取代历史在投递状态中各有界保留最近 100 条。完全未知或伪造 id 才以
-  `WATCH_ACK_MISMATCH` 非零失败；此时改查 `pending` 取当前 `id`/`sequence`，不要盲目循环 ack。
-  `status` 顶层也带 `sequence`，无 pending 时用它或最近一次 `event.sequence` 重新 `wait`。
-- `task_archived` / `report_archived` 属终态生命周期通知：若 `currentAssignments` 为空且无新任务，
-  只需 ack 并以本次 `event.sequence` 重新 `wait`，无需再做实现工作。
+  显式 ack 新 id。确认与取代记录各有界保留最近 100 条（`ack` 文件的非当前 pending 副本也会在消费/取代后按约 300s 清理），
+  超出该有界窗口后才重放的旧 id 可能按未知 id 报 `WATCH_ACK_MISMATCH`（非零退出）；此时改查 `pending`，不要盲目循环 ack。
+  worker 在 consume 之后、confirm 之前收到旧 pending 的迟到 ack 落盘时，`confirm` 会把它并入确认历史（不记 superseded）。
+  为彻底消除「检查后才落盘」与「先删文件后写 state 崩溃」两类窗口，常驻 worker 每次扫描 `consumeAcknowledgements` 会把超过 300s 的
+  非当前 ack 先解析并入内存 `acknowledgedNotifications`/`acknowledgementHistory` 并登记到 `pendingAckCleanup` 待删清单，**真正删除文件
+  （在 `finalizeAcknowledgement` 中执行）推迟到 state（或含新投递批次的 state）成功 `writeDeliveryState` 提交之后**；未 confirm 或写盘失败
+  时文件不删、下轮重新入库。非当前 ack 文件只走这条路径清理，因此任何有效 ack 在被删除前必然已进入持久磁盘历史，300s 清理后重放仍返回
+  `already_acknowledged` 与正确批次游标。
+  **ack 游标返回**：三种 exit 0 结果（`acknowledged` / `already_acknowledged` / `superseded`）都带整数 `nextAfterSequence`。
+  确认类取「被确认目标批次自身的 `sequence`」（写入 ack 文件，worker 消费后也保存在有界 `acknowledgementHistory`），
+  **绝不取重读后的 `state.sequence` 最大值**——ack 后若已并发产生新 pending，最大值会跳过新批次；`superseded` 返回被取代旧批次
+  序号，以其重挂 `wait` 会立即交付仍未确认的后继批次。极旧记录已超出有界历史时安全退回 `0`（`wait` 跳过不可投递旧文件，
+  不漏当前 pending）。`status.sequence` 仍是当前最大序号，不等于已处理游标。
+- **ack 读时一致性**：`status.pending`、子命令 `pending` 输出以及 `ensure` 观测都会在内存只读副本中调用 `hasAcknowledgement`
+  过滤已落盘 ack 的 pending；磁盘 `state` 文件的所有权仍归常驻 worker（消费 ack 后才清 `pendingNotification`）。因此 `ack`
+  同步落盘返回后立刻查 `pending` 即得 `{"status":"empty"}`（无需 sleep 等 worker），`status` 顶层 `sequence` 仍是最大序号。
+- **执行者排队与清场提示（task 模式）**：投递事件与 `pendingNotification` 在 task 模式附带 `remainingActiveTasks`
+  （当前非取消活跃任务书文件名全集）、`actionableTasks`（其中状态为「待实施/返工中」、即尚未交报告的子集）与 `actionHint`。
+  `task_appended` 单项事件另带 `schedulable`、`blockingChains`、`blockingTasks`、`triageHint`：`task_appended` 是前序活跃链已存在时
+  追加投递的新链，只要除自身外仍有「待实施/返工中」的活跃任务链（即尚未交报告的链），`schedulable=false` 并列出阻塞任务。
+  已交报告处于「待复审」的链不算执行者未完成实现工作（但主脑仍应按串行纪律复审收尾）。`wait` 文本逐事件打印
+  `schedulable=` / `blocking_tasks=`，并在有明确提示时输出 `action_hint=` 一行：含 `task_archived` 的批次若 `actionableTasks`
+  非空会明确列出可直接开工的文件名，若为空则明确提示无待实施任务、勿重做已交报告任务。`actionHint` 只在 task 模式非空时有值。
+  子命令 `pending` 与 `status.pending` 的返回还会**按当前信箱链状态实时重算只读调度注解副本**（不改写磁盘 state），因此前序在重试等待窗口内
+  刚交报告时，查询结果立即反映 `schedulable:true` 与最新 `actionHint`，无需等到下次重投。该重算只统计 `entry.to === agent` 的本执行者活跃
+  任务链（与 `buildMailboxSnapshot` 的 `acceptsEntry` 同口径，排除角色非法条目），同链多个活跃文件按 `compareTaskVersions` 加文件名平局序取最高版本，不会把他机/他执行者
+  任务算入本执行者的 `remainingActiveTasks` 或 `blockingTasks`。
+- `task_archived` / `report_archived` 属终态生命周期通知：先看 `action_hint` / `currentAssignments`；确无待实施或新任务时
+  只需 ack 并以 `ack` 返回的 `nextAfterSequence` 重新 `wait`，无需再做实现工作。
 - 执行者身份解析链：CLI 参数 > `TEAMWORK_AGENT` 环境变量 > 树内 `.teamwork-identity.json`
   > 执行树目录名映射。主脑只能由身份文件或主树（强制 host 核验）解析，CLI/环境变量
   不得指定主脑。跨机器布局一律用 `identity.mjs init --agent <花名>` 写身份文件，不靠目录名猜。
@@ -280,6 +332,11 @@
 - 换基只走 `worktree-sync.mjs sync <花名> --to <稳定SHA>`：有活跃任务/报告、取消待确认、
   脏树、未合入提交或本机信箱缺失一律拒绝；`--to` 只接受提交 SHA。禁止裸 pull、禁止任务中换基。
   推荐顺序：**上一链归档 → `worktree-sync` → 发布下一任务书**，避免先派单再把换基拦截。
+- **同一执行者串行派单纪律**：推荐「上一链合入验收 → 归档 task/report → 再投递下一任务书」。若在前序任务书
+  仍留在 `task/`（含已交报告待复审）时连投下一单，会产生 `task_appended`（视基线关系给 `merge_triage`/`todo_triage`）；
+  执行者须结合事件 `schedulable`/`blockingTasks` 与批次 `action_hint` 调度，前序未交报告时不要并发开工，前序已交报告则提醒主脑复审归档，
+  归档到达后按 `action_hint` 处理剩余活跃任务。注意 `disposition` 的 `merge_triage`/`todo_triage` 表达的是基线合并分诊关系，
+  `schedulable` 才表达当前是否有未交报告的前序实现链。
 - 执行树目录名不得与主仓目录名相同（会被解析为主树）；已注册但目录缺失（prunable）
   或与主仓同名的树，`status` 显式标记（`missing` / `conflictsMain`），`sync` 一律拒绝。
 - 执行者本地提交并自审后报告、停写；主脑复审后 `git merge --no-ff` 合主树，
@@ -291,8 +348,39 @@
 - 同机跨工作树共享一把锁（主仓 `<stateDir>/gate.lock`）：主脑跑全量门禁/长管线时，
   执行者的域门禁与针对性测试必须经 `node gate-lock.mjs run -- <命令>` 互斥，
   禁止并发重负载。
+- 验收命令若用管道查看尾部输出（如 `pytest | tail`），必须先 `set -o pipefail`，或改为无管道直接执行并用包装器检查
+  `returncode`；严禁让 `tail`/`grep` 的退出码掩盖测试失败退出码。报告首部路线坐标三行（`路线图事项` / `大事项` / `里程碑`）
+  必须各占独立一行（`templates/report-template.md` 已按此预置），不要合并成一行汇总。
+- **`run` 等待预算与自我持锁上限**：`run [--wait <秒>] [--max-hold-seconds <秒>] -- <命令...>`（`--name=value` 亦可，参数必须放在 `--` 前）：
+  - 参数严格十进制解析（拒绝十六进制 `0x`、科学计数、首尾空白与重复 flag；非零秒数最小 0.001 秒，单定时器上限 `2147483647` ms ≈ 24.8 天）。
+  - `--wait` 缺省 `0`（立即失败原样 `GATE_LOCK_BUSY`，不记 `wait_timeout`）；>0 时只在等待预算内重试可恢复的 `GATE_LOCK_BUSY`
+    （含上一代正常收尾通道未关闭），超时抛 `GATE_LOCK_WAIT_TIMEOUT`、exit 1 且**绝不执行子命令**并记一条 `wait_timeout`。
+    配置损坏（`GATE_LOCK_UNAVAILABLE`）与锁损坏（`GATE_LOCK_CORRUPT`）不重试。
+  - `--max-hold-seconds` 缺省 `0`（不设上限）；>0 是**本持有者对自己启动子进程的自我上限**，不是按锁年龄抢占他人锁的 TTL。
+    到期先向子进程组发 SIGTERM（Windows 直接强杀树）并在约 1.5s 后升级 SIGKILL；若直接子进程先响应 SIGTERM 退出，退出时立即向同进程组
+    补发 SIGKILL 清掉忽略信号的孙进程。**只有确认直接子进程退出（`exit`）才在 `finally` 释放本持有者根锁**——若子进程持续未退出则每 2s
+    持续补发 SIGKILL 并继续持有锁，绝不在子进程存活未确认时放锁放行并发。随后抛 `GATE_LOCK_HOLD_TIMEOUT`、exit 1。
+    POSIX 下非重入根子进程以独立进程组启动（`detached:true`），按负 pid 杀整组（含 pytest 多 worker 孙进程）；Windows 用 `taskkill /PID /T /F`
+    （返回码非零时回退 `child.kill`）。**同源重入边界**：为让嵌套 run 的子进程留在外层根进程组内由外层整组回收，重入子进程在 POSIX 不另建进程组；
+    为防止「内层只杀直接子进程却退出、残留孙进程在共享根锁外继续跑」的部分杀树缺口，**POSIX 同源重入 run 显式传入非零 `--max-hold-seconds` 会在
+    子命令启动前直接拒绝**（`GATE_LOCK_REENTRANT_HOLD_LIMIT`、exit 1、共享根锁保持不变，且拒绝校验在 `reenter` 历史写入之前，不产生 reenter 审计或轮转），调用方须把 `--max-hold-seconds` 统一设在最外层根
+    `gate-lock run` 上（外层整组超时回收覆盖嵌套子进程）或不设内层上限。Windows 重入可用 `taskkill /T /F` 完整杀树且不释放共享根锁。
+  - **信号边界**：POSIX 除转发 `SIGINT`/`SIGTERM` 外，还对 `SIGHUP`/`SIGQUIT` 注册处理器代为向子进程组转发并在 2s 后升级 SIGKILL，
+    避免 detached 子进程在终端断开/SSH 掉线时成为孤儿继续跑任务；子进程退出后父进程正常释放锁退出。不可捕获的 `SIGKILL`/断电无法执行清理钩子，
+    此时锁仍靠活性通道关闭与陈旧接管机制保护后续获取。`history --limit` 只接受十进制 `1..1000` 整数（默认 50）且禁止重复。
+- **锁指纹与旁路历史（只观测，不仲裁）**：锁记录含 `script_sha`（本脚本 sha256 前 12 位），`status` 顶层输出 `scriptSha` 并在
+  `record.script_sha` 给出当前持有者指纹。多工作树若 `script_sha` 不一致，应在链归档后通过 `worktree-sync` 对齐脚本——框架**不做**
+  按哈希隐式 re-exec 另一工作树脚本（避免隐式替换执行代码与破坏单文件隔离测试），锁路径本身始终锚定主仓。
+  每次获取/同源重入/释放及正等待预算超时、持锁超时按锁文件名派生历史文件（锁同目录：默认 `gate.lock` → `gate.history.jsonl`，其他如
+  `custom.lock` → `custom.history.jsonl`，避免同目录多锁混写）：记录 `acquire/release/reenter/wait_timeout/hold_timeout`、`owner`、`pid`、
+  `held_ms` 或 `waited_ms`、`script_sha` 与 `lock`（锁文件名），绝不记录 token；单文件达 256 KiB 滚动到 `<同名>.1`。
+  历史写入全部 best-effort try/catch，**绝不阻塞或改变锁仲裁与释放**；多进程并发触发轮转属 best-effort，可能少留一代或读到轻微重复/遗漏，
+  不影响互斥正确性。只读命令 `history [--limit N]`（N 默认 50、范围 1..1000，受仓内或显式绝对 `TEAMWORK_GATE_LOCK_PATH` 约束）
+  按 `.1` → 当前文件顺序合并后取末 N 条输出 `{ path, count, scriptSha, events }`，跳过损坏尾行。
+- 配置完整性：`teamwork.config.json` 存在但 JSON/字段校验失败时 `resolveLockPath` 抛 `GATE_LOCK_UNAVAILABLE`（`config-invalid`），
+  不静默退回默认 `scripts/.run`；`stateDir` 经配置层统一拒绝绝对路径、反斜杠与 `..` 段。
 - `gate-lock` 服务测试/门禁与框架写操作互斥。业务项目 10–30 分钟的生产数据回填/激活长窗口不宜长占
-  `gate-lock`，否则短 `--wait` 的针对性测试会饿死；长业务窗口应持有项目自身的生产数据写锁。
+  `gate-lock`，否则短 `--wait` 的针对性测试会排队超时；长业务窗口应持有项目自身的生产数据写锁。
 - 若测试通过仓库根数据哈希金丝雀等机制与生产数据写互斥，项目应另维护**数据写窗口标志文件**及测试包装：
   维护任务独占置标志，测试进入前在自身等待预算内等标志清除，结束清理；这与 `gate-lock` 分层，不能用
   “门禁锁空闲”推断“测试可以安全触碰生产数据根”。
@@ -300,7 +388,7 @@
   Windows 路径大小写归一，锁文件、通道前缀、旧代扫描和诊断共用该身份。不得用会随接管
   变化的 dev/ino 作长期锁身份。父目录被替换（junction/软链换指）会改变路径型锁身份并
   遗留旧代持有，替换前必须确认无持有者，禁止在持锁期间替换。仓外使用相对
-  `TEAMWORK_GATE_LOCK_PATH` 一律拒绝；仓外 `release/status` 必须显式设置绝对锁路径，
+  `TEAMWORK_GATE_LOCK_PATH` 一律拒绝；仓外 `release/status/history` 必须显式设置绝对锁路径，
   不得猜另一把锁。
 - 锁记录 = pid + owner + token + **按代独立的活性通道**（unix socket / Windows
   named pipe，Node net 内置零依赖）。通道地址由规范锁身份 + PID + token 派生，跨代不共享；
@@ -345,6 +433,18 @@
     的文件以 `CHAIN_ARCHIVE_UNPARSED_FILE` 审计提示透出；纯归档链（活跃区无任何文件）的任何不一致
     都仅审计。两者都**不阻断换基与门禁（含 `check-roadmap --strict`）**，仅供审计；旧链续做
     （归档 R1 + 活跃 R2）因此不再被历史卡住。
+- **阻断性单一事实源**：每条链 JSON 显式带 `blocking: boolean`（等价于 `status === '异常'`，即存在涉及活跃条目的致命 `errors`）；
+  `collectChains` 汇总 `blockingCount`（阻断链数）与 `hasBlockingAbnormal`（`blockingCount > 0`，仅指链级阻断）。
+  `chain-status` 退出码、`worktree-sync` 异常链过滤、`check-roadmap` / `roadmap-status` / 路线事项异常推导均同源消费 `blocking`；
+  `worktree-sync` 另把活跃区未解析文件 `problems` 计入 `localMailbox.abnormal`。`--chain` 过滤后会重算该 scope 的阻断计数。
+  由于纯归档链在 `deriveChain` 中已不可能产出 `errors`/`status:'异常'`，消费方**无需**再叠加自造的 `area === 'active'` 过滤补丁。
+- **`doctor` 行动项与归档审计分流**：默认只把 `archiveWarnings`（链 `CHAIN_ARCHIVE_*` 与路线图自身的归档审计项，去掉已由 chain 覆盖的重复项）
+  作为 `severity:"info"` 审计备注放入 `auditNotes` 与 `issues`（全量数组），另提供纯行动项数组 `actionIssues`（仅 error/warning）；
+  `summary.warnings`、`summary.errors`、`summary.status`、`summary.ok`、`exitCode` **只由行动项计算**，另给 `summary.auditNotesCount`。
+  因此纯历史归档噪音不再让 `doctor` 常态化 exit 1，也不再让 `summary.ok` 因历史审计为 false；`worker-only` 等真实告警立即可见。
+  `ROADMAP_ARCHIVED_BUT_OPEN` 属于活路线图上仍需主脑收尾清理的非归档 warning（在普通 check-roadmap 中非 strict 不红，但确属待办），
+  默认**保留为 warning** 不塞入审计桶。需要把归档审计也升级为告警时显式加 `doctor --audit`（审计项按 warning 计入 summary 与退出码）。
+  对只读的旧版仓内 `chain-status` 缺 `blocking` 字段时，`doctor` 回退按 `status === '异常'` 兼容解释。
 - 事项完成只以出口验收并撤出活路线图为准。路线治理的三层模型、活路线图约定与
   归档撤出见可选模块 `docs/roadmap.md`（配置 `roadmap` 块启用）；不启用该模块的
   项目路线图治理自择，任务书/报告的路线坐标三行仍为必录。

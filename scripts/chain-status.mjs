@@ -73,6 +73,8 @@ export function collectChains(mailboxRoot, config, machine = null) {
     return {
       machine: machine?.id ?? null,
       chains: [],
+      blockingCount: 0,
+      hasBlockingAbnormal: false,
       problems: [{ code: 'CHAIN_MAILBOX_MISSING', detail: `信箱域目录不存在：${mailboxRoot}（未初始化或目录被移动）` }],
       warnings: [],
       archiveWarnings: [],
@@ -144,7 +146,15 @@ export function collectChains(mailboxRoot, config, machine = null) {
     }
   }
   results.sort((a, b) => a.base.localeCompare(b.base));
-  return { chains: results, problems, warnings: [], archiveWarnings };
+  const blockingCount = results.filter((chain) => chain.blocking).length;
+  return {
+    chains: results,
+    blockingCount,
+    hasBlockingAbnormal: blockingCount > 0,
+    problems,
+    warnings: [],
+    archiveWarnings,
+  };
 }
 
 function deriveChain(chain, coordinator) {
@@ -233,7 +243,11 @@ function deriveChain(chain, coordinator) {
     currentRevision: currentTask?.revision ?? null,
     version: currentTask ? taskVersionLabel(currentTask) : null,
   };
-  const withNotes = (value) => (archiveNotes.length > 0 ? { ...value, archiveNotes } : value);
+  const withNotes = (value) => ({
+    ...value,
+    blocking: value.status === '异常',
+    ...(archiveNotes.length > 0 ? { archiveNotes } : {}),
+  });
   if (errors.length > 0) return withNotes({ ...result, status: '异常', errors });
   if (active.length === 0) {
     return withNotes({
@@ -359,6 +373,8 @@ async function main() {
     let found = false;
     for (const scope of scopes) {
       scope.chains = scope.chains.filter((chain) => chain.base === only);
+      scope.blockingCount = scope.chains.filter((chain) => chain.blocking).length;
+      scope.hasBlockingAbnormal = scope.blockingCount > 0;
       scope.archiveWarnings = (scope.archiveWarnings ?? []).filter((warning) => warning.base === only);
       if (scope.chains.length > 0) found = true;
     }
@@ -370,7 +386,7 @@ async function main() {
     console.log(scopes.map((scope) => formatScope(scope, onlyMachine === null && scopes.length > 1)).join('\n\n'));
   }
   const hasError = scopes.some((scope) =>
-    scope.chains.some((chain) => chain.status === '异常') || scope.problems.length > 0);
+    scope.chains.some((chain) => chain.blocking) || scope.problems.length > 0);
   return hasError ? 1 : 0;
 }
 

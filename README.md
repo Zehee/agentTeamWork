@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/badge/license-MIT-6366F1.svg?style=flat)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%E2%89%A518-22D3EE.svg?style=flat&logo=nodedotjs&logoColor=white)](#mechanisms)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-FBBF24.svg?style=flat)](#features)
-[![Tests](https://img.shields.io/badge/tests-401%20passed-22C55E.svg?style=flat)](#verification)
+[![Tests](https://img.shields.io/badge/tests-408%20passed-22C55E.svg?style=flat)](#verification)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-8E9BD0.svg?style=flat)](#)
 [![Tag](https://img.shields.io/github/v/tag/Zehee/agentTeamWork?label=tag&color=6366F1&style=flat)](https://github.com/Zehee/agentTeamWork/tags)
 
@@ -61,7 +61,7 @@ agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报
 
 **适合你，如果：** 你有多个 Agent 会话、多台机器要并行改同一个仓库；你要每一次派单、每一份报告、每一条命令证据都留在 Git 里可审计；你不接受「Agent 说它做完了」这种自述。
 
-> 从一个真实电商中台项目的多 Agent 协作实践中提炼而来。全部机制经 **401 项端到端测试**实测：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次、同名工作树，预期全部被显式拒绝。
+> 从一个真实电商中台项目的多 Agent 协作实践中提炼而来。全部机制经 **408 项端到端测试**实测：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次、同名工作树，预期全部被显式拒绝。
 
 <a id="features"></a>
 
@@ -86,7 +86,7 @@ agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报
 </tr>
 <tr>
 <td>⚙️ <b>零依赖开箱即用</b><br>仅 Node ≥ 18 内置模块 + git；<code>init</code> 一条命令接入目标仓库，运行所需框架副本随仓分发、仓内自洽。</td>
-<td>🧪 <b>测试即契约</b><br>401 项端到端测试：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次，预期全部显式拒绝。</td>
+<td>🧪 <b>测试即契约</b><br>408 项端到端测试：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次，预期全部显式拒绝。</td>
 </tr>
 </table>
 
@@ -100,7 +100,7 @@ agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报
 
 1. **主脑拆解** —— 把大任务写成任务书（含验收标准与路线坐标），投入本机信箱 `task/`。
 2. **watcher 综合投递** —— 快照差分识别新增、追加、更新、取消与协调通知，通知写入有界 outbox；`wait` 作为受跟踪后台任务，在新通知落盘时输出并退出。
-3. **执行者接收调度** —— `ensure` 拉起常驻 worker（布防还需会话内受跟踪的 `wait`），被 `wait` 唤醒后接住整批并 `ack`，再以本次序号重新 `wait`；旧 id 幂等返回已确认或已被取代，不会误 ack 新通知。
+3. **执行者接收调度** —— `ensure` 拉起常驻 worker（布防还需会话内受跟踪的 `wait`），被 `wait` 唤醒后接住整批并 `ack`，再以 `ack` 返回的 `nextAfterSequence` 重新 `wait`；旧 id 幂等返回已确认或已被取代，不会误 ack 新通知。
 4. **执行者实施** —— 在自己的固定工作树上干活，交回报告 + **真实命令证据**（不以自述代替证据）。
 5. **主脑复审合入** —— 看实际差异复审；通过则在 gate-lock 互斥保护下换基、合入、推送。
 6. **进度随时可查** —— `chain-status` 从信箱文件推导全局任务链；异常显式红。
@@ -141,11 +141,11 @@ agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报
 | 花名名册 | `lib/teamwork-config.mjs` | agent id 即花名，名册是唯一身份事实源 |
 | 主脑机器绑定 | 所有主脑入口 | 主脑只能是负责人机器上的那个 agent，强制核验 |
 | 本机身份 | `identity.mjs` | 跨机器布局用身份文件声明「这棵树是谁」 |
-| 版本化信箱 | `mailbox-watch.mjs` + `lib/task-protocol.mjs` | R/v/cancel + 非合同 notice；快照差分 + 综合列表 + 幂等 ack + 自动继任；换代交接走显式状态机（标记 `state`），换代失败显式告警并落 `failed`，`status` 暴露 `handover` / `handoverCorrupt` |
-| 换基 | `worktree-sync.mjs` | 只接受 SHA；活跃任务/脏树/未合入/缺失或同名树一律阻塞 |
-| 门禁互斥 | `gate-lock.mjs` | 同机跨树一把锁；活性通道 + token 握手，全平台统一（含 macOS 嵌套重入） |
-| 状态推导 | `chain-status.mjs` | 信箱即状态；异常显式红，不猜测 |
-| 只读体检 | `doctor.mjs` | 只读巡检 config / 运行文件 / chain / worktree / roadmap / 本机 watcher：区分 configured / workerRunning / waitObserved / blocked，`worker-only` 为未完全布防（`waitObserved` 只证明本机进程）；`summary.ok` 仅 `status=ok` 为 true，旧版复制残留以 warning+清单披露；退出码 0/1/2 |
+| 版本化信箱 | `mailbox-watch.mjs` + `lib/task-protocol.mjs` | R/v/cancel + 非合同 notice；快照差分 + 综合列表 + 幂等 ack（返回 `nextAfterSequence`，`status`/`pending` 即时隐藏已落盘 ack 批次）+ 自动继任；`task_appended` 显式 `schedulable` 与归档 `actionHint`；换代交接走显式状态机 |
+| 换基 | `worktree-sync.mjs` | 只接受 SHA；活跃任务/脏树/未合入/缺失或同名树一律阻塞；与链推导共用 `chain.blocking` 单一事实源 |
+| 门禁互斥 | `gate-lock.mjs` | 同机跨树一把锁；活性通道 + token 握手；`--wait` 等待预算与 `--max-hold-seconds` 自我超时杀整棵进程树；`script_sha` 与 `gate.history.jsonl` 旁路审计 |
+| 状态推导 | `chain-status.mjs` | 信箱即状态；`blocking` 显式导出活跃异常、纯归档历史仅作 `archiveWarnings` 审计，不猜测 |
+| 只读体检 | `doctor.mjs` | 只读巡检 config / 运行文件 / chain / worktree / roadmap / 本机 watcher：区分 configured / workerRunning / waitObserved / blocked；纯归档审计归入 `auditNotes`（info，不计默认 warnings 与退出码，`--audit` 可升级），行动 warning 保留；`summary.ok` 仅 `status=ok` 为 true，退出码 0/1/2 |
 | 路线治理（可选） | `roadmap` 配置 + `roadmap-status.mjs` / `check-roadmap.mjs` | 三层坐标、双轴事项态、open_questions 闸与坐标机检；只读不写回 |
 
 ### 初始化与配置如何工作
@@ -176,8 +176,13 @@ Git 边界由计划显式表达：`init` 只生成文件与计划，`commitPaths
 
 运行时的身份与布防也分层：执行树用 `.teamwork-identity.json` 声明「这棵树是谁」；`ensure` 维持常驻 worker，
 当前会话的受跟踪 `wait` 负责唤醒，两者齐全才是自动布防闭环。`worker-only` 表示未完全布防，
-`doctor` 的 `summary.ok` 仅在无 warning/error 时为 true。默认 watcher 状态目录是
-`<主仓>/<config.stateDir>/mailbox-watch`；执行者显式 `--agent` 优先于身份文件，主脑身份只能由主树/身份文件解析。
+`doctor` 的 `summary.ok` 仅在无行动 warning/error 时为 true（纯归档审计在 `auditNotes` / `auditNotesCount` 中透明保留，默认不影响退出码；`--audit` 可升级为告警）。
+默认 watcher 状态目录是 `<主仓>/<config.stateDir>/mailbox-watch`；执行者显式 `--agent` 优先于身份文件，主脑身份只能由主树/身份文件解析。
+
+下游项目治理规则无需再 patch `init.mjs`：`teamwork.config.json`（或 `--answers`）支持 `governanceProfile: "default" | "review-strict"`
+与 `extraGovernanceRules: [...]`。它们生成在核心精简段之外的**独立受管治理段**，不挤占核心段 4500B/50 行预算；`init --inspect` 与 `--plan`
+输出 `agentsBlockBudget` 预检（含 `available` 标志，配置不可用时为 `false` 而非假绿），治理段超预算（`INIT_GOVERNANCE_BUDGET_EXCEEDED`）、非法字符或受管标记损坏（`INIT_AGENTS_MARKERS_CORRUPT`）在写盘前阻断，绝不静默截断，段外手写规则与原 EOL 空白完整保留。
+完整规则定义见 `docs/protocol.md` §3「治理扩展与 review-strict profile」。
 
 这些工具都返回机读状态。例如 `chain-status` 从文件信箱推导任务队列，watcher 输出通知和当前任务总表，
 `ack` 只确认已接住批次：
@@ -187,7 +192,7 @@ Git 边界由计划显式表达：`init` 只生成文件与计划，`commitPaths
 待复审  fix-cache（R0v0） → neko
 notification=nf-… sequence=1 agent=neko mode=task
 current=add-login … state=active
-{"status":"acknowledged","notificationId":"nf-…"}
+{"status":"acknowledged","notificationId":"nf-…","nextAfterSequence":7}
 ```
 
 初始化 answers 字段、手工命令、提交/建树与初始化异常恢复见
@@ -201,9 +206,11 @@ current=add-login … state=active
 
 ```bash
 node scripts/gate-lock.mjs run -- <command...>  # 推荐：自动获取、执行并释放
+node scripts/gate-lock.mjs run --wait 300 --max-hold-seconds 1800 -- <command...>  # 预算内等锁 + 自我超时杀整棵子进程树（--max-hold 请设在最外层根命令，POSIX 重入内层拒绝单独设此参数）
 node scripts/gate-lock.mjs acquire <owner>      # 常驻持锁，打印含 token 的 JSON
 node scripts/gate-lock.mjs release --token=<t>  # 通知 acquire 持有者自行释放
-node scripts/gate-lock.mjs status               # 只读查看脱敏后的锁记录
+node scripts/gate-lock.mjs status               # 只读查看脱敏锁记录与 script_sha
+node scripts/gate-lock.mjs history --limit 50   # 只读查看最近锁事件（acquire/release/timeout/reenter）
 ```
 
 `acquire` 必须保持进程常驻且不接受同源重入；`release` 通过认证通道通知持锁进程，
@@ -213,7 +220,8 @@ node scripts/gate-lock.mjs status               # 只读查看脱敏后的锁记
 
 相对锁路径统一按主仓根解析；锁身份经父目录 realpath 与平台路径规范化，锁文件、通道
 前缀和旧代扫描共用该身份。每代通道按规范锁身份 + PID + token 独立派生。仓外执行
-`release/status` 必须显式设置 `TEAMWORK_GATE_LOCK_PATH`。错误和 `status` 输出脱敏；
+`release/status/history` 必须显式设置 `TEAMWORK_GATE_LOCK_PATH`。`--max-hold-seconds` 是持有者对自己子进程的自我上限（非锁 TTL），
+POSIX 按独立进程组（含 SIGHUP/SIGQUIT 转发）、Windows 按进程树终止，确认子进程退出后再释放本持有者锁；历史文件按锁名派生（默认 `gate.lock` 对应 `gate.history.jsonl`，256 KiB 滚动）只作旁路审计不参与仲裁。错误和 `status` 输出脱敏；
 只有 `acquire` 在创建持有关系时输出一次释放所需 token。
 
 生产数据回填/激活等长业务窗口应使用项目自身的数据写锁与窗口标志，不长占 `gate-lock`；
@@ -272,14 +280,14 @@ node scripts/gate-lock.mjs status               # 只读查看脱敏后的锁记
 |---|---|---|
 | `smoke.mjs` | 251 | 身份 / 监控 / 锁 / 换基 / 链状态 / init / roadmap / fail-closed |
 | `lifecycle.test.mjs` | 17 | 版本更新 / notice 生命周期 / 取消 / 归档 / 快照 / ack / 自动继任 / 异步收信 |
-| `watcher-review.test.mjs` | 77 | 通知可见性 / notice 序号 / ack 幂等与竞态 / 多异常 / 扫描竞态 / stop / outbox 清理 / presence 严格匹配与清理 / 交接标记 v2 与 status handover / 换代状态机决策与 wait 运行期顺延 |
-| `integration-review.test.mjs` | 56 | roadmap / init（inspect/plan/force/copy）/ chain / 换基 / doctor / 配置 / 文档与引导契约回归 / 发布一致性 |
+| `watcher-review.test.mjs` | 80 | 通知可见性 / notice 序号 / ack 幂等与 nextAfterSequence 游标 / 迟到 ack 与实时排队提示 / 扫描竞态 / outbox 清理 / presence / 交接状态机 |
+| `integration-review.test.mjs` | 60 | roadmap / init（含治理 profile、预算与标记安全）/ chain blocking / 换基 / doctor 审计分流 / gate-lock 超时与审计历史 / 发布一致性 |
 
 ```bash
 node scripts/test/smoke.mjs              # 251 例端到端冒烟
 node --test scripts/test/lifecycle.test.mjs        # 17 例生命周期
-node --test scripts/test/watcher-review.test.mjs   # 77 例 watcher 审查回归
-node --test scripts/test/integration-review.test.mjs   # 56 例集成审查回归
+node --test scripts/test/watcher-review.test.mjs   # 80 例 watcher 审查回归
+node --test scripts/test/integration-review.test.mjs   # 60 例集成审查回归
 ```
 
 临时仓真跑（不是 mock），含故障注入：破坏身份、删锁文件、伪造轮次、同名工作树等，

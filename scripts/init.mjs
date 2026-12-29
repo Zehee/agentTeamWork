@@ -34,6 +34,8 @@
 //                  "designDir": "...", "file": "...", "milestonesDir": "..." },
 //                                                 // enable 必须三字段；也接受直接写三字段
 //     "transport": { "mode": "keep" | "disable" | "fetch" },
+//     "governanceProfile": "default" | "review-strict", // 可选；省略保持既有配置
+//     "extraGovernanceRules": ["单行短规则", ...],   // 可选；显式 [] 清空，生成独立治理扩展段
 //     "commitAuthorized": true | false,            // 默认 true；只影响 nextActions 计划
 //     "createWorktrees": true | false              // 默认 false；只影响 worktrees/nextActions 计划
 //   }
@@ -60,12 +62,22 @@ import {
 import { resolveRoadmapPaths } from './lib/roadmap.mjs';
 
 export const FRAMEWORK_NAME = 'agentTeamWork';
-export const FRAMEWORK_VERSION = '0.4.1';
+export const FRAMEWORK_VERSION = '0.5.0';
 
 const scriptsSrc = path.dirname(fileURLToPath(import.meta.url));
 const frameworkRoot = path.resolve(scriptsSrc, '..');
 const AGENTS_START = '<!-- agentTeamWork:START -->';
 const AGENTS_END = '<!-- agentTeamWork:END -->';
+const GOVERNANCE_START = '<!-- agentTeamWork:governance:START -->';
+const GOVERNANCE_END = '<!-- agentTeamWork:governance:END -->';
+export const AGENTS_BLOCK_LIMITS = Object.freeze({
+  maxBytes: 4500,
+  maxLines: 50,
+  governanceMaxBytes: 6000,
+  governanceMaxLines: 40,
+  governanceMaxRules: 20,
+  governanceMaxRuleChars: 200,
+});
 
 function fail(code, message) {
   const error = new Error(message);
@@ -316,7 +328,7 @@ function isInRepositoryFrameworkSelfCopy(sourceRoot, targetRoot, repoRoot) {
 }
 
 function hasControlChars(value) {
-  return /[\u0000-\u001f\u007f]/.test(String(value ?? ''));
+  return /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(String(value ?? ''));
 }
 
 function dirHasNonGitkeepContent(dir) {
@@ -702,7 +714,7 @@ function agentsSection(answers, scriptRel, scopeRel, machineId, roadmap) {
 ### 监控布防
 - **自动模式（默认）闭环 = 常驻 worker（ensure）+ 当前会话受跟踪 wait。** 启动/恢复先执行
   \`${run('mailbox-watch.mjs')} ensure\`；游离进程不能唤醒会话。通知：ensure → 接住整批/保存计划
-  → ack → 按已 ack 序号重挂 wait；回合结束/交报告前查 alive wait。人工 pending 模式不挂 wait，
+  → ack → 按返回 nextAfterSequence 重挂 wait；回合结束/交报告前查 alive wait。人工 pending 模式不挂 wait，
   按 pending → 保存计划 → ack 闭环，worker-only 属预期。
 - **ack 幂等**：already_acknowledged 已确认；superseded 须读取 supersededBy 并显式 ack 新 id；
   仅未知/伪造 id 报 WATCH_ACK_MISMATCH，不得盲目循环 ack。
@@ -736,22 +748,172 @@ function agentsSection(answers, scriptRel, scopeRel, machineId, roadmap) {
 ${AGENTS_END}`;
 }
 
+function governanceSection(config, scriptRel) {
+  const profile = config?.governanceProfile ?? 'default';
+  const rules = Array.isArray(config?.extraGovernanceRules) ? config.extraGovernanceRules : [];
+  if (profile === 'default' && rules.length === 0) return '';
+  const docsRel = `${toPosix(scriptRel)}/docs`;
+  const lines = [
+    GOVERNANCE_START,
+    '## 项目治理扩展（agentTeamWork）',
+    '',
+    '> 本段由 init.mjs 按 teamwork.config.json 生成；不改动上方核心协作段，段外手写规则仍保留。',
+  ];
+  if (profile === 'review-strict') {
+    lines.push(
+      '- **发布前事实核查**：任务书基线断言须标「主脑读码核实（文件:行号）」或「主脑实测（探针与落点）」；终态可达性、异常类型、精确计数等读码不可定论项先跑临时探针核实，与基线冲突先改条款再派单。',
+      `- **测试分级**：执行者只跑经 gate-lock 的直接相关针对性测试；全量回归由主脑合入时统一执行。完整口径见 \`${docsRel}/protocol.md\` 的 review-strict 节。`,
+    );
+  }
+  for (const rule of rules) lines.push(rule.startsWith('- ') ? rule : `- ${rule}`);
+  lines.push(GOVERNANCE_END);
+  return lines.join('\n');
+}
+
+export function checkAgentsMarkers(content) {
+  if (typeof content !== 'string') return { ok: false, detail: 'AGENTS 内容不是字符串' };
+  for (const [label, startMarker, endMarker] of [
+    ['核心受管段', AGENTS_START, AGENTS_END],
+    ['治理扩展段', GOVERNANCE_START, GOVERNANCE_END],
+  ]) {
+    const starts = content.split(startMarker).length - 1;
+    const ends = content.split(endMarker).length - 1;
+    if (starts !== ends || starts > 1) {
+      return { ok: false, detail: `${label}标记数量异常（START=${starts}, END=${ends}），拒绝猜测配对` };
+    }
+    if (starts === 1 && content.indexOf(endMarker) <= content.indexOf(startMarker)) {
+      return { ok: false, detail: `${label} END 标记不在 START 之后` };
+    }
+  }
+  if (content.includes(GOVERNANCE_START) && !content.includes(AGENTS_START)) {
+    return { ok: false, detail: '治理扩展段缺少其前置核心受管段标记（治理段不能独立存在）' };
+  }
+  if (content.includes(AGENTS_START) && content.includes(GOVERNANCE_START)
+      && content.indexOf(GOVERNANCE_START) < content.indexOf(AGENTS_END)) {
+    return { ok: false, detail: '治理扩展段位于核心段 END 之前或与核心段重叠' };
+  }
+  return { ok: true };
+}
+
+function preferredEol(content) {
+  const text = String(content);
+  const crlfCount = (text.match(/\r\n/g) ?? []).length;
+  const lfOnlyCount = text.replace(/\r\n/g, '').split('\n').length - 1;
+  return crlfCount > lfOnlyCount ? '\r\n' : '\n';
+}
+
+function removeGovernanceBlock(content) {
+  const start = content.indexOf(GOVERNANCE_START);
+  const end = content.indexOf(GOVERNANCE_END);
+  if (start < 0 || end <= start) return content;
+  const eol = preferredEol(content);
+  const sep = eol + eol;
+  let prefix = content.slice(0, start);
+  const suffix = content.slice(end + GOVERNANCE_END.length);
+  // 只剥离本函数插入时产生的紧邻分隔符，绝不全局折叠段外手写空行。
+  if (prefix.endsWith(sep)) prefix = prefix.slice(0, -sep.length);
+  else if (prefix.endsWith(eol)) prefix = prefix.slice(0, -eol.length);
+  return `${prefix}${suffix}`;
+}
+
+function renderGovernanceMd(content, governance) {
+  if (!checkAgentsMarkers(content).ok) return content;
+  const start = content.indexOf(GOVERNANCE_START);
+  const end = content.indexOf(GOVERNANCE_END);
+  if (start >= 0 && end > start) {
+    if (!governance) return removeGovernanceBlock(content);
+    const eol = preferredEol(content);
+    return `${content.slice(0, start)}${governance.replace(/\r?\n/g, eol)}${content.slice(end + GOVERNANCE_END.length)}`;
+  }
+  if (!governance) return content;
+  const eol = preferredEol(content);
+  const block = governance.replace(/\r?\n/g, eol);
+  const coreEnd = content.indexOf(AGENTS_END);
+  if (coreEnd >= 0) {
+    const insertAt = coreEnd + AGENTS_END.length;
+    const before = content.slice(0, insertAt);
+    const after = content.slice(insertAt);
+    // after 原样保留（不注入额外尾换行），配合 remove 只剥离前置 sep，保证任意 after 均为精确逆运算。
+    return `${before}${eol}${eol}${block}${after}`;
+  }
+  const glue = /\r?\n$/.test(content) ? eol : `${eol}${eol}`;
+  return `${content}${glue}${block}${eol}`;
+}
+
+export function renderFullAgentsMd(content, section, governance = '') {
+  return renderGovernanceMd(renderAgentsMd(content, section), governance);
+}
+
+function buildAgentsBlockBudget(coreText, governanceText, config, coreAvailable = Boolean(coreText)) {
+  const limits = AGENTS_BLOCK_LIMITS;
+  const govAvailable = Boolean(config);
+  const coreBytes = Buffer.byteLength(coreText, 'utf8');
+  const coreLines = coreText ? coreText.split('\n').length : 0;
+  const govBytes = Buffer.byteLength(governanceText, 'utf8');
+  const govLines = governanceText ? governanceText.split('\n').length : 0;
+  const rules = govAvailable && Array.isArray(config.extraGovernanceRules) ? config.extraGovernanceRules : [];
+  const issues = [];
+  if (govAvailable) {
+    if (govBytes > limits.governanceMaxBytes) issues.push(`字节 ${govBytes}/${limits.governanceMaxBytes}`);
+    if (govLines > limits.governanceMaxLines) issues.push(`行数 ${govLines}/${limits.governanceMaxLines}`);
+    if (rules.length > limits.governanceMaxRules) issues.push(`规则条数 ${rules.length}/${limits.governanceMaxRules}`);
+    const longRules = rules
+      .map((rule, index) => ({ index: index + 1, length: Array.from(rule).length }))
+      .filter((item) => item.length > limits.governanceMaxRuleChars);
+    if (longRules.length > 0) {
+      issues.push(`单条超过 ${limits.governanceMaxRuleChars} 字：第 ${longRules.map((item) => item.index).join('/')} 条`);
+    }
+  }
+  return {
+    available: coreAvailable,
+    bytes: coreAvailable ? coreBytes : null,
+    maxBytes: limits.maxBytes,
+    lines: coreAvailable ? coreLines : null,
+    maxLines: limits.maxLines,
+    coreOk: coreAvailable ? (coreBytes <= limits.maxBytes && coreLines <= limits.maxLines) : null,
+    governance: {
+      available: govAvailable,
+      bytes: govAvailable ? govBytes : null,
+      maxBytes: limits.governanceMaxBytes,
+      lines: govAvailable ? govLines : null,
+      maxLines: limits.governanceMaxLines,
+      rules: govAvailable ? rules.length : null,
+      maxRules: limits.governanceMaxRules,
+      maxRuleChars: limits.governanceMaxRuleChars,
+      ok: govAvailable ? issues.length === 0 : null,
+      issues,
+    },
+  };
+}
+
+function addAgentsBudgetBlockers(budget, addBlocker) {
+  // 核心段指标透明披露但不在 plan 硬阻断（正常长路径/host 可能超 4500B 参考值）；
+  // 只对配置注入的治理扩展段做超预算阻断。
+  if (budget.governance.available && budget.governance.ok === false) {
+    addBlocker('INIT_GOVERNANCE_BUDGET_EXCEEDED',
+      `治理扩展段超出预算（${budget.governance.issues.join('；')}）；请缩短或删减 extraGovernanceRules（上限 ${budget.governance.maxRules} 条、单条 ${budget.governance.maxRuleChars} 字、总计 ${budget.governance.maxBytes} 字节/${budget.governance.maxLines} 行），绝不静默截断。`);
+  }
+}
+
 function renderAgentsMd(content, section) {
+  if (!checkAgentsMarkers(content).ok) return content;
+  const eol = preferredEol(content);
+  const formattedSection = section.replace(/\r?\n/g, eol);
   const start = content.indexOf(AGENTS_START);
   const end = content.indexOf(AGENTS_END);
   if (start >= 0 && end > start) {
-    return `${content.slice(0, start)}${section}${content.slice(end + AGENTS_END.length)}`;
+    return `${content.slice(0, start)}${formattedSection}${content.slice(end + AGENTS_END.length)}`;
   }
-  const glue = content.endsWith('\n') ? '\n' : '\n\n';
-  return `${content}${glue}${section}\n`;
+  const glue = content.endsWith(eol) ? eol : `${eol}${eol}`;
+  return `${content}${glue}${formattedSection}${eol}`;
 }
 
-function upsertAgentsMd(repoRoot, section) {
+function upsertAgentsMd(repoRoot, section, governance = '') {
   const file = path.join(repoRoot, 'AGENTS.md');
   const exists = fs.existsSync(file);
   const content = exists ? fs.readFileSync(file, 'utf8') : '# 仓库工作约定\n';
-  const next = renderAgentsMd(content, section);
-  if (exists && content.replace(/\r\n/g, '\n') === next.replace(/\r\n/g, '\n')) return file;
+  const next = renderFullAgentsMd(content, section, governance);
+  if (exists && content === next) return file;
   fs.writeFileSync(file, next, 'utf8');
   return file;
 }
@@ -950,6 +1112,8 @@ function configSafeSummary(config) {
       watchPaths: config.transport.watchPaths,
       pullIntervalMs: config.transport.pullIntervalMs,
     },
+    governanceProfile: config.governanceProfile ?? 'default',
+    extraGovernanceRules: [...(config.extraGovernanceRules ?? [])],
   };
 }
 
@@ -1356,6 +1520,8 @@ function buildInspectOutput(base) {
           ? { enabled: true, designDir: config.roadmap.designDir, file: config.roadmap.file, milestonesDir: config.roadmap.milestonesDir }
           : { enabled: false },
         transport: transportInspectInfo(config, gitState),
+        governanceProfile: config.governanceProfile ?? 'default',
+        extraGovernanceRules: [...(config.extraGovernanceRules ?? [])],
       }
       : {
         mailboxDir: null,
@@ -1363,8 +1529,32 @@ function buildInspectOutput(base) {
         counts: null,
         roadmap: { enabled: false },
         transport: transportInspectInfo(null, gitState),
+        governanceProfile: 'default',
+        extraGovernanceRules: [],
       }),
   };
+
+  const inspectAgentsPath = path.join(repoRoot, 'AGENTS.md');
+  if (entryType(inspectAgentsPath) === 'file') {
+    const markerCheck = checkAgentsMarkers(fs.readFileSync(inspectAgentsPath, 'utf8'));
+    if (!markerCheck.ok) blockers.push({ code: 'INIT_AGENTS_MARKERS_CORRUPT', detail: markerCheck.detail });
+  }
+  const govText = governanceSection(config, scriptRel);
+  let coreText = '';
+  if (config && localSegment) {
+    const inspectorCoordinator = localSegment.agents.find((agent) => agent.role === 'coordinator')?.id ?? '';
+    if (inspectorCoordinator) {
+      coreText = agentsSection({
+        coordinator: inspectorCoordinator, host: localSegment.host ?? localHost,
+      }, scriptRel, mailboxScopeDir(config, localSegment), localSegment.id ?? null, config.roadmap);
+    }
+  }
+  const agentsBlockBudget = buildAgentsBlockBudget(coreText, govText, config, Boolean(coreText));
+  addAgentsBudgetBlockers(agentsBlockBudget, (code, detail) => {
+    if (!blockers.some((item) => item.code === code && item.detail === detail)) {
+      blockers.push({ code, detail });
+    }
+  });
 
   return {
     framework: FRAMEWORK_NAME,
@@ -1414,6 +1604,7 @@ function buildInspectOutput(base) {
     },
     installedFramework,
     sourceFramework: sourceFrameworkInfo(repoRoot),
+    agentsBlockBudget,
     warnings,
     blockers,
   };
@@ -1425,7 +1616,8 @@ function buildInspectOutput(base) {
 
 const ANSWER_KEYS = new Set([
   'coordinator', 'executors', 'machine', 'host', 'remoteExecutors', 'subagents',
-  'roadmap', 'transport', 'commitAuthorized', 'createWorktrees',
+  'roadmap', 'transport', 'governanceProfile', 'extraGovernanceRules',
+  'commitAuthorized', 'createWorktrees',
 ]);
 
 function badAnswers(message) {
@@ -1456,6 +1648,8 @@ export function normalizeAnswers(raw, source = 'answers', options = {}) {
     transport: raw.transport !== undefined,
     commitAuthorized: raw.commitAuthorized !== undefined,
     createWorktrees: raw.createWorktrees !== undefined,
+    governanceProfile: raw.governanceProfile !== undefined,
+    extraGovernanceRules: raw.extraGovernanceRules !== undefined,
   };
   const coordinator = requireString(raw.coordinator, 'coordinator');
   let host = os.hostname();
@@ -1566,6 +1760,21 @@ export function normalizeAnswers(raw, source = 'answers', options = {}) {
   };
   const commitAuthorized = boolField(raw.commitAuthorized, 'commitAuthorized', true);
   const createWorktrees = boolField(raw.createWorktrees, 'createWorktrees', false);
+  let governanceProfile = null;
+  if (raw.governanceProfile !== undefined) {
+    if (raw.governanceProfile !== 'default' && raw.governanceProfile !== 'review-strict') {
+      badAnswers('governanceProfile 必须是 default | review-strict');
+    }
+    governanceProfile = raw.governanceProfile;
+  }
+  let extraGovernanceRules = null;
+  if (raw.extraGovernanceRules !== undefined) {
+    if (!Array.isArray(raw.extraGovernanceRules)
+        || raw.extraGovernanceRules.some((item) => typeof item !== 'string' || item.trim() === '')) {
+      badAnswers('extraGovernanceRules 必须是非空字符串数组');
+    }
+    extraGovernanceRules = raw.extraGovernanceRules.map((item) => item.trim());
+  }
   if (machine !== null && !MACHINE_ID_RE.test(machine)) {
     fail('INIT_BAD_MACHINE', `--machine ${machine} 不合法（${MACHINE_ID_RE}）`);
   }
@@ -1584,6 +1793,8 @@ export function normalizeAnswers(raw, source = 'answers', options = {}) {
     transport,
     commitAuthorized,
     createWorktrees,
+    governanceProfile,
+    extraGovernanceRules,
     mode: options.mode ?? 'answers',
     explicit,
   };
@@ -1623,6 +1834,10 @@ function publicAnswers(answers) {
     transport: { mode: answers.transport.mode },
     commitAuthorized: answers.commitAuthorized,
     createWorktrees: answers.createWorktrees,
+    ...(answers.governanceProfile !== null && answers.governanceProfile !== undefined
+      ? { governanceProfile: answers.governanceProfile } : {}),
+    ...(answers.extraGovernanceRules !== null && answers.extraGovernanceRules !== undefined
+      ? { extraGovernanceRules: [...answers.extraGovernanceRules] } : {}),
   };
 }
 
@@ -1651,6 +1866,12 @@ function applyConfigAnswers(raw, answers) {
   } else if (answers.transport.mode === 'disable') {
     const current = isPlainObject(raw.transport) ? raw.transport : {};
     raw.transport = { ...current, mode: null, pullCommand: null };
+  }
+  if (answers.governanceProfile !== null && answers.governanceProfile !== undefined) {
+    raw.governanceProfile = answers.governanceProfile;
+  }
+  if (answers.extraGovernanceRules !== null && answers.extraGovernanceRules !== undefined) {
+    raw.extraGovernanceRules = [...answers.extraGovernanceRules];
   }
 }
 
@@ -1869,6 +2090,7 @@ function planLocalSummary({
 function buildBlockedPlan(base, answers, force, options) {
   const {
     scenario, local, blockers, warnings = [], configInternal, existingConfig,
+    agentsBlockBudget = buildAgentsBlockBudget('', '', null, false),
   } = options;
   const { repoRoot, targetDir, gitState } = base;
   const beforeSegment = local?.segmentBefore ?? null;
@@ -1924,6 +2146,7 @@ function buildBlockedPlan(base, answers, force, options) {
     },
     commitPaths: [],
     commitCommands: [],
+    agentsBlockBudget,
     warnings,
     blockers,
     nextActions: [],
@@ -2280,10 +2503,11 @@ function gitignoreLinesOnlyWanted(content, entries) {
 }
 
 function agentsOutsideMarkers(content) {
-  const start = content.indexOf(AGENTS_START);
-  const end = content.indexOf(AGENTS_END);
+  const withoutGovernance = removeGovernanceBlock(content);
+  const start = withoutGovernance.indexOf(AGENTS_START);
+  const end = withoutGovernance.indexOf(AGENTS_END);
   if (start < 0 || end <= start) return null;
-  return `${content.slice(0, start)}${content.slice(end + AGENTS_END.length)}`;
+  return `${withoutGovernance.slice(0, start)}${withoutGovernance.slice(end + AGENTS_END.length)}`;
 }
 
 function checkSharedFilesDirty({
@@ -2302,8 +2526,11 @@ function checkSharedFilesDirty({
     targetSection.id ?? null,
     finalConfig.roadmap,
   );
+  const governanceSectionText = governanceSection(finalConfig, scriptRel);
   const defaultAgentsBase = '# 仓库工作约定\n';
-  const defaultAgentsOutside = normalizeEol(renderAgentsMd(defaultAgentsBase, ''));
+  const defaultAgentsOutside = agentsOutsideMarkers(
+    renderFullAgentsMd(defaultAgentsBase, sectionText, governanceSectionText),
+  ) ?? '';
   for (const target of targets) {
     const filePath = path.join(repoRoot, target.rel);
     const status = gitResult(repoRoot, ['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '--', target.rel], { raw: true });
@@ -2327,7 +2554,7 @@ function checkSharedFilesDirty({
         allowed.add(normalizeEol(gitignoreAfterAppend(headContent, gitignoreEntries)));
       }
     } else if (target.kind === 'agents') {
-      allowed.add(normalizeEol(renderAgentsMd(defaultAgentsBase, sectionText)));
+      allowed.add(normalizeEol(renderFullAgentsMd(defaultAgentsBase, sectionText, governanceSectionText)));
     } else {
       allowed.add(normalizeEol(gitignoreAfterAppend('', gitignoreEntries)));
     }
@@ -2349,7 +2576,7 @@ function checkSharedFilesDirty({
       if (allowed.has(normalized)) return true;
       if (headContent === null && target.kind === 'agents') {
         const outside = agentsOutsideMarkers(text);
-        return outside !== null && normalizeEol(outside) === defaultAgentsOutside;
+        return outside !== null && normalizeAgentsOutside(outside) === normalizeAgentsOutside(defaultAgentsOutside);
       }
       if (headContent === null && target.kind === 'gitignore') {
         return gitignoreLinesOnlyWanted(text, gitignoreEntries);
@@ -2357,6 +2584,17 @@ function checkSharedFilesDirty({
       return false;
     };
     const diskContent = fs.readFileSync(filePath, 'utf8');
+    if (target.kind === 'agents') {
+      const headBad = headContent !== null && !checkAgentsMarkers(headContent).ok;
+      const indexBad = indexContent !== null && !checkAgentsMarkers(indexContent).ok;
+      if (headBad || indexBad) {
+        const where = [headBad ? 'HEAD' : null, indexBad ? '索引' : null].filter(Boolean).join('/');
+        addBlocker('INIT_AGENTS_MARKERS_CORRUPT',
+          `${where} 中的 AGENTS.md 受管标记损坏，拒绝覆盖暂存区/历史版本；请先人工修复并提交或清理索引后再运行 init`);
+        continue;
+      }
+      if (!checkAgentsMarkers(diskContent).ok) continue; // 磁盘侧已由早段 INIT_AGENTS_MARKERS_CORRUPT 阻断
+    }
     const diskOk = contentAllowed(diskContent);
     const indexOk = indexContent === null ? true : contentAllowed(indexContent);
     if (diskOk && indexOk) continue;
@@ -2448,6 +2686,31 @@ function buildPlanInternal(base, answers, options = {}) {
       + '非 force 不允许变更 flat 本机 host；请使用一致 host，或显式 --force 迁移为联邦名册');
   }
 
+  const diskAgentsPath = path.join(repoRoot, 'AGENTS.md');
+  if (entryType(diskAgentsPath) === 'file') {
+    const markerCheck = checkAgentsMarkers(fs.readFileSync(diskAgentsPath, 'utf8'));
+    if (!markerCheck.ok) addBlocker('INIT_AGENTS_MARKERS_CORRUPT', markerCheck.detail);
+  }
+  const initialBudgetSegment = existingConfig
+    ? (isFederated(existingConfig)
+      ? (target.segmentIndex >= 0 ? existingConfig.machines[target.segmentIndex]
+        : existingConfig.machines.find((machine) => hostKey(machine.host) === hostKey(answers.host)) ?? null)
+      : machinesOf(existingConfig)[0])
+    : null;
+  const initialBudgetCoordinator = initialBudgetSegment?.agents?.find((agent) => agent.role === 'coordinator')?.id ?? null;
+  const initialCoreText = existingConfig && initialBudgetSegment && initialBudgetCoordinator
+    ? agentsSection({
+      ...answers, coordinator: initialBudgetCoordinator, host: initialBudgetSegment.host ?? answers.host,
+    }, scriptRel, mailboxScopeDir(existingConfig, initialBudgetSegment),
+    initialBudgetSegment.id ?? null, existingConfig.roadmap)
+    : '';
+  let agentsBlockBudget = buildAgentsBlockBudget(
+    initialCoreText,
+    governanceSection(existingConfig, scriptRel),
+    existingConfig,
+    Boolean(initialCoreText),
+  );
+
   if (blockers.length > 0) {
     const local = planLocalSummary({
       target,
@@ -2468,6 +2731,7 @@ function buildPlanInternal(base, answers, options = {}) {
         configInternal,
         existingConfig,
         scriptRel,
+        agentsBlockBudget,
       }),
       apply: null,
     };
@@ -2615,6 +2879,17 @@ function buildPlanInternal(base, answers, options = {}) {
   let headFiles = null;
   if (finalConfig && targetSection) {
     scopeRel = mailboxScopeDir(finalConfig, targetSection);
+    const budgetCoordinator = targetSection.agents.find((agent) => agent.role === 'coordinator')?.id ?? answers.coordinator;
+    const budgetCore = agentsSection(
+      { ...answers, coordinator: budgetCoordinator, host: effectivePlanHost },
+      scriptRel,
+      scopeRel,
+      targetSection.id ?? null,
+      finalConfig.roadmap,
+    );
+    const budgetGov = governanceSection(finalConfig, scriptRel);
+    agentsBlockBudget = buildAgentsBlockBudget(budgetCore, budgetGov, finalConfig, true);
+    addAgentsBudgetBlockers(agentsBlockBudget, addBlocker);
     roadmapPlan = roadmapActionPlan(finalConfig, repoRoot);
     headFiles = gitHeadFileSet(repoRoot);
     const controlViolations = agentsFieldControlViolations({ effectiveHost: effectivePlanHost, finalConfig });
@@ -2684,6 +2959,7 @@ function buildPlanInternal(base, answers, options = {}) {
         configInternal,
         existingConfig,
         scriptRel,
+        agentsBlockBudget,
       }),
       apply: null,
     };
@@ -2718,12 +2994,13 @@ function buildPlanInternal(base, answers, options = {}) {
     targetSection.id ?? null,
     finalConfig.roadmap,
   );
+  const governanceSectionText = governanceSection(finalConfig, scriptRel);
   const agentsPath = path.join(repoRoot, 'AGENTS.md');
   const existingAgents = fs.existsSync(agentsPath) ? fs.readFileSync(agentsPath, 'utf8') : null;
-  const renderedAgents = renderAgentsMd(existingAgents ?? '# 仓库工作约定\n', agentsSectionText);
+  const renderedAgents = renderFullAgentsMd(existingAgents ?? '# 仓库工作约定\n', agentsSectionText, governanceSectionText);
   const agentsMdAction = existingAgents === null
     ? 'create'
-    : (existingAgents.replace(/\r\n/g, '\n') === renderedAgents.replace(/\r\n/g, '\n') ? 'unchanged' : 'update');
+    : (existingAgents === renderedAgents ? 'unchanged' : 'update');
   const gitignore = gitignorePlan(repoRoot, finalConfig.stateDir);
   const commitPaths = buildCommitPaths({
     repoRoot, finalConfig, roadmapPlan, scriptRel, scopeRel, existingConfig, headFiles,
@@ -2901,6 +3178,7 @@ function buildPlanInternal(base, answers, options = {}) {
     worktrees,
     commitPaths,
     commitCommands,
+    agentsBlockBudget,
     warnings,
     blockers,
     nextActions,
@@ -2919,6 +3197,7 @@ function buildPlanInternal(base, answers, options = {}) {
       removedAgents,
       roadmapPlan,
       agentsSectionText,
+      governanceSectionText,
     },
   };
 }
@@ -2931,7 +3210,7 @@ function applyPlan(planInternal) {
   const { public: plan, apply } = planInternal;
   const {
     repoRoot, configPath, prospectiveRaw, finalConfig, targetSection,
-    scopeRel, configAction, removedAgents, agentsSectionText,
+    scopeRel, configAction, removedAgents, agentsSectionText, governanceSectionText,
   } = apply;
   const scriptRel = path.join('scripts', 'agentTeamWork');
 
@@ -2995,7 +3274,7 @@ function applyPlan(planInternal) {
 
   // 4. 框架入仓 + AGENTS.md 段落（从**最终名册**回读生成，不用 CLI 参数，P2-2）+ .gitignore
   const copied = copyFramework(path.join(repoRoot, scriptRel), repoRoot);
-  const agentsFile = upsertAgentsMd(repoRoot, agentsSectionText);
+  const agentsFile = upsertAgentsMd(repoRoot, agentsSectionText, governanceSectionText);
   const gitignore = ensureGitignore(repoRoot, finalConfig.stateDir);
 
   // 5. 自检：配置可加载、链状态可查（只查目标机器域——他机域未同步不影响本机初始化，P1-3）

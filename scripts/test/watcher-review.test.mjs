@@ -10,7 +10,10 @@ import {
   HANDOVER_TIMEOUT_MS, decideHandoverStart, decideWaitRuntime, ensureNextHint, ensureReport,
   formatMailboxEvent, readHandoverState, scanMailboxOnce, writeHandoverFailed, writeHandoverMarker,
 } from '../mailbox-watch.mjs';
-import { canonicalMailboxScopeRoot, readDeliveryState, writeAcknowledgement } from '../lib/mailbox-snapshot.mjs';
+import {
+  canonicalMailboxScopeRoot, historicalAcknowledgement, readDeliveryState, readNotificationAfter,
+  taskSchedulingSummary, writeAcknowledgement,
+} from '../lib/mailbox-snapshot.mjs';
 
 const scriptsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const watchScript = path.join(scriptsDir, 'mailbox-watch.mjs');
@@ -196,6 +199,7 @@ test('CLI ack 被取代旧通知返回 superseded 且不确认后继', async (t)
   assert.equal(superseded.status, 0, superseded.stderr);
   assert.deepEqual(JSON.parse(superseded.stdout), {
     status: 'superseded', notificationId: first.notificationId, supersededBy: second.notificationId,
+    nextAfterSequence: first.sequence,
   });
   const state = await readDeliveryState(path.join(root, 'scripts', '.run', 'mailbox-watch', 'task-neko.json'));
   assert.equal(state.pendingNotification.id, second.notificationId);
@@ -2126,4 +2130,214 @@ test('信箱路径别名（/var↔/private/var、junction/symlink）：兼容旧
       `scope.${field} 变化应报冲突`,
     );
   }
+});
+
+test('ack 立即隐藏已确认 pending 并返回批次游标 nextAfterSequence，重挂不漏并发后继', async (t) => {
+  const { root, run } = cliFixture(t);
+  const taskDir = path.join(root, 'agentTeamWork', 'task');
+  fs.writeFileSync(path.join(taskDir, 'task-alpha-boss@neko.md'), '# Alpha');
+  const firstRun = run(['run', '--json', '--no-auto-rearm']);
+  assert.equal(firstRun.status, 0, firstRun.stderr);
+  const first = JSON.parse(firstRun.stdout);
+  const statePath = path.join(root, 'scripts', '.run', 'mailbox-watch', 'task-neko.json');
+
+  const ack1 = run(['ack', '--notification', first.notificationId]);
+  assert.equal(ack1.status, 0, ack1.stderr);
+  const ack1Json = JSON.parse(ack1.stdout);
+  assert.equal(ack1Json.status, 'acknowledged');
+  assert.equal(ack1Json.nextAfterSequence, first.sequence);
+
+  assert.deepEqual(JSON.parse(run(['pending']).stdout), { status: 'empty' });
+  assert.equal(JSON.parse(run(['status']).stdout).pending, null);
+
+  fs.writeFileSync(path.join(taskDir, 'task-beta-boss@neko.md'), '# Beta');
+  const secondRun = run(['run', '--json', '--no-auto-rearm']);
+  assert.equal(secondRun.status, 0, secondRun.stderr);
+  const second = JSON.parse(secondRun.stdout);
+  assert.notEqual(second.notificationId, first.notificationId);
+  assert.ok(second.sequence > first.sequence);
+
+  const repeatOld = run(['ack', '--notification', first.notificationId]);
+  assert.equal(repeatOld.status, 0, repeatOld.stderr);
+  const repeatJson = JSON.parse(repeatOld.stdout);
+  assert.equal(repeatJson.status, 'already_acknowledged');
+  assert.equal(repeatJson.nextAfterSequence, first.sequence);
+  assert.ok(repeatJson.nextAfterSequence < JSON.parse(run(['status']).stdout).sequence,
+    'nextAfterSequence 必须是被确认批次序号而非 state 最大序号');
+  assert.equal(JSON.parse(run(['pending']).stdout).id, second.notificationId,
+    '重复 ack 旧 id 不得误确认当前新 pending');
+
+  const deliveredByCursor = await readNotificationAfter(statePath, repeatJson.nextAfterSequence);
+  assert.equal(deliveredByCursor.event.notificationId, second.notificationId,
+    '以 nextAfterSequence 起 wait 必须能看到 ack 后已产生的后继 pending');
+
+  const ackSecond = run(['ack', '--notification', second.notificationId]);
+  assert.equal(ackSecond.status, 0);
+  assert.equal(JSON.parse(ackSecond.stdout).nextAfterSequence, second.sequence);
+  const consumeOnly = await scanMailboxOnce({
+    mode: 'task', agent: 'neko', mailboxRoot: path.join(root, 'agentTeamWork'),
+    stateDir: path.join(root, 'scripts', '.run', 'mailbox-watch'), config,
+  });
+  assert.equal(consumeOnly, null);
+  const afterConsumeRepeat = JSON.parse(run(['ack', '--notification', second.notificationId]).stdout);
+  assert.equal(afterConsumeRepeat.status, 'already_acknowledged');
+  assert.equal(afterConsumeRepeat.nextAfterSequence, second.sequence,
+    'worker 消费并清理 ack 文件后仍从有界历史恢复批次游标');
+});
+
+test('task_appended 排队可执行性与 task_archived 剩余任务提示区分待实施与待复审', async (t) => {
+  const { root, scan } = libraryFixture(t);
+  const taskDir = path.join(root, 'task');
+  const reportDir = path.join(root, 'report');
+  const aName = 'task-alpha-boss@neko.md';
+  const bName = 'task-beta-boss@neko.md';
+  const statePath = path.join(root, 'state', 'task-neko.json');
+
+  fs.writeFileSync(path.join(taskDir, aName), '# Alpha');
+  const d1 = await scan({ now: 1000, ackRetryMs: 50_000 });
+  await d1.confirm({ requireAck: true });
+
+  fs.writeFileSync(path.join(taskDir, bName), '# Beta');
+  const d2 = await scan({ now: 1010, ackRetryMs: 50_000 });
+  const appended = d2.event.events.find((item) => item.action === 'task_appended' && item.name === bName);
+  assert.ok(appended, JSON.stringify(d2.event.events));
+  assert.equal(appended.schedulable, false);
+  assert.deepEqual(appended.blockingTasks, [aName]);
+  assert.match(appended.triageHint, /尚未交报告/);
+  assert.deepEqual(d2.event.remainingActiveTasks, [aName, bName]);
+  assert.match(d2.event.actionHint, new RegExp(bName));
+  assert.match(formatMailboxEvent(d2.event), /schedulable=false/);
+  assert.match(formatMailboxEvent(d2.event), /action_hint=/);
+  await d2.confirm({ requireAck: true });
+
+  await writeAcknowledgement(statePath, d2.event.notificationId, d2.event.sequence);
+  assert.equal(await scan({ now: 1020, ackRetryMs: 50_000 }), null);
+  fs.mkdirSync(path.join(taskDir, 'archive'), { recursive: true });
+  fs.renameSync(path.join(taskDir, aName), path.join(taskDir, 'archive', aName));
+  const d3 = await scan({ now: 1030, ackRetryMs: 50_000 });
+  assert.ok(d3.event.events.some((item) => item.action === 'task_archived'));
+  assert.deepEqual(d3.event.remainingActiveTasks, [bName]);
+  assert.deepEqual(d3.event.actionableTasks, [bName]);
+  assert.match(d3.event.actionHint, new RegExp(bName));
+  assert.match(formatMailboxEvent(d3.event), new RegExp(`action_hint=.*${bName}`));
+
+  const reportedPredecessor = taskSchedulingSummary({
+    mode: 'task',
+    current: {
+      chains: {
+        alpha: { active: { name: aName, lifecycle: 'active' } },
+        beta: { active: { name: bName, lifecycle: 'active' } },
+      },
+    },
+    chainStatuses: { alpha: '待复审', beta: '待实施' },
+    events: [
+      { action: 'task_appended', chain: 'beta', name: bName, lifecycle: 'active' },
+      { action: 'task_archived', chain: 'gamma', name: 'task-gamma-boss@neko.md' },
+    ],
+  });
+  assert.equal(reportedPredecessor.events[0].schedulable, true,
+    '前序已交报告待复审时不应把前序当作未完成实现链阻塞追加任务');
+  assert.deepEqual(reportedPredecessor.events[0].blockingTasks, []);
+  assert.deepEqual(reportedPredecessor.actionableTasks, [bName], '已交报告待复审任务不得列入 actionableTasks');
+  assert.ok(reportedPredecessor.remainingActiveTasks.includes(aName));
+
+  const emptyActionable = taskSchedulingSummary({
+    mode: 'task',
+    current: { chains: { alpha: { active: { name: aName, lifecycle: 'active' } } } },
+    chainStatuses: { alpha: '待复审' },
+    events: [{ action: 'task_archived', chain: 'gamma', name: 'task-gamma-boss@neko.md' }],
+  });
+  assert.deepEqual(emptyActionable.actionableTasks, []);
+  assert.match(emptyActionable.actionHint, /不要重复实现已交报告/);
+});
+
+test('confirm 捕获 consume 后迟到 ack 写入确认历史；pending 读取实时刷新排队注解', async (t) => {
+  const { root, scan } = libraryFixture(t);
+  const stateDir = path.join(root, 'state');
+  const statePath = path.join(stateDir, 'task-neko.json');
+  fs.writeFileSync(path.join(root, 'task', 'task-one-boss@neko.md'), '# One');
+  const d1 = await scan({ now: 1000, ackRetryMs: 50_000 });
+  await d1.confirm({ requireAck: true });
+  const p1 = d1.event.notificationId;
+
+  fs.writeFileSync(path.join(root, 'task', 'task-two-boss@neko.md'), '# Two');
+  const d2 = await scan({ now: 1010, ackRetryMs: 50_000 });
+  assert.notEqual(d2.event.notificationId, p1);
+  // 模拟 consumeAcknowledgements 已结束后、createDelivery.confirm 写 state 之前 ack 落盘：
+  await writeAcknowledgement(statePath, p1, d1.event.sequence);
+  await d2.confirm({ requireAck: true });
+
+  const committed = await readDeliveryState(statePath);
+  assert.ok(committed.acknowledgedNotifications.includes(p1), '迟到 ack 必须写入 acknowledgedNotifications');
+  assert.ok(committed.acknowledgementHistory.some((entry) => entry.notificationId === p1
+    && entry.sequence === d1.event.sequence), '迟到 ack 必须写入 acknowledgementHistory');
+  assert.equal(committed.notificationHistory.some((entry) => entry.notificationId === p1), false,
+    '已 ack 的批次不得误记为 superseded');
+
+  const ackFile = path.join(stateDir, 'task-neko.acks', `${p1}.json`);
+  fs.rmSync(ackFile, { force: true }); // 模拟 300s 清理后只剩 state 历史
+  const later = await historicalAcknowledgement(statePath, await readDeliveryState(statePath), p1);
+  assert.deepEqual(later, { status: 'already_acknowledged', notificationId: p1, nextAfterSequence: d1.event.sequence });
+
+  // 即使 confirm 完全漏看（ack 落在 confirm 之后），worker 也必须在清理 >300s 孤儿 ack 前先写入持久历史
+  const orphanId = 'nf-11111111111111111111';
+  const orphanFile = path.join(stateDir, 'task-neko.acks', `${orphanId}.json`);
+  fs.mkdirSync(path.dirname(orphanFile), { recursive: true });
+  fs.writeFileSync(orphanFile, JSON.stringify({ notificationId: orphanId, sequence: 42 }));
+  assert.equal(await scan({ now: 1020, ackRetryMs: 50_000 }), null, '无新事件且不超重试窗口时不应产生投递');
+  const swept = await readDeliveryState(statePath);
+  assert.ok(swept.acknowledgedNotifications.includes(orphanId), '孤儿 ack 清理前必须先落盘到 acknowledgedNotifications');
+  assert.ok(swept.acknowledgementHistory.some((entry) => entry.notificationId === orphanId && entry.sequence === 42));
+  const oldTime = new Date(Date.now() - 400_000);
+  fs.utimesSync(orphanFile, oldTime, oldTime);
+  await scan({ now: 1021, ackRetryMs: 50_000 });
+  assert.equal(fs.existsSync(orphanFile), false, '超过 300s 的孤儿 ack 在 state 落盘后应已被清理');
+  assert.deepEqual(
+    await historicalAcknowledgement(statePath, await readDeliveryState(statePath), orphanId),
+    { status: 'already_acknowledged', notificationId: orphanId, nextAfterSequence: 42 },
+  );
+
+  // delivery 已生成但未 confirm（模拟 worker 崩溃/退出）时：超龄孤儿 ack 文件不得提前删除
+  const orphan2Id = 'nf-22222222222222222222';
+  const orphan2File = path.join(stateDir, 'task-neko.acks', `${orphan2Id}.json`);
+  fs.writeFileSync(orphan2File, JSON.stringify({ notificationId: orphan2Id, sequence: 77 }));
+  fs.utimesSync(orphan2File, oldTime, oldTime);
+  fs.writeFileSync(path.join(root, 'task', 'task-three-boss@neko.md'), '# Three');
+  const unconfirmedDelivery = await scan({ now: 1030, ackRetryMs: 50_000 });
+  assert.ok(unconfirmedDelivery, '新任务应产生待确认 delivery');
+  assert.equal(fs.existsSync(orphan2File), true, 'delivery 未 confirm 前绝不删除超龄孤儿 ack 文件');
+  assert.equal((await readDeliveryState(statePath)).acknowledgedNotifications.includes(orphan2Id), false);
+  await unconfirmedDelivery.confirm({ requireAck: true });
+  assert.equal(fs.existsSync(orphan2File), false, 'confirm 成功落盘后应完成延迟删除');
+  assert.deepEqual(
+    await historicalAcknowledgement(statePath, await readDeliveryState(statePath), orphan2Id),
+    { status: 'already_acknowledged', notificationId: orphan2Id, nextAfterSequence: 77 },
+  );
+
+  const cli = cliFixture(t);
+  const cliTask = path.join(cli.root, 'agentTeamWork', 'task');
+  const aName = 'task-alpha-boss@neko.md';
+  const bName = 'task-beta-boss@neko.md';
+  const otherName = 'task-other-boss@puma.md';
+  const badRoleName = 'task-wrongrole-puma@neko.md';
+  fs.writeFileSync(path.join(cliTask, otherName), '# Other executor');
+  fs.writeFileSync(path.join(cliTask, badRoleName), '# Wrong sender');
+  fs.writeFileSync(path.join(cliTask, aName), '# Alpha');
+  assert.equal(cli.run(['run', '--json', '--no-auto-rearm']).status, 0);
+  fs.writeFileSync(path.join(cliTask, bName), '# Beta');
+  assert.equal(cli.run(['run', '--json', '--no-auto-rearm']).status, 0);
+  const beforeReport = JSON.parse(cli.run(['pending']).stdout);
+  assert.equal(beforeReport.remainingActiveTasks.includes(otherName), false, '读取刷新不得混入其他执行者的任务');
+  const appendedBefore = beforeReport.events.find((item) => item.action === 'task_appended' && item.name === bName);
+  assert.equal(appendedBefore.schedulable, false);
+
+  // 前序交报告后即使不触发 worker 重投（60s 窗口内），读取 pending 也必须立即看到新调度判断
+  fs.writeFileSync(path.join(cli.root, 'agentTeamWork', 'report', 'report-alpha-neko@boss.md'), '# Report A');
+  const afterReport = JSON.parse(cli.run(['pending']).stdout);
+  const appendedAfter = afterReport.events.find((item) => item.action === 'task_appended' && item.name === bName);
+  assert.equal(appendedAfter.schedulable, true, 'pending 出口应按当前链状态刷新 schedulable');
+  assert.deepEqual(appendedAfter.blockingTasks, []);
+  assert.deepEqual(afterReport.actionableTasks, [bName]);
+  assert.deepEqual(afterReport.remainingActiveTasks, [aName, bName], '不得混入角色非法或他人执行者任务');
+  assert.match(afterReport.actionHint, /无未交报告的前序实现链/);
 });

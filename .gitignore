@@ -2,8 +2,9 @@
 .DS_Store
 Thumbs.db
 
-# 运行态日志
+# 运行态日志与本地锁/审计运行目录
 *.log
+scripts/.run/
 
 # 框架零依赖；防未来误装依赖入库
 node_modules/

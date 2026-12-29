@@ -26,7 +26,7 @@
    - 当前目录**不在任何 git 仓内**，或解析出的仓根**就是框架仓本身**时，停下询问目标业务仓路径：「请告诉我你要接入多 Agent 协作的业务项目仓库路径」，拿到后对其 `git rev-parse --show-toplevel` 复核并记为 `<REPO>`。
 2. 在 `<REPO>` 上运行机器只读检查（不写盘、不需要 `--coordinator`）：
    `node "<FW_TMP>/scripts/init.mjs" --inspect --dir "<REPO>"`
-   读懂输出：`repo.root/basename`、`git.head/hasInitialCommit/upstream/dirty.entries`、`host.hostname/candidateMachineId`、`scenario`、`local.machineId/machineIdSource/registered/hostConflict`、`config`（`exists/status/format/mailboxDir/stateDir/counts/roadmap/transport`）、`roster.segments`、`executors`、`roadmap`（`enabled`；仅 `enabled: true` 时含 `migration`）、`transport`（`mode/upstream/recommendation/pullCommandConfigured`）、`installedFramework`、`sourceFramework`、`warnings`、`blockers`。
+   读懂输出：`repo.root/basename`、`git.head/hasInitialCommit/upstream/dirty.entries`、`host.hostname/candidateMachineId`、`scenario`、`local.machineId/machineIdSource/registered/hostConflict`、`config`（`exists/status/format/mailboxDir/stateDir/counts/roadmap/transport/governanceProfile/extraGovernanceRules`）、`roster.segments`、`executors`、`roadmap`（`enabled`；仅 `enabled: true` 时含 `migration`）、`transport`、`installedFramework`、`sourceFramework`、`agentsBlockBudget`（`available`/`governance.ok`）、`warnings`、`blockers`。
 3. 检查结果处理：
    - `git.hasInitialCommit=false`（`INIT_NO_INITIAL_COMMIT`）：**不建树、不写盘**；告知用户工作树必须从包含项目代码的基线提交切出，请用户先完成「包含项目代码的初始 commit」后再继续（主脑不代做基线提交，避免只提交框架成为根提交）。
    - `config.status` 为 `corrupt`/`invalid` 或 `blockers` 非空：先把具体 `blockers` 原文与含义告诉用户，未解决前不进入写盘。
@@ -84,6 +84,7 @@
 - `remoteExecutors` 可选：`[{ "id": "<花名>", "host": "<他机名>" }]`，只增改不删既有；花名在全名册（含 `executors`/`subagents`、跨机）唯一，不能与本机成员重名。
 - `roadmap`：`{ "mode": "keep" | "disable" | "enable" }`；`enable` 必须同时显式写 `designDir`（相对项目主仓根，兼容旧配置的绝对/`..` 路径）、`file` 与 `milestonesDir`（后两者相对 `designDir`，推荐值分别为 `roadmap.md` / `milestones`，不可省略）；`file`/`milestonesDir` 不得含 `..` 或绝对路径，不重复叠 `design/` 前缀；`designDir` 不得位于 `scripts/agentTeamWork/` 内。
 - `transport`：`{ "mode": "keep" | "disable" | "fetch" }`（关闭写 `disable`，严禁写 `mode: "none"`）。
+- `governanceProfile`（`"default" | "review-strict"`）与 `extraGovernanceRules`（单行短规则数组）：可选；省略保留既有配置，显式 `"default"`/`[]` 清空；渲染在核心段外的独立治理受管段，超预算报 `INIT_GOVERNANCE_BUDGET_EXCEEDED`，标记损坏报 `INIT_AGENTS_MARKERS_CORRUPT`。
 - `commitAuthorized`、`createWorktrees` 必须按用户授权**显式写布尔值**，不依赖默认值（无执行者写 `false`；有执行者且授权 commit 通常写 `true`；未授权 commit 但当前 HEAD 已完整包含计划产物可写 `true`，否则写 `false`）。
 - 驾驶舱不能写进 `teamwork.config.json`，也不能作为 answers 字段。
 
@@ -93,7 +94,7 @@
 node "<FW_TMP>/scripts/init.mjs" --plan --answers "<ANSWERS>" --dir "<REPO>"
 ```
 
-检查 plan JSON：`blockers`、`warnings`、`config.action/changed/before/after`、`roster.changes`、`actions`（`framework/mailbox/delegations/agentsMd/gitignore/roadmap/transport`）、`worktrees.base/items`、`commitPaths`、`commitCommands`、`nextActions`。
+检查 plan JSON：`blockers`、`warnings`、`config.action/changed/before/after`、`roster.changes`、`actions`、`worktrees.base/items`、`commitPaths`、`commitCommands`、`agentsBlockBudget`、`nextActions`。
 
 - `blockers` 非空（exit 1）：逐条阅读并处理。`INIT_ROADMAP_MIGRATION` 等 roadmap blocker 必须**按输出精准问用户**：把输出里的真实路径与各选项原样展示，按用户选择改 answers（若用户选择迁移旧文件，由主脑经确认后先人工移动文件——不覆盖同名目标——再更新 answers 重跑 plan），**不凭记忆造方案**。
 - `warnings` 逐条判断与说明（如无 upstream 却选了 `fetch` 的 warning 建议改用 `keep`/`disable`；`INIT_WORKTREE_*` 说明对应执行树不会创建；`INIT_LEGACY_COPY_RESIDUE` 列出仓内旧版复制残留，只告警清单、不自动删除，人工核对清理）。幂等无变更情形留到第 6 节。
@@ -132,12 +133,12 @@ node "<FW_TMP>/scripts/init.mjs" --yes --answers "<ANSWERS>" --dir "<REPO>"
 3. 查看现状：`node "<ATW_SCRIPTS>/mailbox-watch.mjs" pending` 与 `node "<ATW_SCRIPTS>/mailbox-watch.mjs" status`
    - `pending` 无批次时输出 `{"status":"empty"}`；有批次时输出含 `id` 与 `sequence` 的通知对象。
    - 若有 pending：先读取整批通知并保存为计划/TODO，再 `node "<ATW_SCRIPTS>/mailbox-watch.mjs" ack --notification "<id>"`。
-4. 用**刚 ack 批次的 `sequence`**（无 pending 时用 `status.sequence`；**不是 sequence + 1**）作为 `--after-sequence`，把下面命令作为**当前会话的受跟踪后台任务**启动（在你的会话任务列表中可见、正在运行）：
+4. 若刚执行了 ack，用 ack 返回 JSON 的 **`nextAfterSequence`** 作为 `--after-sequence`；若 `pending` 原本为 `empty` 无批次要 ack，则用 `status.sequence`（**均不是 sequence + 1，也不要取 ack 后新出现的最大 sequence**）。把下面命令作为**当前会话的受跟踪后台任务**启动（任务列表中可见、正在运行）：
    `node "<ATW_SCRIPTS>/mailbox-watch.mjs" wait --mode report --after-sequence <SEQ>`
    - 不能用 `nohup`/游离进程代替；不能替执行者会话挂 `wait`；主脑不传 `--agent`。
 5. 再跑 `status` 确认 `running: true` 且 `waitPresences` 存在 `mode === "report"`、`agent === "<主脑花名>"`、`alive: true`；随后跑 doctor 确认 report 身份 `armed`。
-6. 后续循环以 `AGENTS.md` 为准：被 `wait` 唤醒后先 `ensure`，接住整批并保存计划、`ack`，再以**本次已 ack 批次的序号**重挂受跟踪 `wait`；每轮回复结束前确认 `wait` 仍在运行。
-7. **人工 `pending` 轮询模式**（写盘前用户明确接受、宿主无受跟踪后台任务能力）：`ensure` 后**不挂 `wait`**；主脑在当前会话每轮手动执行 `pending` → 接住整批并保存计划/TODO → `ack --notification "<id>"` → 处理（`{"status":"empty"}` 表示无批次）；执行者在自己的会话同样每轮 `pending` → 保存计划 → `ack` → 处理（上岗指令见第 9 节）。doctor 呈 `worker-only` 属预期，交付只能写「已配置、人工 pending 轮询」，不写自动布防或「团队已就绪」。
+6. 后续循环以 `AGENTS.md` 为准：被 `wait` 唤醒后先 `ensure`，接住整批并保存计划、`ack`，再以 **ack 返回的 `nextAfterSequence`** 重挂受跟踪 `wait`；每轮回复结束前确认 `wait` 仍在运行。
+7. **人工 `pending` 轮询模式**（写盘前用户明确接受、宿主无受跟踪后台任务能力）：`ensure` 后**不挂 `wait`**；主脑在当前会话每轮手动执行 `pending` → 接住整批并保存计划/TODO → `ack --notification "<id>"`（返回含 `nextAfterSequence`）→ 处理（`{"status":"empty"}` 表示无批次）；执行者在自己的会话同样每轮 `pending` → 保存计划 → `ack` → 处理（上岗指令见第 9 节）。doctor 呈 `worker-only` 属预期，交付只能写「已配置、人工 pending 轮询」，不写自动布防或「团队已就绪」。
 
 ## 9. 拉起执行者（只处理未布防者；三层退阶）
 
@@ -168,16 +169,16 @@ node "<FW_TMP>/scripts/init.mjs" --yes --answers "<ANSWERS>" --dir "<REPO>"
      - 读 `<REPO>/AGENTS.md` 协作段；
      - 在 `<WT_DIR>` 运行 `node "<ATW_SCRIPTS>/identity.mjs" whoami` 确认执行者身份（未识别则运行 `node "<ATW_SCRIPTS>/identity.mjs" init --agent` 并传入本人花名）；
      - 运行 `node "<ATW_SCRIPTS>/mailbox-watch.mjs" ensure`；`pending` 查看并接住整批、`ack --notification` 传入实际输出中的 `id`（不因 `status.pending` 未刷新而重试）；
-     - 自动模式下以实际读取的 `status.sequence` 或刚 ack 批次序号（不 +1）把 `node "<ATW_SCRIPTS>/mailbox-watch.mjs" wait --after-sequence` 挂为**该会话自己的受跟踪后台任务**；人工 `pending` 轮询模式不挂 `wait`，每轮手动 `pending` → 保存计划 → `ack` → 处理；
+     - 自动模式下用刚 ack 返回的 `nextAfterSequence`（无批次可 ack 且已处理到最新时才用 `status.sequence`，均不 +1）把 `node "<ATW_SCRIPTS>/mailbox-watch.mjs" wait --after-sequence` 挂为**该会话自己的受跟踪后台任务**；人工 `pending` 轮询模式不挂 `wait`，每轮手动 `pending` → 保存计划 → `ack` → 处理；
      - 之后按 `AGENTS.md` 循环执行。
 
 ## 10. 验收：doctor 只读体检
 
 - 在主仓或任意位置运行：
   `node "<ATW_SCRIPTS>/doctor.mjs" --dir "<REPO>" --json`
-  退出码 `0` = ok、`1` = warnings、`2` = errors；`summary.ok` 仅在 `status: "ok"`（退出码 0）时为 `true`，有 warnings 时为 `false`；检查 `summary`、`issues`、`watchers.identities`。`RUNTIME_LEGACY_COPY_RESIDUE` 只列旧副本残留，不自动删除，人工核对清理。
+  退出码 `0` = ok、`1` = warnings、`2` = errors；`summary.ok` 仅在 `status: "ok"`（退出码 0）时为 `true`，有行动 warnings 时为 `false`（纯归档审计在 `auditNotes` 仅作 `severity:"info"`，看 `summary.auditNotesCount`，不影响默认退出码；加 `--audit` 才升级为 warning）；检查 `summary`、`actionIssues`（`issues` 含 info 审计项）与 `watchers.identities`。`RUNTIME_LEGACY_COPY_RESIDUE` 只列旧副本残留，不自动删除，人工核对清理。
 - **自动布防验收口径**（默认路径）：所有本机 `coordinator` 与 `executor` 需 `workerRunning && waitObserved`（`armed: true`）。`worker-only`（worker 运行但没有本机 alive wait）与 `wait-only`（有 alive wait 但 worker 未运行）都是**未完全布防**；`stopped`/`blocked` 未布防。`waitObserved` 只证明本机存在该身份的 alive `wait` 进程，**不夸大为绑定到某个具体窗口/会话**。
-- **人工 `pending` 轮询模式**（写盘前用户明确接受、宿主无受跟踪后台任务能力）：不要求 `armed`/`wait`，doctor 呈 `worker-only` 属预期；核查 `workerRunning` 与 `issues` 后只交付「已配置、人工 pending 轮询」。主脑在 `<REPO>`、执行者在 `<WT_DIR>` 各自会话手动执行 `pending` → 读整批并保存计划 → `ack` → 处理（同 `AGENTS.md` 循环，无 `wait`）。
+- **人工 `pending` 轮询模式**（写盘前用户明确接受、宿主无受跟踪后台任务能力）：不要求 `armed`/`wait`，doctor 呈 `worker-only` 属预期；核查 `workerRunning` 与行动 `issues`/`actionIssues` 后只交付「已配置、人工 pending 轮询」（纯归档审计在 `auditNotes` 仅作 info 不影响 `summary.ok`/`exitCode`，需连归档审计一起收紧时加 `--audit`）。主脑在 `<REPO>`、执行者在 `<WT_DIR>` 各自会话手动执行 `pending` → 读整批并保存计划 → `ack` → 处理（同 `AGENTS.md` 循环，无 `wait`）。
 - 远程执行者与 `subagent` 出现在 `watchers.notRequired`，**不要求本机 `wait`**。
 - 用户正在按操作卡操作期间**不要原地阻塞空等**：正常交付总结并请用户发完后回「好了」（自动模式下结束本轮前确认主脑自己的 `wait` 仍在运行；人工模式按 `pending` 轮询）。用户回来后再跑一次 `doctor --json` / `mailbox-watch status` 复查；仍未上线时指出具体花名与常见原因（信任/权限弹窗未允许、指令未发送、`wait --after-sequence` 序号误填成 +1 导致启动失败）。
 

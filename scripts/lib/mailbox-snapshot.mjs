@@ -120,6 +120,16 @@ function acknowledgedNotifications(value, statePath) {
   return value;
 }
 
+function acknowledgementHistory(value, statePath) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.some((entry) => !entry
+      || typeof entry.notificationId !== 'string'
+      || !Number.isInteger(entry.sequence) || entry.sequence < 0)) {
+    throw new Error(`bad acknowledgement history schema: ${statePath}`);
+  }
+  return value.slice(-NOTIFICATION_HISTORY_LIMIT);
+}
+
 function validateState(parsed, statePath) {
   if (parsed?.version !== 2 || typeof parsed.scope !== 'string'
       || !parsed.notifiedSnapshot || typeof parsed.notifiedSnapshot !== 'object'
@@ -161,6 +171,7 @@ function validateState(parsed, statePath) {
     sequence: Number.isInteger(parsed.sequence) ? parsed.sequence : 0,
     notificationHistory: notificationHistory(parsed.notificationHistory, statePath),
     acknowledgedNotifications: acknowledgedNotifications(parsed.acknowledgedNotifications, statePath),
+    acknowledgementHistory: acknowledgementHistory(parsed.acknowledgementHistory, statePath),
   };
 }
 
@@ -178,6 +189,7 @@ export async function readDeliveryState(statePath) {
       sequence: await latestNotificationSequence(statePath),
       notificationHistory: [],
       acknowledgedNotifications: [],
+      acknowledgementHistory: [],
     };
     throw error;
   }
@@ -192,6 +204,7 @@ export async function readDeliveryState(statePath) {
       sequence: await latestNotificationSequence(statePath),
       notificationHistory: [],
       acknowledgedNotifications: [],
+      acknowledgementHistory: [],
     };
   }
   const state = validateState(parsed, statePath);
@@ -213,6 +226,7 @@ export async function writeDeliveryState(statePath, state) {
         sequence: state.sequence ?? 0,
         notificationHistory: state.notificationHistory ?? [],
         acknowledgedNotifications: state.acknowledgedNotifications ?? [],
+        acknowledgementHistory: state.acknowledgementHistory ?? [],
         updatedAt: new Date().toISOString(),
       }, null, 2)}\n`, 'utf8');
       await handle.sync();
@@ -318,13 +332,13 @@ export async function removeNotificationsOf(statePath, notificationId) {
   }
 }
 
-export async function hasAcknowledgement(statePath, notificationId) {
+export async function readAcknowledgement(statePath, notificationId) {
   const file = path.join(ackDirectoryFor(statePath), `${notificationId}.json`);
   let raw;
   try {
     raw = await fs.readFile(file, 'utf8');
   } catch (error) {
-    if (error.code === 'ENOENT') return false;
+    if (error.code === 'ENOENT') return null;
     const failure = new Error(`ack 文件不可读（${file}）：${error.message}`);
     failure.code = 'WATCH_ACK_CORRUPT';
     throw failure;
@@ -342,21 +356,46 @@ export async function hasAcknowledgement(statePath, notificationId) {
     failure.code = 'WATCH_ACK_MISMATCH';
     throw failure;
   }
-  return true;
+  if (parsed.sequence !== undefined && parsed.sequence !== null
+      && (!Number.isInteger(parsed.sequence) || parsed.sequence < 0)) {
+    const failure = new Error(`ack 序号非法（${file}）`);
+    failure.code = 'WATCH_ACK_CORRUPT';
+    throw failure;
+  }
+  return parsed;
+}
+
+export async function hasAcknowledgement(statePath, notificationId) {
+  return (await readAcknowledgement(statePath, notificationId)) !== null;
+}
+
+/** 只读出口视图：已落盘 ack 但 worker 尚未消费时立即隐藏旧 pending，不改磁盘 state 所有权。 */
+export async function filterAcknowledgedPending(statePath, state) {
+  const pending = state.pendingNotification;
+  if (!pending || !(await hasAcknowledgement(statePath, pending.id))) return state;
+  return { ...state, pendingNotification: null };
 }
 
 export async function historicalAcknowledgement(statePath, state, notificationId) {
+  const historyEntry = [...(state.acknowledgementHistory ?? [])].reverse()
+    .find((entry) => entry.notificationId === notificationId);
+  const ackRecord = await readAcknowledgement(statePath, notificationId);
+  if ((state.acknowledgedNotifications ?? []).includes(notificationId) || ackRecord) {
+    const sequence = ackRecord?.sequence ?? historyEntry?.sequence;
+    return {
+      status: 'already_acknowledged',
+      notificationId,
+      nextAfterSequence: Number.isInteger(sequence) ? sequence : 0,
+    };
+  }
   const superseded = [...(state.notificationHistory ?? [])].reverse()
     .find((entry) => entry.notificationId === notificationId);
   if (superseded) {
     return {
       status: 'superseded', notificationId,
       supersededBy: state.pendingNotification?.id ?? superseded.supersededBy,
+      nextAfterSequence: Number.isInteger(superseded.sequence) ? superseded.sequence : 0,
     };
-  }
-  if ((state.acknowledgedNotifications ?? []).includes(notificationId)
-      || await hasAcknowledgement(statePath, notificationId)) {
-    return { status: 'already_acknowledged', notificationId };
   }
   return null;
 }
@@ -453,12 +492,13 @@ export async function readNotificationAfter(statePath, afterSequence = 0) {
   return null;
 }
 
-export async function writeAcknowledgement(statePath, notificationId) {
+export async function writeAcknowledgement(statePath, notificationId, sequence = null) {
   const directory = ackDirectoryFor(statePath);
   await fs.mkdir(directory, { recursive: true });
   const file = path.join(directory, `${notificationId}.json`);
   const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
-  await fs.writeFile(temporary, `${JSON.stringify({ notificationId, acknowledgedAt: new Date().toISOString() })}\n`, 'utf8');
+  const batchSequence = Number.isInteger(sequence) && sequence >= 0 ? sequence : null;
+  await fs.writeFile(temporary, `${JSON.stringify({ notificationId, sequence: batchSequence, acknowledgedAt: new Date().toISOString() })}\n`, 'utf8');
   try {
     await fs.link(temporary, file);
   } finally {
@@ -473,8 +513,48 @@ export async function consumeAcknowledgements(statePath, state) {
   for (const name of await listFiles(directory, true)) {
     if (!name.endsWith('.json') || name === `${pendingId}.json`) continue;
     const candidate = path.join(directory, name);
+    // 孤儿 ack（confirm 竞态或已被取代批次之后才到达的 ack）在清理前必须先并入持久历史：
+    // 这样无论 ack 落在 confirm 读检查的哪一毫秒，只要文件由本清理路径删除，就已先被 worker 记录，不存在 TOCTOU 漏记窗口。
+    try {
+      const raw = await fs.readFile(candidate, 'utf8');
+      const parsed = JSON.parse(stripBom(raw));
+      const id = parsed?.notificationId;
+      if (typeof id === 'string' && name === `${id}.json`) {
+        const hasId = (state.acknowledgedNotifications ?? []).includes(id);
+        const priorHistory = (state.acknowledgementHistory ?? []).find((entry) => entry.notificationId === id);
+        const sequence = Number.isInteger(parsed.sequence) && parsed.sequence >= 0
+          ? parsed.sequence
+          : (priorHistory?.sequence
+            ?? state.notificationHistory?.find((entry) => entry.notificationId === id)?.sequence);
+        const hasSeq = Number.isInteger(sequence) && sequence >= 0;
+        const needsAckId = !hasId;
+        const needsHistory = hasSeq && priorHistory?.sequence !== sequence;
+        if (needsAckId || needsHistory) {
+          state.acknowledgedNotifications = [...new Set([
+            ...(state.acknowledgedNotifications ?? []), id,
+          ])].slice(-NOTIFICATION_HISTORY_LIMIT);
+          if (hasSeq) {
+            state.acknowledgementHistory = [
+              ...(state.acknowledgementHistory ?? []).filter((entry) => entry.notificationId !== id),
+              { notificationId: id, sequence },
+            ].slice(-NOTIFICATION_HISTORY_LIMIT);
+          }
+          state.orphanAcksIngested = true;
+        }
+        if ((state.notificationHistory ?? []).some((entry) => entry.notificationId === id)) {
+          state.notificationHistory = state.notificationHistory.filter((entry) => entry.notificationId !== id);
+          state.orphanAcksIngested = true;
+        }
+      }
+    } catch {
+      // 损坏/半写或不可读的非当前 ack 不在此新增异常路径，保持原有超 300s 尽力清理口径
+    }
     const info = await fs.stat(candidate).catch(() => null);
-    if (info && Date.now() - info.mtimeMs > 300_000) await fs.rm(candidate, { force: true });
+    if (info && Date.now() - info.mtimeMs > 300_000) {
+      // 只登记待删清单，待 state（或含新投递的 state）成功持久化后由 finalizeAcknowledgement 删除；
+      // confirm 未执行/失败时文件原样保留，下轮扫描重新入库，杜绝「文件已删但历史没落盘」窗口。
+      state.pendingAckCleanup = [...new Set([...(state.pendingAckCleanup ?? []), candidate])];
+    }
   }
   if (!pendingId) return state;
   const file = path.join(directory, `${pendingId}.json`);
@@ -498,11 +578,18 @@ export async function consumeAcknowledgements(statePath, state) {
     failure.code = 'WATCH_ACK_MISMATCH';
     throw failure;
   }
+  const batchSequence = parsed.sequence ?? state.pendingNotification.sequence;
   state.pendingNotification = null;
   state.consumedAckFile = file;
   state.acknowledgedNotifications = [...new Set([
     ...(state.acknowledgedNotifications ?? []), pendingId,
   ])].slice(-NOTIFICATION_HISTORY_LIMIT);
+  if (Number.isInteger(batchSequence) && batchSequence >= 0) {
+    state.acknowledgementHistory = [
+      ...(state.acknowledgementHistory ?? []).filter((entry) => entry.notificationId !== pendingId),
+      { notificationId: pendingId, sequence: batchSequence },
+    ].slice(-NOTIFICATION_HISTORY_LIMIT);
+  }
   // 已接住的通知无需再被 wait 读到：清理它在 outbox 的全部副本
   await removeNotificationsOf(statePath, pendingId);
   return state;
@@ -513,6 +600,10 @@ export async function finalizeAcknowledgement(state) {
     await fs.rm(state.consumedAckFile, { force: true });
     state.consumedAckFile = null;
   }
+  for (const file of state.pendingAckCleanup ?? []) {
+    await fs.rm(file, { force: true }).catch(() => {});
+  }
+  state.pendingAckCleanup = [];
 }
 
 function acceptsEntry(entry, mode, agent) {
@@ -721,10 +812,14 @@ export async function buildMailboxSnapshot({
     }
   }
 
-  const terminalBases = new Set(mode === 'task' ? collectChains(mailboxRoot, config, machine).chains
+  const chainReport = mode === 'task' ? collectChains(mailboxRoot, config, machine) : null;
+  const chainStatuses = Object.fromEntries(
+    (chainReport?.chains ?? []).map((chain) => [chain.base, chain.status]),
+  );
+  const terminalBases = new Set((chainReport?.chains ?? [])
     .filter((chain) => ['归档完成', '已取消'].includes(chain.status)
       && !chain.entries.some((entry) => entry.area === 'active'))
-    .map((chain) => chain.base) : []);
+    .map((chain) => chain.base));
   const activeNotices = new Map();
   const archivedNotices = new Map();
   for (const notice of validation.valid.values()) {
@@ -757,7 +852,70 @@ export async function buildMailboxSnapshot({
   }
   current.problems = problems;
   retained.problems = problems;
-  return { current, retained, problems, directory };
+  return { current, retained, problems, directory, chainStatuses };
+}
+
+/** 纯函数：执行者侧排队/清场提示。区分未交报告的实现链与已交报告待复审链，绝不建议重做待复审任务。 */
+export function taskSchedulingSummary({ current, events = [], chainStatuses = {}, mode }) {
+  if (mode !== 'task') return null;
+  const activeRows = [];
+  for (const [base, chain] of Object.entries(current?.chains ?? {})) {
+    const task = chain?.active;
+    if (!task || task.lifecycle === 'cancel_requested') continue;
+    const status = chainStatuses[base] ?? '待实施';
+    activeRows.push({
+      chain: base,
+      name: task.name,
+      status,
+      needsWork: status === '待实施' || status === '返工中',
+    });
+  }
+  activeRows.sort((left, right) => left.name.localeCompare(right.name));
+  const remainingActiveTasks = activeRows.map((row) => row.name);
+  const workRows = activeRows.filter((row) => row.needsWork);
+  const actionableTasks = workRows.map((row) => row.name);
+
+  const annotatedEvents = events.map((item) => {
+    const annotateAppend = item.action === 'task_appended'
+      && workRows.some((row) => row.chain === item.chain);
+    if (!annotateAppend) {
+      if (!('schedulable' in item) && !('triageHint' in item)) return item;
+      const { schedulable, blockingChains, blockingTasks, triageHint, ...rest } = item;
+      return rest;
+    }
+    const blockers = workRows.filter((row) => row.chain !== item.chain);
+    const schedulable = blockers.length === 0;
+    const triageHint = schedulable
+      ? '当前追加任务前无其他未交报告的实现/返工链；结合优先级与 currentAssignments 调度。'
+      : `追加排队：前序链尚未交报告（${blockers.map((row) => row.name).join(', ')}）；`
+        + '不要并发执行多条任务链，前序交报告后提醒主脑复审归档。';
+    return {
+      ...item,
+      schedulable,
+      blockingChains: blockers.map((row) => row.chain),
+      blockingTasks: blockers.map((row) => row.name),
+      triageHint,
+    };
+  });
+
+  const hasTaskArchived = annotatedEvents.some((item) => item.action === 'task_archived');
+  const blockedAppended = annotatedEvents.filter((item) => item.action === 'task_appended' && item.schedulable === false);
+  const readyAppended = annotatedEvents.filter((item) => item.action === 'task_appended' && item.schedulable === true);
+  let actionHint = null;
+  if (hasTaskArchived) {
+    actionHint = actionableTasks.length > 0
+      ? `前序链已归档，你名下仍有待实施/返工活跃任务：${actionableTasks.join(', ')}。`
+        + '若当前无正在执行的任务，请立即读取任务书开工，不必再等 new_task。'
+      : '前序链已归档；当前无待实施或返工中的任务（其余活跃链若已交报告则在等主脑复审）。'
+        + '完成 ack 后按 next 重挂 wait，不要重复实现已交报告的任务。';
+  } else if (blockedAppended.length > 0) {
+    actionHint = blockedAppended.map((item) => `${item.name} 排在 ${item.blockingTasks.join(', ')} 之后`).join('；')
+      + '。前序链尚未交报告时不要并发开工；若前序已交报告请提醒主脑复审归档，归档通知会给出剩余任务。';
+  } else if (readyAppended.length > 0) {
+    actionHint = `追加任务无未交报告的前序实现链：${readyAppended.map((item) => item.name).join(', ')}；`
+      + '结合优先级与 currentAssignments 调度开工。';
+  }
+  return { events: annotatedEvents, remainingActiveTasks, actionableTasks, actionHint };
 }
 
 function eventForActive(action, base, record, previous, currentChain, previousChains, mode) {
@@ -998,7 +1156,14 @@ export function createDelivery({
   const hasFresh = freshEvents.length > 0;
   if (pending && !hasFresh && now < pending.nextRetryAt) return null;
   if (!pending && !hasFresh) return null;
-  const events = mergeEvents(pending?.events ?? [], freshEvents);
+  const mergedEvents = mergeEvents(pending?.events ?? [], freshEvents);
+  const scheduling = taskSchedulingSummary({
+    current: scan.current,
+    events: mergedEvents,
+    chainStatuses: scan.chainStatuses ?? {},
+    mode,
+  });
+  const events = scheduling ? scheduling.events : mergedEvents;
   const currentAssignments = assignmentsFor(scan.current);
   const id = pending && !hasFresh
     ? pending.id
@@ -1022,6 +1187,11 @@ export function createDelivery({
     freshEvents,
     events,
     currentAssignments,
+    ...(scheduling ? {
+      remainingActiveTasks: scheduling.remainingActiveTasks,
+      actionableTasks: scheduling.actionableTasks,
+      actionHint: scheduling.actionHint,
+    } : {}),
     problems: scan.problems,
     previousPending: pending?.id ?? null,
     detectedAt: new Date(now).toISOString(),
@@ -1048,6 +1218,7 @@ export function createDelivery({
       sequence: latest.sequence ?? 0,
       notificationHistory: latest.notificationHistory ?? [],
       acknowledgedNotifications: latest.acknowledgedNotifications ?? [],
+      acknowledgementHistory: latest.acknowledgementHistory ?? [],
     });
     const stateExisted = await fs.access(scan.statePath).then(() => true).catch(() => false);
     latest.scope = scan.scope;
@@ -1057,20 +1228,52 @@ export function createDelivery({
     latest.acknowledgedNotifications = [...new Set([
       ...(latest.acknowledgedNotifications ?? []), ...consumedAckIds,
     ])].slice(-NOTIFICATION_HISTORY_LIMIT);
+    latest.acknowledgementHistory = [
+      ...(latest.acknowledgementHistory ?? []),
+      ...(state.acknowledgementHistory ?? []).filter(
+        (entry) => !(latest.acknowledgementHistory ?? []).some((item) => item.notificationId === entry.notificationId),
+      ),
+    ].slice(-NOTIFICATION_HISTORY_LIMIT);
     latest.notificationHistory = (latest.notificationHistory ?? [])
       .filter((entry) => !consumedAckIds.has(entry.notificationId));
-    if (requireAck && latest.pendingNotification && latest.pendingNotification.id !== id
-        && !consumedAckIds.has(latest.pendingNotification.id)) {
-      latest.notificationHistory = [
-        ...latest.notificationHistory.filter((entry) => entry.notificationId !== latest.pendingNotification.id),
-        { notificationId: latest.pendingNotification.id, supersededBy: id },
-      ].slice(-NOTIFICATION_HISTORY_LIMIT);
+    if (requireAck && latest.pendingNotification && latest.pendingNotification.id !== id) {
+      const oldPending = latest.pendingNotification;
+      const lateAck = await readAcknowledgement(scan.statePath, oldPending.id);
+      if (lateAck) {
+        // consume 之后、confirm 之前落盘的 ack：必须并入确认历史，否则 ack 文件 300s 清理后旧 id 退化为未知。
+        const sequence = lateAck.sequence ?? oldPending.sequence;
+        latest.acknowledgedNotifications = [...new Set([
+          ...(latest.acknowledgedNotifications ?? []), oldPending.id,
+        ])].slice(-NOTIFICATION_HISTORY_LIMIT);
+        if (Number.isInteger(sequence) && sequence >= 0) {
+          latest.acknowledgementHistory = [
+            ...(latest.acknowledgementHistory ?? []).filter((entry) => entry.notificationId !== oldPending.id),
+            { notificationId: oldPending.id, sequence },
+          ].slice(-NOTIFICATION_HISTORY_LIMIT);
+        }
+        latest.notificationHistory = latest.notificationHistory
+          .filter((entry) => entry.notificationId !== oldPending.id);
+      } else if (!consumedAckIds.has(oldPending.id)) {
+        latest.notificationHistory = [
+          ...latest.notificationHistory.filter((entry) => entry.notificationId !== oldPending.id),
+          {
+            notificationId: oldPending.id,
+            supersededBy: id,
+            ...(Number.isInteger(oldPending.sequence) ? { sequence: oldPending.sequence } : {}),
+          },
+        ].slice(-NOTIFICATION_HISTORY_LIMIT);
+      }
     }
     latest.pendingNotification = requireAck ? {
       id,
       sequence,
       events,
       currentAssignments,
+      ...(scheduling ? {
+        remainingActiveTasks: scheduling.remainingActiveTasks,
+        actionableTasks: scheduling.actionableTasks,
+        actionHint: scheduling.actionHint,
+      } : {}),
       nextRetryAt: now + ackRetryMs,
       attempts: hasFresh || !pending ? 1 : (pending.attempts ?? 0) + 1,
       firstNotifiedAt: hasFresh || !pending

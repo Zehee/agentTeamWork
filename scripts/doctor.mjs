@@ -17,7 +17,8 @@
 //
 // 退出码：0 = ok；1 = warnings；2 = errors（含参数错误/不在 git 仓）。
 // 用法：
-//   node doctor.mjs [--dir <repo>] [--json]
+//   node doctor.mjs [--dir <repo>] [--json] [--audit]
+// --audit：把默认只作 info 审计备注的归档历史提示升级为 warning（计入 summary.warnings 与退出码 1）。
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -331,7 +332,7 @@ function inspectRuntimeFiles(mainRoot) {
   };
 }
 
-function collectChain(mainRoot, configInfo, configPath, addIssue) {
+function collectChain(mainRoot, configInfo, configPath, addIssue, addAuditNote) {
   if (!configInfo.config) {
     return {
       state: 'blocked',
@@ -364,6 +365,7 @@ function collectChain(mainRoot, configInfo, configPath, addIssue) {
       version: chain.version ?? null,
       assignee: chain.assignee ?? null,
       errors: Array.isArray(chain.errors) ? chain.errors : [],
+      blocking: typeof chain.blocking === 'boolean' ? chain.blocking : chain.status === '异常',
     })),
     problems: Array.isArray(scope.problems) ? scope.problems : [],
     warnings: Array.isArray(scope.warnings) ? scope.warnings : [],
@@ -372,14 +374,14 @@ function collectChain(mainRoot, configInfo, configPath, addIssue) {
   for (const scope of scopes) {
     const label = scope.machine ? `[${scope.machine}] ` : '';
     for (const chain of scope.chains) {
-      if (chain.status === '异常') {
+      if (chain.blocking) {
         addIssue('error', 'CHAIN_ABNORMAL',
           `${label}${chain.base}：${chain.errors.join('；') || '状态异常'}`, 'chain');
       }
     }
     for (const problem of scope.problems) addIssue('error', problem.code, problem.detail, 'chain');
     for (const warning of scope.warnings) addIssue('warning', warning.code, warning.detail, 'chain');
-    for (const warning of scope.archiveWarnings) addIssue('warning', warning.code, warning.detail, 'chain');
+    for (const warning of scope.archiveWarnings) addAuditNote(warning.code, warning.detail, 'chain');
   }
   return {
     state: 'ok',
@@ -533,7 +535,7 @@ function collectRoadmap(mainRoot, configInfo, configPath, addIssue, options = {}
   }
   for (const warning of archiveWarnings) {
     if (options.chainCollected && String(warning.code).startsWith('CHAIN_')) continue;
-    addIssue('warning', warning.code, warning.detail, 'roadmap');
+    options.addAuditNote(warning.code, warning.detail, 'roadmap');
   }
   return {
     state: 'ok',
@@ -707,14 +709,16 @@ function notInRepoReport(targetDir, detail) {
     roadmap: null,
     watchers: null,
     issues,
+    actionIssues: issues,
+    auditNotes: [],
     summary: {
-      status: 'errors', ok: false, errors: 1, warnings: 0, exitCode: 2,
+      status: 'errors', ok: false, errors: 1, warnings: 0, auditNotesCount: 0, exitCode: 2,
     },
     note: WAIT_NOTE,
   };
 }
 
-function collectReport(mainRoot, targetDir) {
+function collectReport(mainRoot, targetDir, options = {}) {
   const issues = [];
   const issueByKey = new Map();
   const addIssue = (severity, code, detail, source) => {
@@ -733,6 +737,10 @@ function collectReport(mainRoot, targetDir) {
     }
     issueByKey.set(key, item);
     issues.push(item);
+  };
+  const addAuditNote = (code, detail, source) => {
+    if (options.audit) addIssue('warning', code, detail, source);
+    else addIssue('info', code, detail, source);
   };
 
   const configInfo = inspectConfig(mainRoot);
@@ -766,14 +774,18 @@ function collectReport(mainRoot, targetDir) {
       'runtimeFiles');
   }
 
-  const chain = collectChain(mainRoot, configInfo, configInfo.path, addIssue);
+  const chain = collectChain(mainRoot, configInfo, configInfo.path, addIssue, addAuditNote);
   const chainCollected = chain.state === 'ok';
   const worktrees = collectWorktrees(mainRoot, configInfo, configInfo.path, addIssue, { chainCollected });
-  const roadmap = collectRoadmap(mainRoot, configInfo, configInfo.path, addIssue, { chainCollected });
+  const roadmap = collectRoadmap(mainRoot, configInfo, configInfo.path, addIssue, {
+    chainCollected, addAuditNote,
+  });
   const watchers = collectWatchers(mainRoot, configInfo, configInfo.path, machine, addIssue);
 
-  const errors = issues.filter((item) => item.severity === 'error').length;
-  const warnings = issues.filter((item) => item.severity === 'warning').length;
+  const actionIssues = issues.filter((item) => item.severity !== 'info');
+  const auditNotes = issues.filter((item) => item.severity === 'info');
+  const errors = actionIssues.filter((item) => item.severity === 'error').length;
+  const warnings = actionIssues.filter((item) => item.severity === 'warning').length;
   const status = errors > 0 ? 'errors' : (warnings > 0 ? 'warnings' : 'ok');
   const exitCode = errors > 0 ? 2 : (warnings > 0 ? 1 : 0);
   return {
@@ -790,8 +802,10 @@ function collectReport(mainRoot, targetDir) {
     roadmap,
     watchers,
     issues,
+    actionIssues,
+    auditNotes,
     summary: {
-      status, ok: status === 'ok', errors, warnings, exitCode,
+      status, ok: status === 'ok', errors, warnings, auditNotesCount: auditNotes.length, exitCode,
     },
     note: WAIT_NOTE,
   };
@@ -799,13 +813,16 @@ function collectReport(mainRoot, targetDir) {
 
 function formatReport(report) {
   const lines = [];
+  const allIssues = report.issues ?? [];
+  const actionIssues = report.actionIssues ?? allIssues.filter((item) => item.severity !== 'info');
+  const auditNotes = report.auditNotes ?? allIssues.filter((item) => item.severity === 'info');
   lines.push(`agentTeamWork doctor v${report.version}（只读体检）`);
   lines.push(`repo: ${report.repo.root ?? '(未在 git 仓内)'}`);
   if (!report.config) {
-    for (const issue of report.issues ?? []) {
+    for (const issue of allIssues) {
       lines.push(`  ${issue.severity} ${issue.code}: ${issue.detail}`);
     }
-    lines.push(`summary: ${report.summary.status}（errors=${report.summary.errors}, warnings=${report.summary.warnings}, exit=${report.summary.exitCode}）`);
+    lines.push(`summary: ${report.summary.status}（errors=${report.summary.errors}, warnings=${report.summary.warnings}, auditNotes=${report.summary.auditNotesCount ?? 0}, exit=${report.summary.exitCode}）`);
     return lines.join('\n');
   }
   const configLine = report.config.status === 'ok'
@@ -825,12 +842,14 @@ function formatReport(report) {
   if (report.chain?.state === 'ok') {
     const chainCount = report.chain.scopes.reduce((sum, scope) => sum + scope.chains.length, 0);
     const abnormalChains = report.chain.scopes.reduce(
-      (sum, scope) => sum + scope.chains.filter((chain) => chain.status === '异常').length, 0);
+      (sum, scope) => sum + scope.chains.filter((chain) => chain.blocking === true).length, 0);
     const problemCount = report.chain.scopes.reduce((sum, scope) => sum + scope.problems.length, 0);
     const warningCount = report.chain.scopes.reduce(
-      (sum, scope) => sum + scope.warnings.length + scope.archiveWarnings.length, 0);
+      (sum, scope) => sum + scope.warnings.length, 0);
+    const archiveWarningCount = report.chain.scopes.reduce(
+      (sum, scope) => sum + scope.archiveWarnings.length, 0);
     const hasFindings = abnormalChains > 0 || problemCount > 0 || warningCount > 0;
-    lines.push(`chain: ${hasFindings ? 'collected' : 'ok'}（scopes=${report.chain.scopes.length}, chains=${chainCount}, 异常链=${abnormalChains}, problems=${problemCount}, warnings=${warningCount}, exit=${report.chain.exit}）`);
+    lines.push(`chain: ${hasFindings ? 'collected' : 'ok'}（scopes=${report.chain.scopes.length}, chains=${chainCount}, 异常链=${abnormalChains}, problems=${problemCount}, warnings=${warningCount}, archiveWarnings=${archiveWarningCount}, exit=${report.chain.exit}）`);
     for (const scope of report.chain.scopes) {
       const label = scope.machine ? `[${scope.machine}] ` : '';
       for (const chain of scope.chains) {
@@ -882,24 +901,33 @@ function formatReport(report) {
     lines.push(`  not-required ${item.agent}（${item.role}/${item.reason}${item.host ? `, host=${item.host}` : ''}）`);
   }
   lines.push(`note: ${report.note}`);
-  if (report.issues.length === 0) {
+  if (actionIssues.length === 0) {
     lines.push('issues: none');
   } else {
     lines.push('issues:');
-    for (const issue of report.issues) {
+    for (const issue of actionIssues) {
       lines.push(`  ${issue.severity} ${issue.code}: ${issue.detail} [${issue.source}]`);
     }
   }
-  lines.push(`summary: ${report.summary.status}（errors=${report.summary.errors}, warnings=${report.summary.warnings}, exit=${report.summary.exitCode}）`);
+  if (auditNotes.length > 0) {
+    lines.push(`auditNotes（仅审计，不计入默认退出码）：${auditNotes.length} 条`);
+    for (const item of auditNotes.slice(0, 20)) {
+      lines.push(`  info ${item.code}: ${item.detail} [${item.source}]`);
+    }
+    if (auditNotes.length > 20) lines.push(`  … 其余 ${auditNotes.length - 20} 条见 --json 的 auditNotes`);
+  }
+  lines.push(`summary: ${report.summary.status}（errors=${report.summary.errors}, warnings=${report.summary.warnings}, auditNotes=${report.summary.auditNotesCount ?? auditNotes.length}, exit=${report.summary.exitCode}）`);
   return lines.join('\n');
 }
 
 function parseArgs(argv) {
-  const options = { dir: null, json: false };
+  const options = { dir: null, json: false, audit: false };
   for (let index = 0; index < argv.length; index += 1) {
     const item = argv[index];
     if (item === '--json') {
       options.json = true;
+    } else if (item === '--audit') {
+      options.audit = true;
     } else if (item === '--dir') {
       const value = argv[index + 1];
       if (!value || value.startsWith('--')) fail('DOCTOR_BAD_ARGS', '--dir 需要 <repo> 路径');
@@ -910,7 +938,7 @@ function parseArgs(argv) {
       if (!value) fail('DOCTOR_BAD_ARGS', '--dir 需要 <repo> 路径');
       options.dir = path.resolve(value);
     } else {
-      fail('DOCTOR_BAD_ARGS', `未知参数：${item}（可用：--dir <repo> --json）`);
+      fail('DOCTOR_BAD_ARGS', `未知参数：${item}（可用：--dir <repo> --json --audit）`);
     }
   }
   return options;
@@ -921,7 +949,7 @@ function main() {
   const targetDir = options.dir ?? process.cwd();
   const located = locateMainRoot(targetDir);
   const report = located.ok
-    ? collectReport(located.root, targetDir)
+    ? collectReport(located.root, targetDir, { audit: options.audit })
     : notInRepoReport(targetDir, located.detail);
   process.stdout.write(`${options.json ? JSON.stringify(report, null, 2) : formatReport(report)}\n`);
   return report.summary.exitCode;

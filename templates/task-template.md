@@ -42,6 +42,7 @@
 
 <先补红测再实现；列出必须真实运行的命令与预期结果；缺失输入或失败如实报告，
 不以 skip 冒充绿。针对性测试经 `node scripts/agentTeamWork/scripts/gate-lock.mjs run -- <cmd>` 互斥。
+严禁用 `cmd | tail` 末尾退出码冒充测试成败：必须用管道时先 `set -o pipefail`，或不接管道直接判 returncode。
 报告必须审校定稿后一次性投递，禁止先交草稿再覆盖润色；临时文件一律放本任务 EV/工作目录，
 不得放在任何信箱目录内。>
 

@@ -94,7 +94,7 @@ function collectScopes({ config, mainRoot, args, localMachine, problems, warning
     archiveWarnings.push(...(collected.archiveWarnings ?? []));
     for (const chain of collected.chains) {
       // 链级异常（报告无任务书/轮次缺号等）必须透出：未映射到事项的异常链不得被漏掉
-      if (chain.status === '异常') {
+      if (chain.blocking === true) {
         problems.push({
           code: 'CHAIN_ABNORMAL',
           detail: `${machine?.id ? `[${machine.id}] ` : ''}${chain.base}：${(chain.errors ?? []).join('；')}`,

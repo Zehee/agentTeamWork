@@ -56,19 +56,24 @@ import {
   treeAgentMap,
 } from './lib/teamwork-config.mjs';
 import { fetchAndSyncAsync, formatSyncResult } from './lib/transport.mjs';
+import { collectChains } from './chain-status.mjs';
+import { compareTaskVersions } from './lib/task-protocol.mjs';
 import {
   buildMailboxSnapshot,
   consumeAcknowledgements,
   createDelivery,
+  filterAcknowledgedPending,
   finalizeAcknowledgement,
   hasAcknowledgement,
   historicalAcknowledgement,
   mailboxScopeKey,
+  readAcknowledgement,
   readDeliveryState,
   readNotificationAfter,
   reconcileNotifications,
   removeNotificationsOf,
   sameMailboxScope,
+  taskSchedulingSummary,
   writeAcknowledgement,
   writeDeliveryState,
 } from './lib/mailbox-snapshot.mjs';
@@ -233,14 +238,14 @@ export async function scanMailboxOnce({
     now,
     ackRetryMs,
   });
-  if (!delivery && (ackConsumed || migrated)) {
+  if (!delivery && (ackConsumed || migrated || state.orphanAcksIngested || (state.pendingAckCleanup?.length ?? 0) > 0)) {
     state.scope = scope;
     state.notifiedSnapshot = scan.retained;
     state.legacySeen = null;
     await writeDeliveryState(statePath, state);
     await finalizeAcknowledgement(state);
   }
-  if (delivery && ackConsumed) {
+  if (delivery) {
     const confirm = delivery.confirm;
     delivery.confirm = async (options) => {
       const result = await confirm(options);
@@ -272,6 +277,8 @@ export function formatMailboxEvent(event) {
       item.baseline ? `baseline=${item.baseline}` : null,
       item.baselineRelation && item.baselineRelation !== 'unknown' ? `baseline_relation=${item.baselineRelation}` : null,
       item.disposition ? `disposition=${item.disposition}` : null,
+      typeof item.schedulable === 'boolean' ? `schedulable=${item.schedulable}` : null,
+      item.blockingTasks?.length ? `blocking_tasks=${item.blockingTasks.join(',')}` : null,
       item.changeReason ? `change=${item.changeReason}` : null,
       item.impact ? `impact=${item.impact}` : null,
       item.cancelReason ? `reason=${item.cancelReason}` : null,
@@ -296,9 +303,12 @@ export function formatMailboxEvent(event) {
     lines.push(`current=${assignment.chain} version=${assignment.version} baseline=${assignment.baseline ?? 'unknown'} state=${assignment.state}`);
   }
   for (const problem of event.problems ?? []) lines.push(`warning=${problem.code}:${problem.detail}`);
+  if (typeof event.actionHint === 'string' && event.actionHint !== '') {
+    lines.push(`action_hint=${event.actionHint}`);
+  }
   lines.push(event.ackRequired === false
     ? `next=读取当前任务列表并完成调度（该通知无需 ack）；随后 wait --after-sequence ${event.sequence ?? 0}`
-    : `next=读取当前任务列表并完成调度；接住整批后执行 mailbox-watch ack --notification ${event.notificationId}；随后 wait --after-sequence ${event.sequence ?? 0}`);
+    : `next=读取当前任务列表并完成调度；接住整批后执行 mailbox-watch ack --notification ${event.notificationId}，随后以 ack 返回的 nextAfterSequence 执行 wait --after-sequence <nextAfterSequence>`);
   return lines.join('\n');
 }
 
@@ -716,7 +726,7 @@ async function readWaitPresences(stateDir) {
 /* ---------- ensure 防呆提示 ----------
    ensure 只保证常驻 worker 在跑，不会唤醒会话；这里把「还差一条受跟踪 wait」写在返回里，
    避免把 status=started/already_running 误读成「布防已完成」。 */
-const ENSURE_TAIL = '每次 ack 后必须以你刚 ack 的那一批的序号重挂 wait（不要按当前最大序号去猜），'
+const ENSURE_TAIL = '每次 ack 后必须以你刚 ack 的那一批的序号（ack 返回的 nextAfterSequence）重挂 wait（不要按当前最大序号去猜），'
   + '交报告结束回合前确认该 wait 仍在运行。';
 
 /** 纯函数：按「当前是否有未确认批次」给出下一步提示。有 pending 时直接写出该批次序号。 */
@@ -748,6 +758,9 @@ export async function ensureReport(statePath, baselineState, delivered = null) {
     fresh = false;
     state = baselineState;
   }
+  try {
+    state = await filterAcknowledgedPending(statePath, state);
+  } catch { /* ack 观测异常时保留原始快照，ensure 不因旁路观测失败 */ }
   let sequence = state.sequence ?? 0;
   let pending = state.pendingNotification ?? null;
   if (!fresh && delivered) {
@@ -1233,38 +1246,85 @@ async function main() {
       if (!historical) {
         fail('WATCH_ACK_MISMATCH', `通知 ${notificationId} 不是当前 pending；当前=${state.pendingNotification?.id ?? 'none'}`);
       }
-      console.log(JSON.stringify(historical));
       await removeNotificationsOf(statePath, notificationId);
+      console.log(JSON.stringify(historical));
       return 0;
     }
-    if (await hasAcknowledgement(statePath, notificationId)) {
-      console.log(JSON.stringify({ status: 'already_acknowledged', notificationId }));
+    const pendingSequence = Number.isInteger(state.pendingNotification.sequence)
+      ? state.pendingNotification.sequence : 0;
+    let result;
+    let ackRecord = await readAcknowledgement(statePath, notificationId);
+    if (ackRecord) {
+      result = { status: 'already_acknowledged', notificationId };
     } else {
       try {
-        const file = await writeAcknowledgement(statePath, notificationId);
-        console.log(JSON.stringify({ status: 'acknowledged', notificationId, file }));
+        const file = await writeAcknowledgement(statePath, notificationId, pendingSequence);
+        result = { status: 'acknowledged', notificationId, file };
       } catch (error) {
         if (error.code !== 'EEXIST') throw error;
-        await hasAcknowledgement(statePath, notificationId);
-        console.log(JSON.stringify({ status: 'already_acknowledged', notificationId }));
+        ackRecord = await readAcknowledgement(statePath, notificationId);
+        result = { status: 'already_acknowledged', notificationId };
       }
     }
+    // 游标取「刚确认批次的序号」而非 state.sequence：ack 后若已并发产生新 pending，旧序号才能看到它。
+    const nextAfterSequence = ackRecord?.sequence ?? pendingSequence;
     // ack 即清该通知的 outbox：避免 worker 消费 ack 之前被 wait 重复交付同一 pending
     await removeNotificationsOf(statePath, notificationId);
+    console.log(JSON.stringify({ ...result, nextAfterSequence }));
     return 0;
   }
   if (command === 'pending' || command === 'status') {
     let state;
     let lock;
     try {
-      state = await readDeliveryState(statePath);
+      state = await filterAcknowledgedPending(statePath, await readDeliveryState(statePath));
     } catch (error) {
-      fail('WATCH_STATE_CORRUPT', `${statePath}: ${error.message}`);
+      fail(error.code ?? 'WATCH_STATE_CORRUPT', `${statePath}: ${error.message}`);
     }
     lock = await readWorkerLockWithRetry(stateDir, mode, agent);
     // 换代标记的归一化视图：status 展示与决策路径（awaitSuccessor / wait 运行期）共用
     const handoverState = command === 'status' ? await readHandoverState(stateDir, mode, agent) : null;
-    const result = command === 'pending' ? state.pendingNotification : {
+    const pendingForRead = (() => {
+      const pending = state.pendingNotification;
+      if (command !== 'pending' && command !== 'status') return pending;
+      if (mode !== 'task' || !pending) return pending;
+      // 只读刷新排队注解：不等到下次重投才更新（例如前序在窗口内刚交了报告）。
+      try {
+        const collected = collectChains(mailboxRoot, config, automatic.machine ?? null);
+        const currentChains = {};
+        const chainStatuses = {};
+        for (const chain of collected.chains) {
+          // 只纳入本执行者自身的活跃任务链，与 buildMailboxSnapshot 的 acceptsEntry 口径一致；
+          // 同链多活跃文件按协议版本排序取最高版本，不依赖 readdir 顺序。
+          const activeTasks = (chain.entries ?? [])
+            .filter((entry) => entry.area === 'active' && entry.kind === 'task' && entry.to === agent
+              && !(entry.roleProblems?.length))
+            .sort((left, right) => compareTaskVersions(left, right) || left.name.localeCompare(right.name));
+          if (activeTasks.length === 0) continue;
+          const activeTask = activeTasks.at(-1);
+          chainStatuses[chain.base] = chain.status;
+          currentChains[chain.base] = {
+            active: { name: activeTask.name, lifecycle: activeTask.lifecycle },
+          };
+        }
+        const summary = taskSchedulingSummary({
+          current: { chains: currentChains },
+          events: pending.events ?? [],
+          chainStatuses,
+          mode,
+        });
+        return summary ? {
+          ...pending,
+          events: summary.events,
+          remainingActiveTasks: summary.remainingActiveTasks,
+          actionableTasks: summary.actionableTasks,
+          actionHint: summary.actionHint,
+        } : pending;
+      } catch {
+        return pending;
+      }
+    })();
+    const result = command === 'pending' ? pendingForRead : {
       agent,
       mode,
       machine: automatic.machine?.id ?? null,
@@ -1275,7 +1335,7 @@ async function main() {
       stopRequested: await stopRequested(stateDir, mode, agent),
       sequence: state.sequence ?? 0,
       activeChains: Object.keys(state.notifiedSnapshot.chains).length,
-      pending: state.pendingNotification,
+      pending: pendingForRead,
       // 只反映本机存在 wait 进程，无法证明它挂在哪个宿主会话下；正常情况下 alive=false 或空列表
       // 说明没在跑或已退出未重挂（时钟回拨、pid 复用、休眠与并发读写可能造成短暂误判）
       waitPresences: await readWaitPresences(stateDir),
@@ -1314,7 +1374,7 @@ async function main() {
       // 状态与 outbox 被整体清空后序号会重置；游标越界必须显式失败，否则新通知会被静默跳过
       fail('WATCH_AFTER_SEQUENCE_AHEAD',
         `游标 ${afterSequence} 超过当前序号 ${initialState.sequence ?? 0}（状态与 outbox 可能被整体清空重置）；`
-        + '请用 status 的 sequence 或 --after-sequence 0 重新起 wait');
+        + '请优先用 --after-sequence 0 重新起 wait（会跳过不可投递旧文件），或先 pending/ack 处理当前未确认批次');
     }
     if (await stopRequested(stateDir, mode, agent)) {
       console.log(JSON.stringify({ status: 'stopped', agent, mode }));
@@ -1421,7 +1481,7 @@ async function main() {
       }
       if (Date.now() - lastPresenceAt >= PRESENCE_HEARTBEAT_MS) {
         lastPresenceAt = Date.now();
-        await writePresence(stateDir, mode, agent, afterSequence, presenceStartedAt);
+        await writePresence(stateDir, mode, agent, cursor, presenceStartedAt);
       }
       await sleep(100);
     }

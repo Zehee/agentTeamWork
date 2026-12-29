@@ -42,7 +42,10 @@
 //      命名空间），未命中回退完整扫描；孤儿释放则合并缓存与完整扫描候选，逐个尝试。
 //      扫描失败 → GATE_LOCK_UNAVAILABLE 且不落锁。错误与结果只携带安全摘要，绝不携带真实 token。
 //
-// 子命令：run -- <command...> | acquire <owner> | release --token=<t> | status
+// 子命令：run [--wait <秒>] [--max-hold-seconds <秒>] -- <command...>
+//         | acquire <owner> | release --token=<t> | status | history [--limit N]
+// --wait 只重试可恢复的 GATE_LOCK_BUSY；--max-hold-seconds 只杀本持有者自己的子进程树，
+// 绝不按锁文件年龄抢占他人锁。gate.history.jsonl 是旁路审计（有界滚动），不参与仲裁。
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
 import * as nodeFs from 'node:fs/promises';
@@ -65,6 +68,40 @@ export const LOCK_OWNER_ENV = 'TEAMWORK_GATE_LOCK_OWNER';
 // 宽限期内视为「正在写入」而不是陈旧锁，避免并发进程抢写期误判。
 const GARBAGE_GRACE_MS = 30_000;
 const CHANNEL_TIMEOUT_MS = 1500;
+const HISTORY_MAX_BYTES = 256 * 1024;
+const MAX_TIMER_MS = 2_147_483_647;
+export const GATE_SCRIPT_SHA = createHash('sha256')
+  .update(fsSync.readFileSync(fileURLToPath(import.meta.url)))
+  .digest('hex').slice(0, 12);
+
+function historyPathFor(lockPath) {
+  const base = path.basename(lockPath).replace(/\.lock$/i, '') || 'gate';
+  return path.join(path.dirname(lockPath), `${base}.history.jsonl`);
+}
+
+async function appendGateHistory(lockPath, event, options = {}) {
+  if (!lockPath || !event || options.history === false) return;
+  if (options.fs && options.fs !== nodeFs) return;
+  try {
+    const file = historyPathFor(lockPath);
+    const dir = path.dirname(file);
+    await nodeFs.mkdir(dir, { recursive: true });
+    const stat = await nodeFs.stat(file).catch(() => null);
+    if (stat && stat.size >= HISTORY_MAX_BYTES) {
+      await nodeFs.rm(`${file}.1`, { force: true }).catch(() => {});
+      await nodeFs.rename(file, `${file}.1`).catch(() => {});
+    }
+    const entry = {
+      at: new Date().toISOString(),
+      script_sha: GATE_SCRIPT_SHA,
+      ...event,
+      lock: path.basename(lockPath),
+    };
+    await nodeFs.appendFile(file, `${JSON.stringify(entry)}\n`, 'utf8');
+  } catch {
+    // 旁路审计绝不阻断获取、释放或超时收尾
+  }
+}
 
 // ---------------------------------------------------------------------------
 // 活性通道：路径派生、服务端、握手客户端
@@ -581,6 +618,34 @@ export class GateLockUsageError extends GateLockError {
   }
 }
 
+export class GateLockWaitTimeoutError extends GateLockError {
+  constructor(lockPath, waitedMs, record = null) {
+    const holder = record?.owner ? `；当前持有者 owner=${record.owner} pid=${record.pid}` : '';
+    super(
+      'GATE_LOCK_WAIT_TIMEOUT',
+      `[gate-lock] GATE_LOCK_WAIT_TIMEOUT：等待 ${Math.round(waitedMs)}ms 仍未取得门禁锁${holder}（锁 ${lockPath}）——未执行子命令`,
+      'GateLockWaitTimeoutError',
+    );
+    this.lockPath = lockPath;
+    this.waitedMs = Math.round(waitedMs);
+  }
+}
+
+export class GateLockHoldTimeoutError extends GateLockError {
+  constructor(maxHoldMs, childPid, owned = true) {
+    const releaseNote = owned
+      ? '已终止子进程并释放本持有者根锁'
+      : '已终止子进程；本次为同源重入，共享根锁保留（由外层根持有者释放）';
+    super(
+      'GATE_LOCK_HOLD_TIMEOUT',
+      `[gate-lock] GATE_LOCK_HOLD_TIMEOUT：子进程持有时间超过自我上限 ${maxHoldMs}ms（child pid=${childPid ?? 'unknown'}）——${releaseNote}`,
+      'GateLockHoldTimeoutError',
+    );
+    this.maxHoldMs = maxHoldMs;
+    this.childPid = childPid ?? null;
+  }
+}
+
 export class GateLockLostError extends GateLockError {
   constructor(lockPath) {
     super('GATE_LOCK_LOST',
@@ -746,6 +811,12 @@ export async function acquireGateLock(owner, options = {}) {
       }
       const holder = await classifyHolder(current, options);
       if (holder.trusted) {
+        // 调用方的前置拒绝校验必须先于 reenter 历史写入：被拒绝的内层参数不得留下「已重入执行」假象或触发轮转。
+        if (typeof options.validateReentrant === 'function') options.validateReentrant();
+        await appendGateHistory(lockPath, {
+          event: 'reenter', owner: current.owner ?? null, pid: process.pid,
+          requested_owner: String(owner).slice(0, 80),
+        }, options);
         return {
           path: lockPath, token: inheritedToken, owner: current.owner ?? owner,
           reentrant: true, owned: false, channel: null, state: 'reentrant',
@@ -806,6 +877,7 @@ export async function acquireGateLock(owner, options = {}) {
         token,
         channel: channel.path,
         remoteRelease: options.allowRemoteRelease === true,
+        script_sha: GATE_SCRIPT_SHA,
       };
       try {
         const handle = await fs.open(lockPath, 'wx');
@@ -841,6 +913,9 @@ export async function acquireGateLock(owner, options = {}) {
         throw new GateLockLostError(lockPath);
       }
       const handle = { path: lockPath, token, owner, reentrant: false, owned: true, channel, state: 'held' };
+      await appendGateHistory(lockPath, {
+        event: 'acquire', owner, pid: process.pid, startedAt: record.startedAt,
+      }, options);
       if (options.allowRemoteRelease === true) {
         channel.setReleaseHandler(() => releaseGateLock(handle, { fs }));
       }
@@ -850,6 +925,33 @@ export async function acquireGateLock(owner, options = {}) {
   } catch (error) {
     await closeChannelQuietly();
     throw error;
+  }
+}
+
+/** 在预算内只等待可恢复的 BUSY（及上一代通道正常收尾）；CORRUPT/UNAVAILABLE 立即失败。 */
+export async function acquireGateLockWithWait(owner, options = {}) {
+  const { waitMs = 0, ...acquireOptions } = options;
+  const budget = Number.isFinite(waitMs) && waitMs > 0 ? waitMs : 0;
+  const startedAt = Date.now();
+  const deadline = startedAt + budget;
+  for (;;) {
+    try {
+      return await acquireGateLock(owner, acquireOptions);
+    } catch (error) {
+      if (!(error instanceof GateLockBusyError)) throw error;
+      if (budget === 0) throw error; // 未设 --wait：保持原有 GATE_LOCK_BUSY 与互斥拒绝文案
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        await appendGateHistory(error.lockPath, {
+          event: 'wait_timeout', owner: String(owner).slice(0, 80), pid: process.pid,
+          waited_ms: Math.round(Date.now() - startedAt),
+          busy_owner: error.record?.owner ?? null,
+        }, acquireOptions);
+        throw new GateLockWaitTimeoutError(error.lockPath, Date.now() - startedAt, error.record);
+      }
+      const pause = Math.min(400, Math.max(50, remaining), 150 + Math.floor(Math.random() * 150));
+      await new Promise((resolve) => { setTimeout(resolve, pause); });
+    }
   }
 }
 
@@ -866,6 +968,7 @@ export function releaseGateLock(handle, options = {}) {
   const fs = options.fs ?? nodeFs;
   const release = (async () => {
     let terminalState = 'lost';
+    let historyEvent = null;
     try {
       const lockPath = handle.path;
       const current = await readLockRecord(lockPath, fs);
@@ -874,6 +977,7 @@ export function releaseGateLock(handle, options = {}) {
         return { released: false, reason: 'missing' };
       }
       if (current.token !== handle.token) {
+        historyEvent = { event: 'release', released: false, reason: 'token-mismatch' };
         return { released: false, reason: 'token-mismatch', record: publicRecord(current) };
       }
 
@@ -891,15 +995,23 @@ export function releaseGateLock(handle, options = {}) {
         console.warn(
           `[gate-lock] 释放失败（rename 异常：${err.message}）——保留根锁待陈旧接管，不删除任何锁文件`,
         );
+        historyEvent = { event: 'release', released: false, reason: 'rename-failed' };
         return { released: false, reason: 'rename-failed', error: err.message };
       }
       const moved = await readLockRecord(quarantine, fs);
       if (isValidRecord(moved) && moved.token === handle.token) {
         await fs.unlink(quarantine).catch(() => {});
         terminalState = 'released';
+        const startedMs = Date.parse(moved.startedAt);
+        historyEvent = {
+          event: 'release', released: true, reason: 'owner-token', owner: moved.owner ?? null,
+          pid: moved.pid ?? null,
+          ...(Number.isFinite(startedMs) ? { held_ms: Math.max(0, Date.now() - startedMs) } : {}),
+        };
         return { released: true, reason: 'owner-token' };
       }
       const restored = await restoreQuarantine(quarantine, lockPath, fs);
+      historyEvent = { event: 'release', released: false, reason: 'token-mismatch' };
       return {
         released: false,
         reason: 'token-mismatch',
@@ -909,6 +1021,7 @@ export function releaseGateLock(handle, options = {}) {
     } finally {
       if (handle.channel) await handle.channel.close().catch(() => {});
       handle.state = terminalState;
+      if (historyEvent) await appendGateHistory(handle.path, historyEvent, options);
     }
   })();
   Object.defineProperty(handle, 'releasePromise', { value: release, enumerable: false });
@@ -921,6 +1034,7 @@ function publicRecord(record) {
     pid: Number.isInteger(record.pid) ? record.pid : null,
     owner: typeof record.owner === 'string' ? record.owner : null,
     startedAt: typeof record.startedAt === 'string' ? record.startedAt : null,
+    script_sha: typeof record.script_sha === 'string' ? record.script_sha : null,
   };
 }
 
@@ -1034,28 +1148,204 @@ export async function verifyGateLockOwnership(handle, options = {}) {
 // CLI
 // ---------------------------------------------------------------------------
 
-function spawnChild(command, args, env) {
+function signalProcessTree(child, signal, detached) {
+  if (!child?.pid) return;
+  if (process.platform === 'win32') {
+    if (signal === 'SIGKILL' || signal === 'SIGTERM') {
+      const killed = spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+        windowsHide: true, stdio: 'ignore', timeout: 10_000,
+      });
+      if (killed.error || killed.status !== 0) {
+        try { child.kill('SIGKILL'); } catch { /* 已退出 */ }
+      }
+    } else {
+      try { child.kill(signal); } catch { /* 已退出 */ }
+    }
+    return;
+  }
+  if (detached) {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch { /* 回退单进程 */ }
+  }
+  try { child.kill(signal); } catch { /* 已退出 */ }
+}
+
+function spawnChild(command, args, env, options = {}) {
+  const detached = process.platform !== 'win32' && options.detached !== false;
+  const maxHoldMs = Number.isFinite(options.maxHoldMs) && options.maxHoldMs > 0 ? options.maxHoldMs : 0;
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: 'inherit', env, shell: false });
+    const child = spawn(command, args, { stdio: 'inherit', env, shell: false, detached });
+    const childPid = child.pid ?? null;
+    let spawned = false;
     let settled = false;
-    const forward = (signal) => { try { child.kill(signal); } catch { /* 已退出 */ } };
-    const onSigint = () => forward('SIGINT');
-    const onSigterm = () => forward('SIGTERM');
-    process.on('SIGINT', onSigint);
-    process.on('SIGTERM', onSigterm);
-    const cleanup = () => {
+    let timedOut = false;
+    let holdTimer = null;
+    let escalationTimer = null;
+    let killRetryTimer = null;
+    let signalEscalationTimer = null;
+    const clearTimers = () => {
+      for (const timer of [holdTimer, escalationTimer, killRetryTimer, signalEscalationTimer]) {
+        if (timer) { clearTimeout(timer); clearInterval(timer); }
+      }
+    };
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
       process.off('SIGINT', onSigint);
       process.off('SIGTERM', onSigterm);
+      if (process.platform !== 'win32') {
+        process.off('SIGHUP', onSighup);
+        process.off('SIGQUIT', onSigquit);
+      }
+      fn(value);
     };
+    const forward = (signal) => signalProcessTree(child, signal, detached);
+    const forwardFatal = (signal) => {
+      // detached 子进程不共享终端会话：父进程收到 SIGHUP/SIGQUIT 必须代为转发，并兜底 SIGKILL 后正常释放锁。
+      forward(signal);
+      if (!signalEscalationTimer) {
+        signalEscalationTimer = setTimeout(() => {
+          signalProcessTree(child, 'SIGKILL', detached);
+        }, 2000);
+      }
+    };
+    const onSigint = () => forward('SIGINT');
+    const onSigterm = () => forward('SIGTERM');
+    const onSighup = () => forwardFatal('SIGHUP');
+    const onSigquit = () => forwardFatal('SIGQUIT');
+    process.on('SIGINT', onSigint);
+    process.on('SIGTERM', onSigterm);
+    if (process.platform !== 'win32') {
+      process.on('SIGHUP', onSighup);
+      process.on('SIGQUIT', onSigquit);
+    }
+    if (maxHoldMs > 0) {
+      holdTimer = setTimeout(() => {
+        timedOut = true;
+        signalProcessTree(child, 'SIGTERM', detached);
+        escalationTimer = setTimeout(() => {
+          signalProcessTree(child, 'SIGKILL', detached);
+          // 只有确认子进程退出（'exit'）才允许 finally 释放锁；未确认退出时持续补杀、绝不放锁放行并发。
+          killRetryTimer = setInterval(() => signalProcessTree(child, 'SIGKILL', detached), 2000);
+        }, 1500);
+      }, maxHoldMs);
+    }
+    child.on('spawn', () => { spawned = true; });
     child.on('error', (err) => {
-      cleanup();
-      if (!settled) { settled = true; reject(err); }
+      if (!spawned) finish(reject, err);
+      else if (timedOut) signalProcessTree(child, 'SIGKILL', detached);
+      // 已启动子进程的 kill 报错不在未确认退出时放锁：交由 exit 或后续重试收敛
     });
     child.on('exit', (code, signal) => {
-      cleanup();
-      if (!settled) { settled = true; resolve(code ?? (signal ? 1 : 0)); }
+      // 子进程可能先响应 SIGTERM 退出而忽略信号的孙进程仍留在同进程组：退出时补发 SIGKILL 清组后再放锁。
+      if (timedOut) signalProcessTree(child, 'SIGKILL', detached);
+      finish(resolve, { code: code ?? (signal ? 1 : 0), timedOut, childPid });
     });
   });
+}
+
+/** 纯函数：POSIX 同源重入禁止独立 --max-hold-seconds（只杀直接子进程会留孙进程在共享根锁内）。 */
+export function assertHoldLimitAllowed({ reentrant, maxHoldMs, platform = process.platform }) {
+  if (reentrant && platform !== 'win32' && Number(maxHoldMs) > 0) {
+    throw new GateLockUsageError(
+      'GATE_LOCK_REENTRANT_HOLD_LIMIT',
+      'POSIX 同源重入 run 不支持独立 --max-hold-seconds：请在最外层 gate-lock run 统一设置持锁上限（外层进程组超时会覆盖嵌套子进程），或去掉内层该参数',
+    );
+  }
+}
+
+function parseSecondsMs(raw, field) {
+  if (typeof raw !== 'string' || raw === '' || raw !== raw.trim()
+      || !/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(raw)) {
+    throw new GateLockUsageError('GATE_LOCK_BAD_ARGS', `${field} 需要非负十进制秒数：${raw}`);
+  }
+  const value = Number(raw);
+  const exactMs = value * 1000;
+  if (!Number.isFinite(value) || (value > 0 && exactMs < 1) || exactMs > MAX_TIMER_MS) {
+    throw new GateLockUsageError(
+      'GATE_LOCK_BAD_ARGS',
+      `${field} 秒数非零时最小 0.001 秒且定时器上限 ${MAX_TIMER_MS}ms：${raw}`,
+    );
+  }
+  return Math.round(exactMs);
+}
+
+function parseRunCliArgs(rest) {
+  const dash = rest.indexOf('--');
+  if (dash === -1 || rest.length === dash + 1) {
+    throw new GateLockUsageError('GATE_LOCK_BAD_ARGS',
+      '用法：gate-lock.mjs run [--wait <秒>] [--max-hold-seconds <秒>] -- <command...>');
+  }
+  let waitMs = 0;
+  let maxHoldMs = 0;
+  const seen = new Set();
+  const flags = rest.slice(0, dash);
+  for (let index = 0; index < flags.length; index += 1) {
+    const item = flags[index];
+    const equals = item.indexOf('=');
+    const name = equals >= 0 ? item.slice(0, equals) : item;
+    if (name !== '--wait' && name !== '--max-hold-seconds') {
+      throw new GateLockUsageError('GATE_LOCK_BAD_ARGS',
+        `run 在 -- 之前不接受未知参数：${item}（可用：--wait <秒> --max-hold-seconds <秒>）`);
+    }
+    if (seen.has(name)) {
+      throw new GateLockUsageError('GATE_LOCK_BAD_ARGS', `run 参数重复：${name}`);
+    }
+    seen.add(name);
+    const value = equals >= 0 ? item.slice(equals + 1) : flags[++index];
+    if (name === '--wait') waitMs = parseSecondsMs(value, '--wait');
+    else maxHoldMs = parseSecondsMs(value, '--max-hold-seconds');
+  }
+  return { childCmd: rest.slice(dash + 1), waitMs, maxHoldMs };
+}
+
+function parseHistoryLimit(args) {
+  let raw = '50';
+  let seen = false;
+  for (let index = 0; index < args.length; index += 1) {
+    const item = args[index];
+    if (item === '--limit') {
+      if (seen) throw new GateLockUsageError('GATE_LOCK_BAD_ARGS', 'history 参数重复：--limit');
+      seen = true;
+      raw = args[++index];
+    } else if (item.startsWith('--limit=')) {
+      if (seen) throw new GateLockUsageError('GATE_LOCK_BAD_ARGS', 'history 参数重复：--limit');
+      seen = true;
+      raw = item.slice('--limit='.length);
+    } else {
+      throw new GateLockUsageError('GATE_LOCK_BAD_ARGS', `history 未知参数：${item}（可用：--limit N）`);
+    }
+  }
+  if (typeof raw !== 'string' || !/^[1-9]\d*$/.test(raw)) {
+    throw new GateLockUsageError('GATE_LOCK_BAD_ARGS', `--limit 必须是十进制正整数：${raw}`);
+  }
+  const limit = Number(raw);
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
+    throw new GateLockUsageError('GATE_LOCK_BAD_ARGS', `--limit 必须是 1..1000 的整数：${raw}`);
+  }
+  return limit;
+}
+
+async function readHistoryFile(file) {
+  let text;
+  try {
+    text = await nodeFs.readFile(file, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return [];
+    throw new GateLockUnavailableError(file, 'history-unreadable', error);
+  }
+  const events = [];
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed && typeof parsed === 'object') events.push(parsed);
+    } catch { /* 跳过半写尾行，不影响其余审计记录 */ }
+  }
+  return events;
 }
 
 function assertCliLockContext() {
@@ -1065,25 +1355,39 @@ function assertCliLockContext() {
   });
   if (result.status !== 0 || result.stdout.trim() !== 'true') {
     throw new GateLockUsageError('GATE_LOCK_CONTEXT_REQUIRED',
-      '仓外执行 release/status 必须显式设置 TEAMWORK_GATE_LOCK_PATH，避免解析到另一把锁');
+      '仓外执行 release/status/history 必须显式设置 TEAMWORK_GATE_LOCK_PATH，避免解析到另一把锁');
   }
 }
 
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
   if (cmd === 'run') {
-    const dash = rest.indexOf('--');
-    if (dash === -1 || rest.length === dash + 1) throw new Error('用法：gate-lock.mjs run -- <command...>');
-    const childCmd = rest.slice(dash + 1);
-    const handle = await acquireGateLock(childCmd.join(' ').slice(0, 80));
+    const { childCmd, waitMs, maxHoldMs } = parseRunCliArgs(rest);
+    const handle = await acquireGateLockWithWait(childCmd.join(' ').slice(0, 80), {
+      waitMs,
+      validateReentrant: () => assertHoldLimitAllowed({ reentrant: true, maxHoldMs }),
+    });
     try {
+      assertHoldLimitAllowed({ reentrant: Boolean(handle.reentrant), maxHoldMs });
       const env = {
         ...process.env,
         [LOCK_PATH_ENV]: handle.path,
         [LOCK_TOKEN_ENV]: handle.token,
         [LOCK_OWNER_ENV]: handle.owner,
       };
-      return await spawnChild(childCmd[0], childCmd.slice(1), env);
+      const outcome = await spawnChild(childCmd[0], childCmd.slice(1), env, {
+        maxHoldMs,
+        // 同源重入不另建进程组，使外层持锁超时的 -pid 组信号能覆盖嵌套 run 的子进程。
+        detached: !handle.reentrant,
+      });
+      if (outcome.timedOut) {
+        await appendGateHistory(handle.path, {
+          event: 'hold_timeout', owner: handle.owner, pid: process.pid,
+          child_pid: outcome.childPid, max_hold_ms: maxHoldMs,
+        });
+        throw new GateLockHoldTimeoutError(maxHoldMs, outcome.childPid, handle.owned);
+      }
+      return outcome.code;
     } finally {
       if (handle.owned) await releaseGateLock(handle);
     }
@@ -1135,10 +1439,20 @@ async function main() {
       remoteRelease: record.remoteRelease === true,
       token: typeof record.token === 'string' && record.token !== '' ? '[redacted]' : null,
     } : null;
-    console.log(JSON.stringify({ path: lockPath, record: safeRecord }, null, 2));
+    console.log(JSON.stringify({ path: lockPath, scriptSha: GATE_SCRIPT_SHA, record: safeRecord }, null, 2));
     return 0;
   }
-  throw new Error(`未知子命令：${cmd}（run -- <command...> | acquire <owner> | release --token=<t> | status）`);
+  if (cmd === 'history') {
+    assertCliLockContext();
+    const limit = parseHistoryLimit(rest);
+    const lockPath = await canonicalizeLockPath(resolveLockPath(), nodeFs, { createParent: false });
+    const file = historyPathFor(lockPath);
+    const events = [...(await readHistoryFile(`${file}.1`)), ...(await readHistoryFile(file))].slice(-limit);
+    console.log(JSON.stringify({ path: file, count: events.length, scriptSha: GATE_SCRIPT_SHA, events }, null, 2));
+    return 0;
+  }
+  throw new GateLockUsageError('GATE_LOCK_BAD_ARGS',
+    `未知子命令：${cmd}（run [--wait <秒>] [--max-hold-seconds <秒>] -- <command...> | acquire <owner> | release --token=<t> | status | history [--limit N]）`);
 }
 
 if (isMainModule(import.meta.url)) {

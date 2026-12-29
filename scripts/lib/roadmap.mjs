@@ -285,6 +285,7 @@ export function aggregateRoadmap({ roadmap, scopes }) {
         machine: machineLabel,
         base: chain.base,
         status: chain.status,
+        blocking: chain.blocking ?? chain.status === '异常',
         assignee: chain.assignee ?? null,
         active,
         coordinate: parsed.coordinate,
@@ -297,7 +298,7 @@ export function aggregateRoadmap({ roadmap, scopes }) {
     const activeChains = chains.filter((chain) => chain.active);
     let execution;
     if (item.problems) execution = '异常';
-    else if (chains.some((chain) => chain.status === '异常' || chain.status === '取消与报告竞争')) execution = '异常';
+    else if (chains.some((chain) => chain.blocking || chain.status === '取消与报告竞争')) execution = '异常';
     else if (chains.some((chain) => chain.status === '待复审' || chain.status === '待复审·版本落后')) execution = '待出口验收';
     else if (chains.some((chain) => ['待实施', '返工中', '取消待确认'].includes(chain.status))) execution = '实施中';
     else if (chains.length > 0 && chains.every((chain) => chain.status === '已取消')) execution = '待拆任务';
@@ -311,7 +312,7 @@ export function aggregateRoadmap({ roadmap, scopes }) {
     }
     if (execution === '异常') {
       const abnormalChains = chains.filter((chain) =>
-        chain.status === '异常' || chain.status === '取消与报告竞争');
+        chain.blocking || chain.status === '取消与报告竞争');
       problems.push({
         code: 'ROADMAP_EXECUTION_ABNORMAL',
         detail: `${item.id} 执行推导为异常：${abnormalChains.length > 0

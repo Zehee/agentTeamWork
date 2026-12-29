@@ -96,6 +96,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   dependencyHooks: Object.freeze([]),
   verifyLinks: Object.freeze([]),
   roadmap: null,
+  governanceProfile: 'default',
+  extraGovernanceRules: Object.freeze([]),
 });
 
 export class TeamworkConfigError extends Error {
@@ -234,7 +236,7 @@ export function validateTeamworkConfig(raw, source = '<inline>') {
   if (!isPlainObject(raw)) throw new TeamworkConfigError(`配置必须是 JSON 对象（${source}）`);
   const knownKeys = new Set([
     '$comment', 'mailboxDir', 'stateDir', 'agents', 'machines', 'transport',
-    'dependencyHooks', 'verifyLinks', 'roadmap',
+    'dependencyHooks', 'verifyLinks', 'roadmap', 'governanceProfile', 'extraGovernanceRules',
   ]);
   const unknownKeys = Object.keys(raw).filter((key) => !knownKeys.has(key));
   if (unknownKeys.length > 0) {
@@ -332,6 +334,23 @@ export function validateTeamworkConfig(raw, source = '<inline>') {
     assertRepoRelative(item.expected, `verifyLinks[${index}].expected`);
   }
   config.roadmap = validateRoadmap(raw.roadmap);
+  const profile = raw.governanceProfile ?? 'default';
+  if (profile !== 'default' && profile !== 'review-strict') {
+    throw new TeamworkConfigError(`governanceProfile 必须是 'default' | 'review-strict'：${profile}`);
+  }
+  config.governanceProfile = profile;
+  const rules = raw.extraGovernanceRules ?? [];
+  if (!Array.isArray(rules) || rules.some((item) => typeof item !== 'string' || item.trim() === '')) {
+    throw new TeamworkConfigError('extraGovernanceRules 必须是非空单行字符串数组');
+  }
+  config.extraGovernanceRules = rules.map((item, index) => {
+    const value = item.trim();
+    if (/[\u0000-\u001F\u007F-\u009F\u2028\u2029]/.test(value)
+        || value.includes('<!--') || value.includes('-->')) {
+      throw new TeamworkConfigError(`extraGovernanceRules[${index}] 不允许换行（含 U+0085/U+2028/U+2029）、控制字符或 HTML 注释标记（<!-- / -->）`);
+    }
+    return value;
+  });
   return config;
 }
 
