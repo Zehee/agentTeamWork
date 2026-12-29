@@ -39,11 +39,13 @@ function git(cwd, args) {
     windowsHide: true,
     env: {
       ...process.env,
-      GIT_CONFIG_COUNT: '2',
+      GIT_CONFIG_COUNT: '3',
       GIT_CONFIG_KEY_0: 'user.email',
       GIT_CONFIG_VALUE_0: 'review@test',
       GIT_CONFIG_KEY_1: 'user.name',
       GIT_CONFIG_VALUE_1: 'review',
+      GIT_CONFIG_KEY_2: 'maintenance.auto',
+      GIT_CONFIG_VALUE_2: 'false',
     },
   });
   assert.equal(result.status, 0, `git ${args.join(' ')}: ${result.stderr ?? result.error?.message}`);
