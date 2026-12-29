@@ -741,8 +741,9 @@ test('文档与模板：任务模板、AGENTS 与 watcher 恢复契约自洽', (
   assert.match(template, /flat[\s\S]*省略/);
   assert.match(template, /pipefail/);
   const reportTemplate = fs.readFileSync(path.join(repoRoot, 'templates', 'report-template.md'), 'utf8');
-  assert.match(reportTemplate, /^- 路线图事项：.*\r?\n- 大事项：.*\r?\n- 里程碑：/m);
-  assert.match(reportTemplate.replace(/\n/g, '\r\n'), /^- 路线图事项：.*\r?\n- 大事项：.*\r?\n- 里程碑：/m);
+  const reportTemplateLf = reportTemplate.replace(/\r\n/g, '\n');
+  assert.match(reportTemplateLf, /^- 路线图事项：.*\r?\n- 大事项：.*\r?\n- 里程碑：/m);
+  assert.match(reportTemplateLf.replace(/\n/g, '\r\n'), /^- 路线图事项：.*\r?\n- 大事项：.*\r?\n- 里程碑：/m);
 
   const agentsTemplate = fs.readFileSync(path.join(repoRoot, 'templates', 'AGENTS.teamwork.md'), 'utf8');
   assert.match(agentsTemplate, /任务版本（R\/v）/);
