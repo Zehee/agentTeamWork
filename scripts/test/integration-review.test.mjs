@@ -827,6 +827,13 @@ test('文档与配置：短 Runbook 契约与 README/CI 自洽（inspect/plan/ap
   const readme = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
   assert.match(readme, /被用户指派为主脑/);
   assert.match(readme, /docs\/agent-onboarding\.md/);
+  assert.match(readme, /```text\r?\n引入这个协作框架 https:\/\/github\.com\/Zehee\/agentTeamWork，你是主脑，按它的文档完成初始化配置。\r?\n```/);
+  assert.doesNotMatch(readme, /<本仓库地址>|<框架地址>/);
+  const aiEntryStart = readme.indexOf('> **🤖');
+  const aiEntryEnd = readme.indexOf('\n---', aiEntryStart);
+  assert.ok(aiEntryStart >= 0 && aiEntryEnd > aiEntryStart, '未找到顶部 AI 入口');
+  const aiEntry = readme.slice(aiEntryStart, aiEntryEnd);
+  assert.doesNotMatch(aiEntry, /引入这个协作框架|给用户的极简用法|--inspect/);
   assert.doesNotMatch(readme, /默认项目外平级|设计文档默认落项目外|默认 \.\.\/design/);
   for (const required of [
     '--inspect', '--plan --answers', '--yes --answers', 'doctor.mjs', 'worker-only', '未完全布防', '旧 CLI',

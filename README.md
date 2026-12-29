@@ -25,12 +25,7 @@
 
 > **🤖 被用户指派为主脑（coordinator）的 AI 看这里**
 >
-> 如果用户把本仓库地址发给你并任命你为主脑（例如「按本仓库地址初始化协作，你是主脑」）：**你就是本次初始化的负责人，不是讲解员。**
-> 1. 把本仓库 clone 到**系统临时目录**（用户给本地路径则直接用），完整阅读并严格按 [`docs/agent-onboarding.md`](docs/agent-onboarding.md) 执行到底——它是一份主脑专用的一次性初始化手册（Runbook）。
-> 2. 需要用户拍板的信息**集中一轮问清并给出默认值**：先跑只读 `--inspect`，在系统临时目录写 answers JSON 后跑 `--plan --answers` 核对 `blockers`/`warnings`/`commitPaths`/`commitCommands`/`worktrees`，无 blocker 才 `--yes --answers`；随后按 `commitCommands` 的结构化 `{cwd,argv}` 做本地路径限定提交、按 `worktrees.items[].commands` 的结构化 argv 建树写身份、主脑布防、分层拉起执行者并用 `doctor --json` 验收；**不要把一串命令列给用户让用户自己跑**。
-> 3. 首次成功刷新仓内副本前用临时目录的 `<FW_TMP>/scripts/init.mjs`，之后所有运行期脚本与布防一律使用目标仓内的 `scripts/agentTeamWork/scripts/`；已完成接入的日常会话不要执行该手册或重跑 `init`。
->
-> **给用户的极简用法**：在你的**目标业务项目**主脑对话框输入——「引入这个协作框架 `<本仓库地址>`，你是主脑，按它的文档完成初始化配置。」
+> 完整阅读并严格执行 [`docs/agent-onboarding.md`](docs/agent-onboarding.md)。
 
 ---
 
@@ -133,11 +128,13 @@ agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报
 
 **前置条件**：[Node.js](https://nodejs.org) ≥ 18（仅内置模块，无需 `npm install`）+ [git](https://git-scm.com)。就这些。
 
-### 方式 A：交给主脑一句话接入（推荐）
+### 方式 A：交给主脑一句话安装（推荐）
 
-在**你的目标业务项目**的主脑对话框里发一句（把地址换成本仓库的本地路径或远端 URL）：
+在**你的目标业务项目**的主脑对话框里，复制并发送以下指令：
 
-> 引入这个协作框架 `<框架地址>`，你是主脑，按它的文档完成初始化配置。
+```text
+引入这个协作框架 https://github.com/Zehee/agentTeamWork，你是主脑，按它的文档完成初始化配置。
+```
 
 主脑会从 README 顶部的 AI 入口跳转 [`docs/agent-onboarding.md`](docs/agent-onboarding.md)，按一次性初始化手册替你完成宿主能力确认、`--inspect` 只读检查、一轮集中提问、answers 计划与执行、路径限定本地提交、工作树与身份、主脑布防、执行者分层拉起（具备能力且经你单独授权时还可代操作桌面窗口，否则给自助操作卡），最后用 `doctor --json` 验收待命并交付总结。
 
