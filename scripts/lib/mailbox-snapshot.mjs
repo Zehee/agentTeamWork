@@ -767,17 +767,22 @@ export async function buildMailboxSnapshot({
         metadata: {},
       });
     }
-    const active = activeRecords.at(-1) ?? null;
+    // report 模式若同时存在 cancel 回执与普通报告：cancel 在 compareTaskVersions 中排序更高，
+    // 若盲取 at(-1) 会把新普通报告永远藏在 cancel 后面；优先取最高普通 active 报告作为当前投递记录。
+    const ordinaryActive = mode === 'report' ? activeRecords.filter((item) => item.lifecycle === 'active') : [];
+    const active = (ordinaryActive.length > 0 ? ordinaryActive.at(-1) : activeRecords.at(-1)) ?? null;
     if (activeRecords.length > 1) {
       const sameVersion = activeRecords.filter((item) => compareTaskVersions(item, active) === 0);
       if (sameVersion.length > 1) problems.push({ code: 'WATCH_VERSION_CONFLICT', detail: `${base}: 同一版本存在多个活跃文件` });
     }
     if (!active && archiveRecords.length === 0 && !previousChains[base]) continue;
+    const otherActiveNames = activeRecords.filter((item) => item.name !== active?.name).map((item) => item.name);
     current.chains[base] = {
       active: active ? cloneActive(active) : null,
+      otherActiveNames,
       archived: archiveRecords.map(cloneActive),
     };
-    if (active) retained.chains[base] = { active: cloneActive(active) };
+    if (active) retained.chains[base] = { active: cloneActive(active), otherActiveNames };
   }
 
   const previousNotices = previousSnapshot?.notices ?? {};
@@ -1042,7 +1047,8 @@ export function diffMailboxSnapshots({ previousSnapshot, current, mode }) {
   const events = [];
   const bases = new Set([...Object.keys(previousChains), ...Object.keys(currentChains)]);
   for (const base of [...bases].sort()) {
-    const previous = previousChains[base]?.active ?? null;
+    const previousChain = previousChains[base];
+    const previous = previousChain?.active ?? null;
     const currentChain = currentChains[base];
     const record = currentChain?.active ?? null;
     if (!previous && record) {
@@ -1067,6 +1073,21 @@ export function diffMailboxSnapshots({ previousSnapshot, current, mode }) {
       events.push({
         ...eventForActive('mutated_without_version_bump', base, record, previous, currentChain, previousChains, mode),
         abnormal: true,
+      });
+      continue;
+    }
+    if (mode === 'report' && previous.lifecycle === 'active' && record.lifecycle === 'cancel_requested'
+        && previousChain?.otherActiveNames?.includes(record.name)) {
+      // 普通报告归档后快照回退到此前就并存的 cancel 回执：该回执早已通知过，不得再次作为新 cancel 事件重播
+      continue;
+    }
+    if (mode === 'report' && previous.lifecycle === 'cancel_requested' && record.lifecycle === 'active') {
+      // cancel 回执是撤回终态标记，compareTaskVersions 会让 cancel 排在 active 之后；
+      // 撤回之后的新普通报告（含改派/重开）是新交付流，不能按版本倒退误判而漏报 new_report。
+      events.push({
+        ...eventForActive(`new_${mode}`, base, record, null, currentChain, previousChains, mode),
+        afterCancelReport: previous.name,
+        previousReporter: previous.from,
       });
       continue;
     }

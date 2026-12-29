@@ -267,6 +267,7 @@ const FRAMEWORK_COPY_SOURCES = Object.freeze([
   'scripts/gate-lock.mjs',
   'scripts/identity.mjs',
   'scripts/init.mjs',
+  'scripts/mailbox-task.mjs',
   'scripts/mailbox-watch.mjs',
   'scripts/roadmap-status.mjs',
   'scripts/worktree-sync.mjs',
@@ -712,14 +713,13 @@ function agentsSection(answers, scriptRel, scopeRel, machineId, roadmap) {
   终态先归档 task/report 再按序 notices。
 
 ### 监控布防
-- **自动模式（默认）闭环 = 常驻 worker（ensure）+ 当前会话受跟踪 wait。** 启动/恢复先执行
-  \`${run('mailbox-watch.mjs')} ensure\`；游离进程不能唤醒会话。通知：ensure → 接住整批/保存计划
-  → ack → 按返回 nextAfterSequence 重挂 wait；回合结束/交报告前查 alive wait。人工 pending 模式不挂 wait，
-  按 pending → 保存计划 → ack 闭环，worker-only 属预期。
+- **自动模式（默认）闭环 = 常驻 worker（ensure）+ 当前会话受跟踪 wait。** 启动 \`${run('mailbox-watch.mjs')} ensure\`（游离不唤醒）。
+  通知：ensure → 读批存计划 → ack → 按 nextAfterSequence 重挂 wait；回合结束/交报告前查 alive wait。
+  wait 单租约（冲突查 pid 或 --takeover-wait）；人工 pending 模式不挂 wait（worker-only 预期）。
 - **ack 幂等**：already_acknowledged 已确认；superseded 须读取 supersededBy 并显式 ack 新 id；
   仅未知/伪造 id 报 WATCH_ACK_MISMATCH，不得盲目循环 ack。
-- **身份与命令**：执行树根用 \`${run('identity.mjs')} init --agent <花名>\` 声明身份；相对命令仅在主仓根执行，
-  跨树用主仓绝对路径，状态目录为 \`<主仓>/<config.stateDir>/mailbox-watch\`；执行者 --agent 优先，主脑不得传。
+- **身份与命令**：执行树 \`${run('identity.mjs')} init --agent <花名>\`；跨树用主仓绝对脚本与 --state-dir；执行者 --agent 优先，主脑不得传。
+  执行者在主仓 cwd 须传 --agent 或 --work-root <执行树根>（status 查 identityVia）。
 - **成员 watcher 异常（主脑兜底）**：先 doctor/status/pending 诊断；自动缺 wait、任一模式 worker 缺失/
   pending 无人接才触发，人工缺 wait 正常。无 blocker 的 worker 缺失先 ensure；仅用户单独明确授权
   桌面 GUI（全部默认不含）后，主脑可用 Computer Use/同等看屏键鼠提醒原会话按模式恢复：
@@ -733,8 +733,8 @@ function agentsSection(answers, scriptRel, scopeRel, machineId, roadmap) {
 ### 任务与交付
 - **任务与报告**：任务书/报告字段见 scripts/agentTeamWork/templates/。报告在 EV/工作目录定稿，临时文件不得入信箱，一次 os.replace 进 report/；
   落盘后更正走新 v/R。
-- **调度与验收**：同基线兼容任务可组批，其余进 TODO；取消时停止新操作、保留现场并交回执。
-  执行者提交后报告停写，主脑复审、全绿合入推送并归档。
+- **调度与验收**：兼容组批；取消保现场交回执；同基名勿并派两人。
+  撤回/归档用 \`${run('mailbox-task.mjs')}\`（子命令 cancel 或 archive；默认 dry-run，--apply）。
 
 ### 工作树、路线与门禁
 - **工作树**：一人一树，主树仅主脑写入；换基只走

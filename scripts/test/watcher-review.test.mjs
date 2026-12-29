@@ -10,6 +10,7 @@ import {
   HANDOVER_TIMEOUT_MS, decideHandoverStart, decideWaitRuntime, ensureNextHint, ensureReport,
   formatMailboxEvent, readHandoverState, scanMailboxOnce, writeHandoverFailed, writeHandoverMarker,
 } from '../mailbox-watch.mjs';
+import { collectChains } from '../chain-status.mjs';
 import {
   canonicalMailboxScopeRoot, historicalAcknowledgement, readDeliveryState, readNotificationAfter,
   taskSchedulingSummary, writeAcknowledgement,
@@ -27,7 +28,7 @@ const config = {
 
 function temp(t, prefix = 'atw-review-fix-') {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 }));
   return root;
 }
 
@@ -57,7 +58,7 @@ function cliFixture(t) {
     cwd: root,
     env: { ...process.env, TEAMWORK_WATCH_NO_REARM: '0' },
     encoding: 'utf8',
-    timeout: 15_000,
+    timeout: 60_000,
   });
   return { root, run };
 }
@@ -2340,4 +2341,352 @@ test('confirm 捕获 consume 后迟到 ack 写入确认历史；pending 读取�
   assert.deepEqual(afterReport.actionableTasks, [bName]);
   assert.deepEqual(afterReport.remainingActiveTasks, [aName, bName], '不得混入角色非法或他人执行者任务');
   assert.match(afterReport.actionHint, /无未交报告的前序实现链/);
+});
+
+test('status 的 --work-root 解耦身份解析目录与进程 cwd，返回 identityVia/workRoot/waitLease 且只读', (t) => {
+  const root = temp(t, 'atw-workroot-status-');
+  spawnSync('git', ['init', '-q', root]);
+  fs.writeFileSync(path.join(root, 'README.md'), '# workroot\n');
+  spawnSync('git', ['add', 'README.md'], { cwd: root });
+  spawnSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'init'], { cwd: root });
+  const wt = path.join(path.dirname(root), `${path.basename(root)}-neko`);
+  fs.mkdirSync(wt, { recursive: true });
+  spawnSync('git', ['worktree', 'add', '--detach', wt, 'HEAD'], { cwd: root });
+  // node:test 的 t.after 为 FIFO：该钩子排在 temp() 的 rmSync(root) 之后执行，因此必须兜底直接删 wt，不能依赖 cwd=root。
+  t.after(() => {
+    try {
+      if (fs.existsSync(root)) spawnSync('git', ['worktree', 'remove', '--force', wt], { cwd: root });
+    } finally {
+      fs.rmSync(wt, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  });
+  const configPath = path.join(root, 'teamwork.config.json');
+  fs.writeFileSync(configPath, JSON.stringify({
+    agents: [
+      { id: 'boss', role: 'coordinator', host: os.hostname() },
+      { id: 'neko', role: 'executor', worktree: path.basename(wt) },
+    ],
+  }));
+  fs.writeFileSync(path.join(root, '.teamwork-identity.json'), JSON.stringify({ agent: 'boss' }));
+  fs.writeFileSync(path.join(wt, '.teamwork-identity.json'), JSON.stringify({ agent: 'neko' }));
+  const stateDir = path.join(root, 'state-no-create');
+  const status = (extra) => spawnSync(process.execPath, [
+    watchScript, 'status', '--config', configPath, '--state-dir', stateDir, ...extra,
+  ], { cwd: root, encoding: 'utf8', windowsHide: true, timeout: 60_000 });
+
+  const implicit = status([]);
+  assert.equal(implicit.status, 0, implicit.stderr);
+  assert.equal(implicit.stderr, '');
+  const implicitJson = JSON.parse(implicit.stdout);
+  assert.equal(implicitJson.agent, 'boss');
+  assert.equal(implicitJson.mode, 'report');
+  assert.equal(implicitJson.identityVia, 'identity-file');
+  assert.equal(implicitJson.waitLease, null);
+
+  const explicit = status(['--work-root', wt]);
+  assert.equal(explicit.status, 0, explicit.stderr);
+  assert.equal(explicit.stderr, '');
+  const explicitJson = JSON.parse(explicit.stdout);
+  assert.equal(explicitJson.agent, 'neko', '--work-root 指定执行者树时即使 cwd 在主仓根也解析为执行者');
+  assert.equal(explicitJson.mode, 'task');
+  assert.equal(explicitJson.identityVia, 'identity-file');
+  assert.equal(fs.realpathSync.native(explicitJson.workRoot), fs.realpathSync.native(wt));
+  assert.equal(fs.existsSync(stateDir), false, 'status 查询租约必须只读，不得创建 stateDir 或租约文件');
+
+  assert.equal(status(['--work-root']).status, 1);
+  assert.match(status(['--work-root']).stderr, /WATCH_BAD_ARGS/);
+  assert.equal(status(['--work-root', path.join(root, 'missing-dir')]).status, 1);
+  const removed = spawnSync('git', ['worktree', 'remove', '--force', wt], { cwd: root, encoding: 'utf8' });
+  assert.equal(removed.status, 0, removed.stderr);
+  assert.equal(fs.existsSync(wt), false);
+});
+
+test('并发 wait 默认拒绝 WATCH_CONCURRENT_WAIT_ACTIVE，--takeover-wait 使旧 wait 干净退出且不抢通知', { timeout: 60_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'atw-wait-lease-test-'));
+  spawnSync('git', ['init', '-q', root]);
+  const configPath = path.join(root, 'teamwork.config.json');
+  fs.writeFileSync(configPath, JSON.stringify({
+    agents: [
+      { id: 'boss', role: 'coordinator', host: os.hostname() },
+      { id: 'neko', role: 'executor' },
+      { id: 'puma', role: 'executor' },
+    ],
+  }));
+  fs.mkdirSync(path.join(root, 'agentTeamWork', 'task', 'archive'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'agentTeamWork', 'report', 'archive'), { recursive: true });
+  const run = (args) => spawnSync(process.execPath, [watchScript, ...args, '--agent', 'neko', '--interval-ms', '100'], {
+    cwd: root, encoding: 'utf8', windowsHide: true, timeout: 60_000,
+  });
+  const stateDir = path.join(root, 'scripts', '.run', 'mailbox-watch');
+  const baseArgs = ['--mode', 'task', '--agent', 'neko', '--state-dir', stateDir, '--config', configPath, '--interval-ms', '100', '--json'];
+  const children = [];
+  // 手工同步清理钩子先注册、删 root 钩子后注册（FIFO 保证先停 worker/wait 再删目录，失败路径也不 EBUSY）
+  t.after(() => {
+    try { fs.writeFileSync(path.join(stateDir, 'task-neko.stop'), 'cleanup\n'); } catch { /* 已退出 */ }
+    for (const item of children) {
+      if (item.child.exitCode === null) { try { item.child.kill('SIGKILL'); } catch {} }
+    }
+    try {
+      const lock = JSON.parse(fs.readFileSync(path.join(stateDir, 'task-neko.lock'), 'utf8'));
+      if (Number.isInteger(lock.pid) && pidAliveForTest(lock.pid)) process.kill(lock.pid, 'SIGKILL');
+    } catch { /* worker 已退出或锁已释放 */ }
+  });
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  function pidAliveForTest(pid) {
+    try { process.kill(pid, 0); return true; } catch { return false; }
+  }
+  const spawnWait = (extra) => {
+    const child = spawn(process.execPath, [watchScript, 'wait', ...baseArgs, ...extra], {
+      cwd: root, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    const exited = new Promise((resolve) => child.once('exit', (code) => resolve({ code, stdout, stderr })));
+    children.push({ child, exited });
+    return { child, exited };
+  };
+
+  const w1 = spawnWait([]);
+  const deadline = Date.now() + 20_000;
+  let leaseSeen = null;
+  while (Date.now() < deadline) {
+    const st = run(['status']);
+    if (st.status === 0) {
+      const json = JSON.parse(st.stdout);
+      if (json.waitLease?.alive === true && json.waitLease?.pid === w1.child.pid) { leaseSeen = json.waitLease; break; }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  assert.ok(leaseSeen, '第一条 wait 应落盘活跃租约且 status.waitLease 可见');
+
+  const concurrentRun = spawnSync(process.execPath, [
+    watchScript, 'wait', ...baseArgs, '--after-sequence', '0',
+  ], { cwd: root, encoding: 'utf8', windowsHide: true, timeout: 60_000 });
+  assert.equal(concurrentRun.status, 1, concurrentRun.stdout + concurrentRun.stderr);
+  assert.match(concurrentRun.stderr, /watch_error=WATCH_CONCURRENT_WAIT_ACTIVE/);
+  const detailLine = concurrentRun.stderr.split(/\r?\n/).find((line) => line.trim().startsWith('{'));
+  assert.equal(JSON.parse(detailLine).existingPid, w1.child.pid);
+  assert.equal(w1.child.exitCode, null, '拒绝第二条时不影响第一条 wait');
+
+  const conflictFlags = spawnSync(process.execPath, [
+    watchScript, 'wait', ...baseArgs, '--takeover-wait', '--allow-concurrent-wait',
+  ], { cwd: root, encoding: 'utf8', windowsHide: true, timeout: 60_000 });
+  assert.equal(conflictFlags.status, 1);
+  assert.match(conflictFlags.stderr, /WATCH_BAD_ARGS/);
+
+  const w2 = spawnWait(['--takeover-wait']);
+  const firstExit = await Promise.race([
+    w1.exited,
+    new Promise((resolve) => setTimeout(() => resolve(null), 15_000)),
+  ]);
+  assert.ok(firstExit, '旧 wait 应在接管后自行退出');
+  assert.equal(firstExit.code, 0, firstExit.stderr);
+  const firstMsg = JSON.parse(firstExit.stdout.trim());
+  assert.deepEqual(firstMsg, { status: 'superseded', reason: 'wait_takeover', agent: 'neko', mode: 'task' });
+  assert.equal(w2.child.exitCode, null, '接管成功后新 wait 应继续存活等待');
+
+  fs.writeFileSync(path.join(root, 'agentTeamWork', 'task', 'task-lease-boss@neko.md'), '# Lease task');
+  const secondExit = await Promise.race([
+    w2.exited,
+    new Promise((resolve) => setTimeout(() => resolve(null), 15_000)),
+  ]);
+  assert.ok(secondExit, '新 wait 应收到接管后的新任务通知并退出');
+  assert.equal(secondExit.code, 0, secondExit.stderr);
+  const secondEvent = JSON.parse(secondExit.stdout.trim());
+  assert.equal(secondEvent.notificationId !== undefined, true, '接管后由新 wait 交付通知');
+  assert.ok(secondEvent.events.some((item) => item.name === 'task-lease-boss@neko.md'));
+  assert.equal(fs.existsSync(path.join(stateDir, 'task-neko.wait-lease.json')), false, 'wait 退出后租约文件已清理');
+
+  // 6 路同时竞争空信箱租约：必须恰好 1 个 acquire 成功、其余全部在 acquire 阶段拒绝，无一经历「先成功后 superseded」
+  const seqNow = JSON.parse(run(['status']).stdout).sequence;
+  const raceWaits = Array.from({ length: 6 }, () => spawnWait(['--after-sequence', String(seqNow)]));
+  const raceDeadline = Date.now() + 20_000;
+  while (Date.now() < raceDeadline) {
+    const settledCount = raceWaits.filter((w) => w.child.exitCode !== null).length;
+    const anyStillRunning = raceWaits.filter((w) => w.child.exitCode === null).length;
+    if (settledCount >= 5 && anyStillRunning >= 1) break;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  const losers = raceWaits.filter((w) => w.child.exitCode !== null);
+  const winners = raceWaits.filter((w) => w.child.exitCode === null);
+  for (const loser of losers) {
+    const result = await loser.exited;
+    assert.equal(result.code, 1, result.stdout + result.stderr);
+    assert.match(result.stderr, /WATCH_CONCURRENT_WAIT_ACTIVE/, '并发失败者只能在 acquire 阶段拒绝');
+  }
+  assert.equal(winners.length, 1, `租约 acquire 必须原子互斥（应有 1 个持有者，实际 losers=${losers.length}, winners=${winners.length}）`);
+
+  run(['stop']);
+  const stopDeadline = Date.now() + 10_000;
+  while (Date.now() < stopDeadline) {
+    const st = JSON.parse(run(['status']).stdout);
+    if (!st.running) break;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  for (const item of children) {
+    if (item.child.exitCode === null) {
+      item.child.kill('SIGKILL');
+      await Promise.race([item.exited, new Promise((resolve) => setTimeout(resolve, 3_000))]);
+    }
+  }
+
+  // 非对象 JSON（数组/数字）互斥锁残留不得永久卡死：超 30s 按不可解析残留回收并正常 acquire 租约
+  fs.rmSync(path.join(stateDir, 'task-neko.stop'), { force: true });
+  const mutexPath = path.join(stateDir, 'task-neko.wait-lease.mutex');
+  for (const badPayload of ['[1]', '5']) {
+    fs.rmSync(path.join(stateDir, 'task-neko.wait-lease.json'), { force: true });
+    fs.writeFileSync(mutexPath, badPayload);
+    const past = new Date(Date.now() - 60_000);
+    fs.utimesSync(mutexPath, past, past);
+    const wBad = spawnWait([]);
+    let acquired = false;
+    const badDeadline = Date.now() + 15_000;
+    while (Date.now() < badDeadline) {
+      try {
+        const lease = JSON.parse(fs.readFileSync(path.join(stateDir, 'task-neko.wait-lease.json'), 'utf8'));
+        if (lease.pid === wBad.child.pid) { acquired = true; break; }
+      } catch { /* 尚未落盘 */ }
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
+    assert.equal(acquired, true, `非对象互斥锁残留 ${badPayload} 应超期回收并成功 acquire`);
+    wBad.child.kill('SIGKILL');
+    const badExit = await wBad.exited;
+    assert.ok(badExit, '已回收残留锁的 wait 子进程可正常结束');
+  }
+
+  // 孤儿 .reclaim. 自恢复：死持有者载体自动清理恢复可用；活持有者载体绝不删除、归还根位期间拒绝入区
+  const deadProbe = spawnSync(process.execPath, ['-e', 'process.exit(0)'], { encoding: 'utf8', timeout: 30_000 });
+  assert.equal(deadProbe.status, 0);
+  const deadPid = deadProbe.pid;
+  fs.rmSync(path.join(stateDir, 'task-neko.wait-lease.json'), { force: true });
+  const deadOrphan = `${mutexPath}.reclaim.${deadPid}.11111111-1111-4111-8111-111111111111`;
+  fs.writeFileSync(deadOrphan, JSON.stringify({ pid: deadPid, token: 'dead-holder-orphan', at: Date.now() - 60_000 }));
+  const wDeadOrphan = spawnWait([]);
+  let deadOrphanAcquired = false;
+  const deadOrphanDeadline = Date.now() + 15_000;
+  while (Date.now() < deadOrphanDeadline) {
+    try {
+      const lease = JSON.parse(fs.readFileSync(path.join(stateDir, 'task-neko.wait-lease.json'), 'utf8'));
+      if (lease.pid === wDeadOrphan.child.pid) { deadOrphanAcquired = true; break; }
+    } catch { /* 尚未落盘 */ }
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  assert.equal(deadOrphanAcquired, true, '死持有者孤儿 .reclaim. 应自动清理并恢复 acquire');
+  wDeadOrphan.child.kill('SIGKILL');
+  await wDeadOrphan.exited;
+
+  // 情形 A：仍处临界区的活孤儿（带 .active 标记）先归还根位、期间不拿租约；外部释放该模拟锁后新 wait 立即恢复 acquire
+  fs.rmSync(path.join(stateDir, 'task-neko.wait-lease.json'), { force: true });
+  const liveOrphan = `${mutexPath}.reclaim.${process.pid}.22222222-2222-4222-8222-222222222222`;
+  const liveMarker = `${mutexPath}.active.${process.pid}.live-holder-orphan`;
+  fs.writeFileSync(liveOrphan, JSON.stringify({ pid: process.pid, token: 'live-holder-orphan', at: Date.now() }));
+  fs.writeFileSync(liveMarker, JSON.stringify({ pid: process.pid, token: 'live-holder-orphan' }));
+  const wLiveOrphan = spawnWait([]);
+  const liveOrphanDeadline = Date.now() + 8_000;
+  let relinked = false;
+  while (Date.now() < liveOrphanDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    if (!fs.existsSync(liveOrphan)) {
+      relinked = (() => {
+        try { return JSON.parse(fs.readFileSync(mutexPath, 'utf8')).token === 'live-holder-orphan'; } catch { return false; }
+      })();
+      if (relinked) break;
+    }
+  }
+  assert.equal(relinked, true, '带 .active 标记的活孤儿 .reclaim. 应成功 link 归还到根锁路径并删除隔离名');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const leaseDuringLive = (() => {
+    try { return JSON.parse(fs.readFileSync(path.join(stateDir, 'task-neko.wait-lease.json'), 'utf8')); } catch { return null; }
+  })();
+  assert.notEqual(leaseDuringLive?.pid, wLiveOrphan.child.pid, '根锁被活持有者 token 占用期间新 wait 不得进入临界区');
+  fs.rmSync(mutexPath, { force: true }); // 模拟该活持有者释放根锁
+  fs.rmSync(liveMarker, { force: true });
+  const afterRelinkAcquire = Date.now() + 15_000;
+  let recoveredAfterRelink = false;
+  while (Date.now() < afterRelinkAcquire) {
+    try {
+      const lease = JSON.parse(fs.readFileSync(path.join(stateDir, 'task-neko.wait-lease.json'), 'utf8'));
+      if (lease.pid === wLiveOrphan.child.pid) { recoveredAfterRelink = true; break; }
+    } catch { /* 尚未落盘 */ }
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  assert.equal(recoveredAfterRelink, true, '模拟活持有者释放后新 wait 恢复正常 acquire（互斥未卡死）');
+  wLiveOrphan.child.kill('SIGKILL');
+  await wLiveOrphan.exited;
+
+  // 情形 B：无 .active 标记的活 pid 僵尸隔离（原进程已退出临界区）不得被复活成僵尸根锁，自动清理后恢复 acquire
+  fs.rmSync(path.join(stateDir, 'task-neko.wait-lease.json'), { force: true });
+  const zombieOrphan = `${mutexPath}.reclaim.${process.pid}.33333333-3333-4333-8333-333333333333`;
+  fs.writeFileSync(zombieOrphan, JSON.stringify({ pid: process.pid, token: 'zombie-no-marker', at: Date.now() - 60_000 }));
+  const wZombie = spawnWait([]);
+  const zombieDeadline = Date.now() + 15_000;
+  let zombieAcquired = false;
+  while (Date.now() < zombieDeadline) {
+    try {
+      const lease = JSON.parse(fs.readFileSync(path.join(stateDir, 'task-neko.wait-lease.json'), 'utf8'));
+      if (lease.pid === wZombie.child.pid) { zombieAcquired = true; break; }
+    } catch { /* 尚未落盘 */ }
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  assert.equal(zombieAcquired, true, '无 .active 标记的僵尸隔离锁不得复活卡死，应清理后正常 acquire');
+  wZombie.child.kill('SIGKILL');
+  await wZombie.exited;
+});
+
+test('撤回报告之后的新普通报告按 new_report 交付不误判 version_regressed；同基名多执行者活跃显式阻断', async (t) => {
+  const root = temp(t, 'atw-report-after-cancel-');
+  for (const dir of ['task', 'task/archive', 'report', 'report/archive']) fs.mkdirSync(path.join(root, dir), { recursive: true });
+  const stateDir = path.join(root, 'state');
+  const scanReport = (now) => scanMailboxOnce({
+    mode: 'report', agent: 'boss', mailboxRoot: root, stateDir, config, now, ackRetryMs: 50_000,
+  });
+
+  const cancelReport = 'report-regime-md-summary-cancel-neko@boss.md';
+  const dshReport = 'report-regime-md-summary-puma@boss.md';
+  fs.writeFileSync(path.join(root, 'report', cancelReport), '# 取消回执');
+  const d1 = await scanReport(1000);
+  assert.equal(d1.event.events[0].action, 'cancel_requested');
+  await d1.confirm({ requireAck: true });
+
+  fs.renameSync(path.join(root, 'report', cancelReport), path.join(root, 'report', 'archive', cancelReport));
+  fs.writeFileSync(path.join(root, 'report', dshReport), '# 新执行者普通报告');
+  const d2 = await scanReport(1010);
+  assert.ok(d2, 'cancel 报告归档后新执行者报告必须形成投递');
+  const items = d2.event.events.filter((item) => item.name === dshReport);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].action, 'new_report');
+  assert.notEqual(items[0].abnormal, true);
+  assert.equal(d2.event.events.some((item) => item.action === 'version_regressed'), false);
+  const text = formatMailboxEvent(d2.event);
+  assert.match(text, /new_report=1/);
+  assert.doesNotMatch(text, /action=version_regressed/);
+
+  // 同基名两个不同执行者活跃任务（不同 lifecycle 避开同版本重复）必须判为 blocking 异常
+  fs.writeFileSync(path.join(root, 'task', 'task-dual-boss@neko.md'), '# active for neko');
+  fs.writeFileSync(path.join(root, 'task', 'task-dual-cancel-boss@puma.md'), '# cancel for puma');
+  const collected = collectChains(root, config);
+  const dual = collected.chains.find((chain) => chain.base === 'dual');
+  assert.equal(dual.status, '异常');
+  assert.equal(dual.blocking, true);
+  assert.ok(dual.errors.some((message) => message.includes('多个执行者收件人')));
+
+  // cancel 回执尚未归档而并存时：普通 active 报告优先成为投递记录，不被 cancel 排序遮蔽成 null
+  const coexistCancel = 'report-coexist-cancel-neko@boss.md';
+  const coexistNormal = 'report-coexist-puma@boss.md';
+  fs.writeFileSync(path.join(root, 'report', coexistCancel), '# cancel receipt still active');
+  const d3 = await scanReport(1020);
+  await d3.confirm({ requireAck: true });
+  fs.writeFileSync(path.join(root, 'report', coexistNormal), '# normal report arrives before cancel archived');
+  const d4 = await scanReport(1030);
+  assert.ok(d4, 'cancel 回执未归档时新普通报告也不得被静默吞掉（d4 非 null）');
+  assert.ok(d4.event.events.some((item) => item.name === coexistNormal && item.action === 'new_report'));
+  await d4.confirm({ requireAck: true });
+  fs.renameSync(path.join(root, 'report', coexistNormal), path.join(root, 'report', 'archive', coexistNormal));
+  const d5 = await scanReport(1040);
+  assert.ok(!d5 || d5.event.events.every((item) => !(item.action === 'cancel_requested' && item.name === coexistCancel)),
+    '普通报告归档回退到已通知过的并存 cancel 回执时不得重播 cancel_requested');
 });

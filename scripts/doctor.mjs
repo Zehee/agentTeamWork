@@ -42,6 +42,7 @@ const RUNTIME_REQUIRED = [
   'scripts/init.mjs',
   'scripts/doctor.mjs',
   'scripts/mailbox-watch.mjs',
+  'scripts/mailbox-task.mjs',
   'scripts/chain-status.mjs',
   'scripts/worktree-sync.mjs',
   'scripts/identity.mjs',

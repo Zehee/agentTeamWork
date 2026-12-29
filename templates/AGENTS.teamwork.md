@@ -53,7 +53,8 @@
   `--state-dir <主仓>/<config.stateDir>/mailbox-watch`（默认 `<主仓>/scripts/.run/mailbox-watch`）；
   **执行者**再传 `--agent <花名>`，**主脑不得传 `--agent`**（主脑身份只能由主树/身份文件解析）。
   `--state-dir` 默认值就是 `<主仓>/<config.stateDir>/mailbox-watch`，省略与显式传默认值等价；显式 `--mode` 须与角色模式一致（否则 `WATCH_BAD_ARGS`）；执行者显式 `--agent` 会优先于树内身份文件被解析，本树布防须填本人花名（或省略 `--agent` 让本树身份文件解析），避免误监控他人信箱。
-  同身份多实例按 `stop` → 核实无残留进程 → `ensure` → `pending`/`ack` → `wait` 收敛。
+  同身份 worker 多实例按 `stop` → 核实无残留进程 → `ensure` → `pending`/`ack` → `wait` 收敛。同身份 `wait` 默认单活跃租约：遇 `WATCH_CONCURRENT_WAIT_ACTIVE`
+  先查已有 waiter pid，不要盲目多挂；确需替换显式加 `--takeover-wait`（旧 wait 以 exit 0 输出 `{"status":"superseded","reason":"wait_takeover","agent":...,"mode":...}` 非通知退出）。执行者在主仓 cwd 调用须显式 `--agent <本人花名>` 或 `--work-root <执行树根>`。
 - **本机成员 watcher 异常兜底闭环（主脑负责）**：先用 `doctor --json` 与 `status`/`pending`
   按 `mode + agent` 诊断；自动模式缺 alive `wait` 才触发会话恢复，人工模式不挂 `wait`，仅 worker
   缺失/不运行或 pending 无人消费时触发。无 blocker 的 worker 缺失先 `ensure`；仅在用户单独明确授权
@@ -86,7 +87,8 @@
   多任务叠加时先读取并调度：同基线且边界、依赖、验收兼容可组成执行批次，其余进入 TODO；
   `task_appended` 带 `schedulable`/`blockingTasks`/`triageHint` 与批次 `action_hint` 时按其判断排队与剩余任务。
   不同基线不得自行换基。取消通知优先，停止新操作、保留现场并交取消回执。
-  同一执行者串行派单推荐：上一链合入验收 → 归档 task/report → 再投递下一任务书，避免前序仍活跃时连投歧义。
+  同一执行者串行派单推荐：上一链合入验收 → 归档 task/report → 再投递下一任务书，避免前序仍活跃时连投歧义；同基名不得并存两个不同执行者的活跃任务。
+  主脑撤回用 `node scripts/agentTeamWork/scripts/mailbox-task.mjs cancel --task <基名> --to <执行者> --reason <原因>`，归档用 `node scripts/agentTeamWork/scripts/mailbox-task.mjs archive --task <基名>`（`cancel` 与 `archive` 是两个独立子命令，分别单独执行；默认 dry-run，`--apply` 才落盘，配 `--stage` 精确入暂存，切勿手写裸 `git add -u` 漏新归档路径）。
   主脑复审后 `git merge --no-ff` 合主树，全绿才推送、归档。
 
 ## 工作树与换基

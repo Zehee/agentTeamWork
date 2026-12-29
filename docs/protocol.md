@@ -91,6 +91,35 @@
 提交报告前都要核对当前最高版本。取消通知需写明取消原因、停止要求、现场处理和回执要求；
 执行者停止新操作、保留分支与改动并提交取消回执，不自行删除现场。
 
+- **官方撤回与归档工具 `mailbox-task.mjs`（推荐主脑使用，替代手写 `mv` + `git add -u`）**：
+  - `node scripts/agentTeamWork/scripts/mailbox-task.mjs cancel --task <纯基名> --to <执行者> --reason <单行原因> [--version R0v0] [--apply [--stage]]`：
+    `--version` 是版本标签（`R0v0`、`R1v2`），脚本自动生成合法文件名后缀（R0/v0 省略，`-cancel` 紧跟版本后缀，如 `task-fooR1-v2-cancel-kimi@neko.md`，
+    绝不会生成非法的 `R0`/`v0` 文件名）。预检无已有活跃撤回、唯一活跃原任务（多活跃版本报 `TASK_ACTIVE_AMBIGUOUS` 不猜选）、目标不覆盖，
+    **遇到该基名任意活跃报告（含旧版本报告）一律报 `TASK_REPORT_CONFLICT` 不撤回**（不制造取消竞争或旧报告残留），且该基名无活跃未解析/notice 异常（否则 `TASK_BASE_PROBLEM`）。
+    内容从原任务书保留坐标三行/基线/执行者/分支等元数据并改写任务版本、替代版本、修订原因、执行影响、取消原因，并附停止/现场/回执要求。
+    落盘先在已确保存在的 `task/archive/` 写非 `.md` 临时文件（`finally` 强制清理临时文件）再原子改名为 `-cancel` 任务，随后把
+    原普通任务移入 `archive/`（单次同卷原子 `renameSync`，无「活跃与归档双份并存」窗口，复核目标不存在且带瞬态锁重试），复核状态 `取消待确认` 且唯一活跃项为 `-cancel` 文件；移动与复核阶段任何失败逆序回滚。
+  - `node scripts/agentTeamWork/scripts/mailbox-task.mjs archive --task <纯基名> [--to <执行者>] [--version <label>] [--apply [--stage]]`：
+    仅当链当前状态为 `待复审`（普通链）或已回执的 `已取消`（撤回链）且活跃区恰有唯一任务书、唯一精确同 R/v/lifecycle 配对报告、无其他活跃残留时执行（链归属判定按文件名解析 `entry.base` 精确相等 + 放宽版本段与 agent 词表/单段发件人 + 收件人 token 锚定正则回退，不误伤相邻基名也不漏本基名 `task-bare.md`、`R0`/`R01`/`-v0` 或未知收发件人等畸形文件）；
+    移动顺序严格为**先 report 再 task**（消除活跃孤儿报告中间态），随后把该链活跃 notices **按 `sequence` 数值升序**移入 `task/archive/`（预检目标均不存在，
+    任一移动或执行后复核失败即逆序回滚已移动文件），执行后复核链达 `归档完成`/`已取消`、无活跃残留且无新增 `problems`。
+  - `archive` 额外预检：该链关联的任何活跃 `problems`（含无效 notice `CHAIN_NOTICE_INVALID` 与不可解析活跃文件 `CHAIN_UNPARSED_FILE`）报 `ARCHIVE_ACTIVE_PROBLEM` 拒绝，
+    **绝不借归档把活跃异常降级隐藏或留下未解析活跃残留**；执行后复核也要求本基名相关活跃 `problems` 为 0。
+  - **严格参数与新鲜度**：空内联值（`--version=`、`--to=`、`--mailbox-root=` 等）、布尔 flag 带值、前导零版本标签（如 `R01v0`）一律报 `TASK_BAD_ARGS`；
+    `--version` 标签仅接受无前导零的 `R<n>v<m>`（含 R0v0）及 `-cancel` 后缀（`-cancel` 在正则第 3 组判定，合法 `R0v0` 为普通 `active`）；重建参数一律以 `--name=value` 内联形式传递，`--reason=--前缀` 也不会被误判成 flag。
+    `applyTaskPlan` 执行前会用当前磁盘参数重建计划并比对内容/移动/notices 指纹，**包括重建本身因状态漂移失败在内的所有漂移统一报 `TASK_PLAN_STALE`**（未写盘，需重新 dry-run）。
+    文件移动在主脑单写者前提（`archive/` 仅主脑写入）下用单次同卷原子 `renameSync`（移动前紧邻检查目标不存在、遇 EPERM/EBUSY/EACCES 短退避重试，无 `link+unlink` 双份窗口）；回滚时若原路径已被外部重建则显式列入失败清单而不静默跳过。
+  - **默认 dry-run 零写盘**（不改文件也不改 git 索引），输出 JSON `status:'planned'`、创建内容、移动清单与 `gitAddCommand`；`--apply` 才写盘。
+    `gitAddCommand` 在 dry-run 与 `--apply`（无论是否 `--stage`）中都一致：**模拟移动完成后的精确暂存集合**（`git ls-files` 中 tracked 的旧源删除路径 + 全部新目标路径），
+    形如 `{ cwd, argv: ['git','add','-A','--',...], env: { GIT_LITERAL_PATHSPECS: '1' } }`——未跟踪就被移走的旧源不在列表里，因此落盘后手动执行该命令绝不报 `pathspec did not match`。
+  - **`--stage` 边界**：必须搭配 `--apply`（单独加报 `TASK_BAD_ARGS`）。仓内性/索引预检在移动前完成：路径不在仓内或索引读取失败时在**零文件移动**时报 `TASK_STAGE_OUTSIDE_REPO` / `TASK_STAGE_GIT_FAILED`。
+    落盘与链复核成功后执行 `git add -A -- <精确路径>`（`GIT_LITERAL_PATHSPECS=1`，`-A` 仅作用于精确路径列表）：若此步失败（如 `.git/index.lock` 被占）**不回滚已复核文件**，
+    报 `TASK_STAGE_FAILED` 并在 stderr 第二行 JSON 给出 `{ moved, createdFiles, gitAddPaths, gitAddCommand, gitStaged:false }`——**只重新执行返回的 `gitAddCommand` 完成暂存**（文件已落盘，不要重跑已完成的 `cancel`/`archive` 子命令，那会被前置状态预检拒绝）；`gitAddPaths` 为空时拒绝执行裸 `git add -A`。
+    CLI **绝不执行 `git commit`**。已分发入仓（在 `init` 复制清单与 `doctor` `RUNTIME_REQUIRED` 中）。
+- **链身份与同基名多执行者约束**：链身份仍是去掉 R/v/cancel 的基名（本版不把执行者塞进链 key，也不改变 `task_appended`/notice 归属）。
+  同一基名不得同时存在两个不同执行者收件人的活跃任务书——出现这种半撤回/改派重叠时 `chain-status` 判为 `异常`、`blocking:true` 并给出
+  「多个执行者收件人」错误，阻断换基与门禁。跨执行者改派必须先完成前一执行者链的回执与归档（或另用带执行者区分的新 taskname），不得手写部分移动留下重叠。
+
 ### 协调通知（notice，主脑 → 执行者）
 
 - notice 用于执行安全、节奏与资源协调，**不构成合同变更**：不得据此扩大/缩小范围或放宽验收；
@@ -171,7 +200,8 @@
 - watcher 正常事件退出前默认创建继任进程，并将每代综合通知原子写入有界 outbox。
   Agent 把 `mailbox-watch.mjs wait --after-sequence <已处理序号>` 作为受跟踪后台任务；
   新序号通知落盘时 wait 输出并退出，从而唤醒 Agent。收到唤醒后先 `ensure`，处理并 ack，
-  再以 `ack` 返回的 `nextAfterSequence` 重新运行 wait。收到 `stop` 后 watcher 与 wait 均退出。
+  再以 `ack` 返回的 `nextAfterSequence` 重新运行 wait。收到 `stop` 后 watcher 与 wait 均退出；若 `wait` 的租约被另一条
+  `--takeover-wait` 接管，旧 `wait` 在输出通知前自检到令牌失效，会以 exit 0 输出 `{"status":"superseded","reason":"wait_takeover"}` 退出（非通知）。
   配置、身份、锁或状态损坏不自动重启；瞬时信箱错误有限退避重试。
 - outbox 只保留**可投递**的通知：pending 存在时只保留当前 pending 的文件，pending 为空时只保留
   无需 ack 的通知；合并新事件取代旧 pending、`ack`（CLI 写入即清）、worker 消费 ack、以及每次扫描
@@ -190,8 +220,8 @@
   无法证明它挂在哪个宿主会话下**；正常情况下 `alive=false` 或空列表说明 `wait` 没在跑或已退出未重挂，
   但这不是绝对保证——时钟回拨、pid 复用、机器休眠与并发读写都可能造成短暂误判，只作排障线索。
   数组含本 stateDir 内**全部身份**的标记，调用方必须按 `mode` + `agent` 过滤后再判断。
-  presence 是旁路观测文件（`<mode>-<agent>.wait-presence.<pid>.json`，按 pid 分文件：同身份挂两条
-  `wait` 时互不覆盖，退出只清自己那一份），不参与锁仲裁。读取是**严格匹配**：文件名 pid 必须与内容
+  presence 是旁路观测文件（`<mode>-<agent>.wait-presence.<pid>.json`，按 pid 分文件：在显式 `--allow-concurrent-wait`
+  共存时也不互删，退出只清自己那一份），不参与锁或租约仲裁。读取是**严格匹配**：文件名 pid 必须与内容
   `pid` 一致、`<mode>-<agent>` 前缀必须与内容一致，v0.2.3 的单文件 `<mode>-<agent>.wait-presence.json`
   **不再被读取**（旧 `wait` 进程退出时自行清理）。`alive` 判定：pid 不存活立即 `false`；pid 存活但心跳
   超过 15s 判 stale；`updatedAt` 超前当前时间 2s 以上按时钟异常记 `false`。被杀/异常退出留下的陈旧文件
@@ -210,9 +240,23 @@
   `ensure` 变成失败。重读后的值仍可能与随后发生的并发变化有偏差：拿到 pending 就先读、先 ack，再按 `ack` 返回的
   `nextAfterSequence` 重挂；`ack` 返回 `superseded` 时改查 `pending` 取新批次。`ensure` 与 `status`/`pending` 同样
   过滤已落盘 ack 的 pending。
+- **同身份 `wait` 单活跃租约（短互斥临界区 + token fence，v0.5.0 起）**：默认同一 `(mode, agent, stateDir)` 只允许一条活跃 `wait` 租约。
+  租约文件 `<mode>-<agent>.wait-lease.json`（`pid/token/mode/agent/afterSequence/startedAt/updatedAt`），短互斥文件 `<mode>-<agent>.wait-lease.mutex`（`wx` 独占创建）：
+  **所有「读租约→活性/令牌判定→写租约」与「核对 token→写 stdout 通知」都在同一互斥临界区内执行**——互斥锁本身**年龄绝不参与活进程判定**：只有解析出的持有者 pid 确证已死
+  （或锁文件不可解析/非对象 JSON 且 mtime 超 30s 疑似写入前崩溃残留）才按 quarantine 隔离回收（rename 前紧邻同步复核 mtime/size 未变且无该锁 `.active` 标记保护，隔离后逐字复核原始内容，内容已换则交自恢复扫描）；临界区活性由显式标记 `${mutexBasename}.active.<pid>.<token>`（`wx` 建根锁后写入，释放时先删根锁再删标记）唯一表达：每次 `wx` 建锁后、进入临界区前 sleep 30ms 复查目录无 `${mutexBasename}.reclaim.` 隔离残留（readdir 失败也视为未闭合）且根锁 token 仍属自己，否则先释放自身根锁与标记、再在无自身根锁占用时同步自恢复 `.reclaim.`（内层 pid+token 对应 `.active` 标记仍存活的不覆盖 `link` 归还根位后删隔离名或清理同 token 双副本；原持有者 pid 已死或无 `.active` 标记的僵尸/孤儿锁直接清理；不可解析内容隔离超 30s 清理）并退避重试，绝不带着隔离窗口入区；释放全程同步无 await、只在标记保护期内核根 token 后 unlink；
+  活 pid 的互斥锁即使输出阻塞也绝不按 mtime 强抢——若 `stdout` 长时间阻塞超 10s，互斥等待方 fail-closed 报 `WATCH_LEASE_MUTEX_TIMEOUT`（非零错误）而非并发进入临界区。
+  因此多个并发 `wait` 启动不可能双通过 acquire，`--takeover-wait` 也不可能与旧心跳写回互相覆盖，接管完成后旧 `wait` 不可能再写出通知。
+  `status.waitLease` 只读视图：无文件 `null`、正常 `{pid, afterSequence, startedAt, ageMs, alive}`（不暴露 token）、损坏/不可解析 `{alive:false, corrupt:true}`（不写 stderr、不清理文件）。
+  - 存活判定：pid 存活、`updatedAt` 时钟偏差 ≤2s、心跳年龄 ≤15s（独立 2s `unref` 定时器续租，`awaitSuccessor` 换代等待期间也持续心跳，退出时清定时器）。
+    默认遇到存活租约时第二条 `wait` 立即非零退出：stderr 首行 `watch_error=WATCH_CONCURRENT_WAIT_ACTIVE`、第二行 JSON（`existingPid`/`afterSequence`/`startedAt`），stdout 空、不启动 worker。
+  - 显式 `--takeover-wait`：在互斥内替换租约令牌，旧 `wait` 每轮自检（对非 ENOENT 瞬态读失败重试 3 次×25ms，仍不可读时**不误退**）且在输出前互斥核验，
+    确认失去令牌后以 exit 0 输出 `{"status":"superseded","reason":"wait_takeover",...}` 返回；退出钩子以非阻塞 `wx` 尝试拿互斥后只删自己 token+pid 匹配的租约，绝不删新持有者租约。
+    心跳写失败只在下一拍重试，写盘用 `renameWithRetry`，不把健康 wait 因单次瞬态 IO 打挂或误判 `superseded`；输出前互斥内核验若租约 `unreadable` 同样重试 3 次，
+    仍持续不可读则非零报 `WATCH_LEASE_READ_TRANSIENT`（不冒充 `superseded` exit 0、不消费通知，通知仍保留在 outbox 供后续重试）。
+  - `--allow-concurrent-wait`：完全不读写租约与互斥文件，仅供显式诊断/测试共存；与 `--takeover-wait` 互斥检查在 `assertKnownFlags` 对**所有子命令**统一生效（同给或带 `=值` 均报 `WATCH_BAD_ARGS`）。
 - `wait` 可能以非零退出并把 `watch_error=...` 写到 **stderr**（如 `WATCH_WORKER_DEAD`、
-  `WATCH_STATE_CORRUPT`）；收到 `stop` 时以 exit 0 输出 `{"status":"stopped"}`。两者都不是通知：
-  消费者必须先检查退出码与 stdout 是否为通知格式再处理。
+  `WATCH_STATE_CORRUPT`、`WATCH_CONCURRENT_WAIT_ACTIVE`）；收到 `stop` 时以 exit 0 输出 `{"status":"stopped"}`，被 `--takeover-wait`
+  接管时以 exit 0 输出 `{"status":"superseded","reason":"wait_takeover"}`。这些都**不是通知**：消费者必须先检查退出码与 stdout 是否为通知格式（非 `{status:...}` 对象）再处理。
 - 脚本路径与参数：始终用**主仓绝对路径**脚本，并显式传 `--mode` 与
   `--state-dir <主仓>/<config.stateDir>/mailbox-watch`（默认 `<主仓>/scripts/.run/mailbox-watch`，
   注意是状态目录下的 `mailbox-watch` 子目录，不是 `config.stateDir` 本身）；**执行者**再显式传
@@ -222,6 +266,12 @@
   不一致才报 `WATCH_BAD_ARGS`；执行者显式 `--agent` 会**优先于树内身份文件**解析（不会与身份文件比对报错），
   适合跨树查状态，但在本树布防若填错花名会静默指向他人信箱，务必填本人花名。从执行树调用与从主仓调用
   解析到的身份与默认参数可能不同，混用会形成同身份两条 worker 链互踢。
+  **`--work-root <工作树路径>`（身份根与进程 cwd 解耦）**：显式指定用于身份解析（`.teamwork-identity.json`、树目录名映射、主树判定）的工作树目录，
+  而 `mainRoot` 仍由该树的 Git 主仓定位（用于配置、默认信箱与默认 stateDir）；执行者 shell `cd` 到主仓根工作时若需执行 watcher 命令，应显式传
+  `--agent <本人花名>`（或 `--work-root <本人执行树根>`），不要靠当前目录隐式落到主脑 `identity-file` / `main-tree`（v0.4.1 实测 zcode 因此误挂 `report-kimi`）。
+  `--work-root` 缺值或指向不存在目录报 `WATCH_BAD_ARGS` 不静默回落 cwd；worker 继任与子进程透传保留该参数。`status` 返回 `workRoot`（本次身份根解析结果）
+  与 `identityVia`（`cli`/`env`/`identity-file`/`worktree-dir`/`main-tree`）供排障一眼核对身份来源（为保持 stdout/stderr 干净与只读，`status` 不向 stderr 打印身份行）。
+  **未采用强制 `--coordinator` 双钥匙**：主脑正常 `ensure`/`wait`/`ack` 命令契约不变，跨身份误挂与并发交叉消费由「显式 `--agent`/`--work-root` + 同身份单活跃租约」机制封堵。
 - 发现同身份多实例时的标准收敛：`stop`（显式 `--state-dir`）→ 核实无同身份残留 node 进程 →
   `ensure` → `pending`/`ack` → `wait --after-sequence <ack 返回的 nextAfterSequence 或最近已处理序号>`（有 pending 先按上文
   处理，不要用「当前最大序号」）。worker 换代时先写交接标记
@@ -307,6 +357,13 @@
   刚交报告时，查询结果立即反映 `schedulable:true` 与最新 `actionHint`，无需等到下次重投。该重算只统计 `entry.to === agent` 的本执行者活跃
   任务链（与 `buildMailboxSnapshot` 的 `acceptsEntry` 同口径，排除角色非法条目），同链多个活跃文件按 `compareTaskVersions` 加文件名平局序取最高版本，不会把他机/他执行者
   任务算入本执行者的 `remainingActiveTasks` 或 `blockingTasks`。
+- **撤回后的新普通报告不误判版本倒退**：`compareTaskVersions` 让同 R/v 的 `cancel_requested` 排序高于普通版，这适用于挑当前任务文件，
+  但若直接拿来比报告版本，会把前一条取消回执之后的新普通报告误判为 `version_regressed`（`abnormal:true`、`new_report=0`）。
+  两层防护：① report 快照构建时若活跃 `report/` 中普通 `active` 报告与 cancel 回执并存，优先取最高普通 `active` 报告作为当前投递记录（不再被 cancel 的高排序遮蔽成 `null`）；
+  ② 差分遇到上一份活跃报告为 cancel 回执、当前为普通 `active` 报告时，产出 `new_report`（附 `afterCancelReport` 与 `previousReporter` 溯源字段，不置 `abnormal`，不填误导性的 `supersedes`），
+  保证文本摘要 `new_report=1` 不漏真实交付报告；同基名多执行者任务/回执重叠由 `chain-status` 显式报活跃异常供主脑清理。
+  快照链记录另带内部 `otherActiveNames`（除所选 `active` 外仍并存的活跃文件名）：若后续该普通报告先归档导致快照回退到**此前就并存且已通知过**的 cancel 回执，
+  差分会跳过该回退（不重播旧的 `cancel_requested` 事件），直到下一次真实任务/报告变化再推进。
 - `task_archived` / `report_archived` 属终态生命周期通知：先看 `action_hint` / `currentAssignments`；确无待实施或新任务时
   只需 ack 并以 `ack` 返回的 `nextAfterSequence` 重新 `wait`，无需再做实现工作。
 - 执行者身份解析链：CLI 参数 > `TEAMWORK_AGENT` 环境变量 > 树内 `.teamwork-identity.json`
@@ -417,6 +474,8 @@
 - 推导态：待实施 / 返工中 / 待复审 / 待复审·版本落后 / 取消待确认 / 取消与报告竞争 /
   已取消 / 归档完成 / 异常。
   - 当前版本 = 最高 R、最高 v 及其生命周期；旧 v 归档是正常历史，不算同轮重复。
+  - **同基名活跃任务收件执行者必须唯一**：若活跃 `task/` 中同一 `base` 存在两个不同 `to`（执行者收件人）的任务文件，
+    即使 lifecycle 不同（如一方 `-cancel`、另一方新普通任务）也计入致命 `errors`（`status:'异常'`、`blocking:true`），阻断换基与门禁。
   - 报告存在 ≠ 验收通过（待复审就是待复审）；链归档 ≠ 路线事项完成。
   - 同版本任务书与报告同在活跃区 = 待复审；报告 v 低于当前任务 v = 待复审·版本落后。
   - 取消文件活跃且无回执 = 取消待确认；取消回执存在 = 已取消；取消与普通报告竞争需主脑裁决。

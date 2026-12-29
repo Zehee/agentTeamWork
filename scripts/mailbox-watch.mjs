@@ -602,6 +602,366 @@ function handoverPathFor(stateDir, mode, agent) {
   return path.join(stateDir, `${mode}-${agent}.handover`);
 }
 
+/* ---------- wait 单活跃租约（短互斥临界区 + token fence；与 presence 分离） ----------
+   所有「读租约→判定→写租约」与「核对令牌→写通知」都在同一个 wx 短互斥文件内完成，互斥本身不依赖年龄；
+   互斥锁文件仅在持有者 pid 已死或不可解析（含非对象 JSON）超 30s 时按 quarantine 隔离回收。
+   入区前复查无 .reclaim. 隔离残留且根锁 token 仍属自己（sleep 复核后），封堵回收者误移他人新锁窗口；
+   --allow-concurrent-wait 完全不读写租约与互斥文件。 */
+const WAIT_LEASE_STALE_MS = 15_000;
+const WAIT_LEASE_SKEW_MS = 2_000;
+const WAIT_LEASE_HEARTBEAT_MS = 2_000;
+const LEASE_MUTEX_UNPARSED_STALE_MS = 30_000;
+
+function waitLeasePathFor(stateDir, mode, agent) {
+  return path.join(stateDir, `${mode}-${agent}.wait-lease.json`);
+}
+
+function leaseMutexPathFor(stateDir, mode, agent) {
+  return path.join(stateDir, `${mode}-${agent}.wait-lease.mutex`);
+}
+
+async function readLeaseSnapshot(stateDir, mode, agent) {
+  try {
+    const raw = await fs.readFile(waitLeasePathFor(stateDir, mode, agent), 'utf8');
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? { status: 'ok', record: parsed } : { status: 'unreadable' };
+    } catch {
+      return { status: 'unreadable' };
+    }
+  } catch (error) {
+    return { status: error.code === 'ENOENT' || error.code === 'ENOTDIR' ? 'missing' : 'unreadable' };
+  }
+}
+
+function leaseRecordAlive(record, now = Date.now()) {
+  if (!record || !Number.isInteger(record.pid) || record.pid <= 0 || typeof record.token !== 'string') return false;
+  const updatedAt = Number(record.updatedAt);
+  if (!Number.isFinite(updatedAt)) return false;
+  const skew = updatedAt - now;
+  return skew <= WAIT_LEASE_SKEW_MS && pidAlive(record.pid) && (now - updatedAt) <= WAIT_LEASE_STALE_MS;
+}
+
+function activeMutexMarkerPath(mutexFile, pid, token) {
+  return `${mutexFile}.active.${pid}.${token}`;
+}
+
+function listLeaseMutexReclaims(mutexFile) {
+  const prefix = `${path.basename(mutexFile)}.reclaim.`;
+  try {
+    return fsSync.readdirSync(path.dirname(mutexFile)).filter((name) => name.startsWith(prefix));
+  } catch {
+    return null; // readdir 失败返回 null：入区方按 fail-closed 拒绝进入
+  }
+}
+
+function readLeaseMutexRootToken(mutexFile) {
+  try {
+    const parsed = JSON.parse(fsSync.readFileSync(mutexFile, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.token === 'string'
+      ? parsed.token : null;
+  } catch {
+    return null;
+  }
+}
+
+function hasActiveMutexMarker(mutexFile, pid, token) {
+  return Boolean(Number.isInteger(pid) && pid > 0 && typeof token === 'string' && token.length > 0
+    && fsSync.existsSync(activeMutexMarkerPath(mutexFile, pid, token)));
+}
+
+function sweepLeaseMutexReclaimsSync(mutexFile) {
+  // 同步自恢复（无 await）：供释放自身根锁后/等待循环中直接调用。
+  // 临界区活性的唯一判据是「.active.<pid>.<token> 标记存在且 pid 存活」——进程退出临界区即删标记，绝不靠 pid 存活猜活性（防僵尸锁复活）。
+  const dir = path.dirname(mutexFile);
+  const base = path.basename(mutexFile);
+  try {
+    for (const name of fsSync.readdirSync(dir)) {
+      if (!name.startsWith(`${base}.active.`)) continue;
+      const markerPid = Number(name.slice(`${base}.active.`.length).split('.')[0]);
+      if (Number.isInteger(markerPid) && markerPid > 0 && !pidAlive(markerPid)) {
+        try { fsSync.rmSync(path.join(dir, name), { force: true }); } catch { /* 下一趟重试 */ }
+      }
+    }
+  } catch { /* 入区检查会再验 readdir，fail-closed */ }
+
+  const names = listLeaseMutexReclaims(mutexFile);
+  if (names === null) return false;
+  for (const name of names) {
+    const file = path.join(dir, name);
+    try {
+      const info = fsSync.statSync(file);
+      const raw = fsSync.readFileSync(file, 'utf8');
+      let record = null;
+      try {
+        const parsed = JSON.parse(raw);
+        record = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+      } catch { /* 不可解析按非对象处理 */ }
+      const pid = record && Number.isInteger(record.pid) && record.pid > 0 ? record.pid : null;
+      const token = record && typeof record.token === 'string' && record.token.length > 0 ? record.token : null;
+      const rootToken = readLeaseMutexRootToken(mutexFile);
+      if (pid !== null && token !== null && pidAlive(pid) && hasActiveMutexMarker(mutexFile, pid, token)) {
+        // 仍处临界区的活锁被误移入隔离：若根已是同一 token 的双副本只删隔离名；否则不覆盖 link 归还根位后删隔离名
+        if (rootToken === token) {
+          fsSync.rmSync(file, { force: true });
+        } else {
+          try {
+            fsSync.linkSync(file, mutexFile);
+            fsSync.rmSync(file, { force: true });
+          } catch { /* 根被暂占则留待下一趟；残留期间无新进程能入临界区 */ }
+        }
+      } else if (pid !== null && !pidAlive(pid)) {
+        fsSync.rmSync(file, { force: true }); // 原持有者已死：死锁载体直接清理
+      } else if (pid !== null && token !== null) {
+        // pid 仍活但 .active 标记已不存在：对应进程已离开该临界区（僵尸残留），安全清理；根若已是同 token 一并核后清
+        fsSync.rmSync(file, { force: true });
+        if (rootToken === token) {
+          try { fsSync.unlinkSync(mutexFile); } catch { /* 已不存在 */ }
+        }
+      } else if (Date.now() - info.mtimeMs > LEASE_MUTEX_UNPARSED_STALE_MS) {
+        fsSync.rmSync(file, { force: true }); // 不可解析/无合法 token 且隔离超 30s
+      }
+    } catch { /* 并发 ENOENT 等忽略，下一趟重读 */ }
+  }
+  const remaining = listLeaseMutexReclaims(mutexFile);
+  return remaining !== null && remaining.length === 0;
+}
+
+async function reclaimStaleLeaseMutex(mutexFile, observedRaw, observedInfo) {
+  const quarantine = `${mutexFile}.reclaim.${process.pid}.${randomUUID()}`;
+  try {
+    // rename 前零 await 同步复核：mtime/size 与逐字原文均未变，且按当前实际根锁内容查 .active 标记（不搬活临界区锁）
+    const stNow = fsSync.statSync(mutexFile);
+    if (stNow.mtimeMs !== observedInfo.mtimeMs || stNow.size !== observedInfo.size) return false;
+    const rawNow = fsSync.readFileSync(mutexFile, 'utf8');
+    if (rawNow !== observedRaw) return false;
+    const cur = JSON.parse(rawNow);
+    if (cur && typeof cur === 'object' && hasActiveMutexMarker(mutexFile, cur.pid, cur.token)) return false;
+    fsSync.renameSync(mutexFile, quarantine);
+  } catch {
+    return false; // 已被他人释放或移动/内容已换
+  }
+  try {
+    const rawMoved = fsSync.readFileSync(quarantine, 'utf8');
+    if (rawMoved === observedRaw) {
+      fsSync.rmSync(quarantine, { force: true });
+      return true;
+    }
+  } catch { /* 落入统一自恢复 */ }
+  sweepLeaseMutexReclaimsSync(mutexFile);
+  return false;
+}
+
+function releaseOwnedLeaseMutexSync(mutexFile, mutexToken, activeMarker) {
+  // .active 标记仍在期间回收器与 sweep 都不会动根锁；同步 read+unlink 无 await 窗口，根删后再删标记（杜绝僵尸锁）
+  try {
+    const parsed = JSON.parse(fsSync.readFileSync(mutexFile, 'utf8'));
+    if (parsed && typeof parsed === 'object' && parsed.token === mutexToken) {
+      fsSync.unlinkSync(mutexFile);
+    }
+  } catch { /* 已不存在则不处理 */ } finally {
+    try { fsSync.rmSync(activeMarker, { force: true }); } catch { /* 尽力清理 */ }
+  }
+}
+
+async function withLeaseMutex(stateDir, mode, agent, fn) {
+  await fs.mkdir(stateDir, { recursive: true });
+  const mutexFile = leaseMutexPathFor(stateDir, mode, agent);
+  const mutexToken = randomUUID();
+  const activeMarker = activeMutexMarkerPath(mutexFile, process.pid, mutexToken);
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    let handle = null;
+    try {
+      handle = await fs.open(mutexFile, 'wx');
+      await handle.writeFile(JSON.stringify({ pid: process.pid, token: mutexToken, at: Date.now() }));
+      await handle.close();
+      handle = null;
+      fsSync.writeFileSync(activeMarker, JSON.stringify({ pid: process.pid, token: mutexToken }), 'utf8');
+      // 入区前复核：sleep 后目录无 .reclaim. 残留（readdir 失败视为未闭合）且根锁 token 仍属自己；
+      // 不满足则先释放自己的根锁与 .active 标记（此时根不再被自己占用），再同步 sweep 归还/清理孤儿后退避重试。
+      await sleep(30);
+      const beforeLeftovers = listLeaseMutexReclaims(mutexFile);
+      if (beforeLeftovers === null || beforeLeftovers.length > 0 || readLeaseMutexRootToken(mutexFile) !== mutexToken) {
+        releaseOwnedLeaseMutexSync(mutexFile, mutexToken, activeMarker);
+        sweepLeaseMutexReclaimsSync(mutexFile);
+        if (Date.now() >= deadline) {
+          fail('WATCH_LEASE_MUTEX_TIMEOUT', `wait 租约互斥临界区隔离窗口未闭合（${mutexFile}）——保守拒绝入区`);
+        }
+        await sleep(25);
+        continue;
+      }
+      const afterLeftovers = listLeaseMutexReclaims(mutexFile);
+      if (afterLeftovers !== null && afterLeftovers.length === 0 && readLeaseMutexRootToken(mutexFile) === mutexToken) {
+        break;
+      }
+      releaseOwnedLeaseMutexSync(mutexFile, mutexToken, activeMarker);
+      sweepLeaseMutexReclaimsSync(mutexFile);
+      if (Date.now() >= deadline) {
+        fail('WATCH_LEASE_MUTEX_TIMEOUT', `wait 租约互斥临界区隔离窗口未闭合（${mutexFile}）——保守拒绝入区`);
+      }
+      await sleep(25);
+    } catch (error) {
+      if (handle) await handle.close().catch(() => {});
+      if (error.code !== 'EEXIST') {
+        releaseOwnedLeaseMutexSync(mutexFile, mutexToken, activeMarker);
+        throw error;
+      }
+      const info = await fs.stat(mutexFile).catch(() => null);
+      if (!info) { await sleep(15); continue; } // 锁刚被释放
+      let rawText = null;
+      let record = null;
+      try {
+        rawText = await fs.readFile(mutexFile, 'utf8');
+        const parsed = JSON.parse(rawText);
+        record = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+      } catch { /* 创建后写入中途的极短空窗或非合法 JSON */ }
+      const holderDead = Boolean(record && Number.isInteger(record.pid) && record.pid > 0 && !pidAlive(record.pid));
+      // 年龄绝不参与活进程锁判定：仅当 pid 确证死亡，或锁文件不可解析/非对象且超 30s 才回收
+      const unparsedAbandoned = !record && (Date.now() - info.mtimeMs > LEASE_MUTEX_UNPARSED_STALE_MS);
+      if (holderDead || unparsedAbandoned) {
+        const reclaimed = await reclaimStaleLeaseMutex(mutexFile, rawText, info);
+        if (reclaimed) continue;
+      }
+      sweepLeaseMutexReclaimsSync(mutexFile);
+      if (Date.now() >= deadline) {
+        fail('WATCH_LEASE_MUTEX_TIMEOUT', `wait 租约互斥临界区等待超时（${mutexFile}）——持有者 pid 仍存活或持续占用，拒绝在未互斥状态下读写租约或投递`);
+      }
+      await sleep(20 + Math.floor(Math.random() * 20));
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    releaseOwnedLeaseMutexSync(mutexFile, mutexToken, activeMarker);
+  }
+}
+
+async function writeLeaseInMutex(stateDir, record) {
+  const file = waitLeasePathFor(stateDir, record.mode, record.agent);
+  const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  await fs.mkdir(stateDir, { recursive: true });
+  try {
+    await fs.writeFile(tmp, `${JSON.stringify(record)}\n`, 'utf8');
+    await renameWithRetry(tmp, file, 5);
+  } catch (error) {
+    await fs.rm(tmp, { force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+function releaseWaitLeaseSync(stateDir, mode, agent, token) {
+  if (!token) return;
+  const mutexFile = leaseMutexPathFor(stateDir, mode, agent);
+  const mutexToken = randomUUID();
+  let fd;
+  try {
+    fd = fsSync.openSync(mutexFile, 'wx'); // 退出钩子绝不自旋等待；抢不到就留给死 pid 回收
+  } catch {
+    return;
+  }
+  try {
+    fsSync.writeFileSync(fd, JSON.stringify({ pid: process.pid, token: mutexToken, at: Date.now() }));
+    fsSync.closeSync(fd);
+    fd = undefined;
+    const leaseFile = waitLeasePathFor(stateDir, mode, agent);
+    const parsed = JSON.parse(fsSync.readFileSync(leaseFile, 'utf8'));
+    if (parsed?.token === token && parsed?.pid === process.pid) fsSync.rmSync(leaseFile, { force: true });
+  } catch {
+    // 租约不存在或已属于新持有者：不动
+  } finally {
+    if (fd !== undefined) { try { fsSync.closeSync(fd); } catch {} }
+    try {
+      const m = JSON.parse(fsSync.readFileSync(mutexFile, 'utf8'));
+      if (m?.token === mutexToken) fsSync.rmSync(mutexFile, { force: true });
+    } catch {}
+  }
+}
+
+async function readWaitLeaseView(stateDir, mode, agent) {
+  const snap = await readLeaseSnapshot(stateDir, mode, agent);
+  if (snap.status === 'missing') return null;
+  if (snap.status !== 'ok') return { alive: false, corrupt: true };
+  const record = snap.record;
+  const updatedAt = Number(record?.updatedAt);
+  const now = Date.now();
+  if (!Number.isFinite(updatedAt) || !Number.isInteger(record?.pid) || record.pid <= 0) {
+    return { alive: false, corrupt: true };
+  }
+  return {
+    pid: record.pid,
+    afterSequence: Number.isInteger(record.afterSequence) ? record.afterSequence : null,
+    startedAt: Number.isFinite(record.startedAt) ? record.startedAt : null,
+    ageMs: Math.max(0, now - updatedAt),
+    alive: leaseRecordAlive(record, now),
+  };
+}
+
+async function acquireWaitLease(stateDir, mode, agent, afterSequence, takeover) {
+  return withLeaseMutex(stateDir, mode, agent, async () => {
+    const snap = await readLeaseSnapshot(stateDir, mode, agent);
+    const existing = snap.status === 'ok' ? snap.record : null;
+    if (leaseRecordAlive(existing) && !takeover) {
+      fail('WATCH_CONCURRENT_WAIT_ACTIVE', JSON.stringify({
+        message: '同一身份已存在存活 wait 租约；默认禁止并发消费，确认接管请显式加 --takeover-wait，仅观测共存请加 --allow-concurrent-wait',
+        existingPid: existing.pid,
+        afterSequence: Number.isInteger(existing.afterSequence) ? existing.afterSequence : null,
+        startedAt: existing.startedAt ?? null,
+      }));
+    }
+    const token = randomUUID();
+    await writeLeaseInMutex(stateDir, {
+      pid: process.pid, token, mode, agent, afterSequence,
+      startedAt: Date.now(), updatedAt: Date.now(),
+    });
+    return token;
+  });
+}
+
+async function touchLeaseHeartbeat(stateDir, mode, agent, token, afterSequence, startedAt) {
+  try {
+    await withLeaseMutex(stateDir, mode, agent, async () => {
+      const snap = await readLeaseSnapshot(stateDir, mode, agent);
+      if (snap.status !== 'ok' || snap.record.token !== token || snap.record.pid !== process.pid) return;
+      await writeLeaseInMutex(stateDir, {
+        pid: process.pid, token, mode, agent, afterSequence,
+        startedAt, updatedAt: Date.now(),
+      });
+    });
+  } catch { /* 心跳失败下一拍重试，绝不因单次瞬态 IO 把健康 wait 打挂 */ }
+}
+
+async function stillOwnsLease(stateDir, mode, agent, token) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const snap = await readLeaseSnapshot(stateDir, mode, agent);
+    if (snap.status === 'missing') return false;
+    if (snap.status === 'ok') return snap.record.token === token && snap.record.pid === process.pid;
+    await sleep(25); // 瞬态读失败重试，绝不把一次 EBUSY/半写当成被接管
+  }
+  return true; // 仍不可读：本次先不误退；真正接管由下一次读或输出前互斥核验拦下
+}
+
+async function deliverWithLease(stateDir, mode, agent, token, output) {
+  if (!token) {
+    await writeOutput(output);
+    return true;
+  }
+  // 与 takeover/acquire 同一互斥临界区内完成「验 token → 写 stdout」：接管完成后旧 waiter 绝无可能再写通知。
+  return withLeaseMutex(stateDir, mode, agent, async () => {
+    let snap = await readLeaseSnapshot(stateDir, mode, agent);
+    for (let attempt = 0; attempt < 3 && snap.status === 'unreadable'; attempt += 1) {
+      await sleep(25);
+      snap = await readLeaseSnapshot(stateDir, mode, agent);
+    }
+    if (snap.status === 'unreadable') {
+      fail('WATCH_LEASE_READ_TRANSIENT', '输出前租约持续不可读——拒绝把瞬态 IO 误判为 superseded 退出，请重试 wait（未消费通知仍保留在 outbox）');
+    }
+    if (snap.status !== 'ok' || snap.record.token !== token || snap.record.pid !== process.pid) return false;
+    await writeOutput(output);
+    return true;
+  });
+}
+
 /* ---------- wait presence（旁路观测，不参与锁仲裁） ----------
    wait 进程落一份轻量标记，供 status 一眼看出「本机有没有 wait 在跑」。
    只证明本机存在该进程，**无法证明它挂在哪个宿主会话下**；正常情况下 alive=false 或空列表
@@ -1157,11 +1517,18 @@ async function awaitSuccessor(stateDir, mode, agent, statePath, caller) {
 const KNOWN_FLAGS = new Set([
   '--config', '--mode', '--agent', '--mailbox-root', '--state-dir', '--interval-ms',
   '--ack-retry-ms', '--notification', '--after-sequence', '--json', '--auto-rearm', '--no-auto-rearm',
+  '--work-root', '--takeover-wait', '--allow-concurrent-wait',
 ]);
 
 /** 未知参数 fail-closed：拼错的身份参数曾静默回落主树身份（与红线相悖，R8 P1）。 */
 function assertKnownFlags(args) {
+  if (args.includes('--takeover-wait') && args.includes('--allow-concurrent-wait')) {
+    fail('WATCH_BAD_ARGS', '--takeover-wait 与 --allow-concurrent-wait 互斥');
+  }
   for (const item of args) {
+    if (/^--(?:takeover-wait|allow-concurrent-wait)=/.test(item)) {
+      fail('WATCH_BAD_ARGS', `布尔参数不接受取值：${item}`);
+    }
     if (!item.startsWith('--')) continue;
     const name = item.includes('=') ? item.slice(0, item.indexOf('=')) : item;
     if (!KNOWN_FLAGS.has(name)) {
@@ -1171,7 +1538,22 @@ function assertKnownFlags(args) {
 }
 
 async function resolveContext(args) {
-  const { mainRoot, currentRoot } = locateMainRoot();
+  const inlineWorkRoot = args.find((item) => item.startsWith('--work-root='));
+  const workRootIndex = args.indexOf('--work-root');
+  if ((inlineWorkRoot !== undefined && inlineWorkRoot.slice('--work-root='.length) === '')
+      || (workRootIndex >= 0 && (!args[workRootIndex + 1] || args[workRootIndex + 1].startsWith('--')))) {
+    fail('WATCH_BAD_ARGS', '--work-root 需要显式非空目录路径');
+  }
+  const workRootArg = arg(args, 'work-root', null);
+  const identityCwd = workRootArg ? path.resolve(workRootArg) : process.cwd();
+  try {
+    if (!fsSync.statSync(identityCwd).isDirectory()) fail('WATCH_BAD_ARGS', '--work-root 必须是目录');
+  } catch (error) {
+    if (error.code === 'WATCH_BAD_ARGS') throw error;
+    fail('WATCH_BAD_ARGS', `--work-root 目录不可访问：${identityCwd}`);
+  }
+  // mainRoot 仍用于定位主仓配置/信箱/默认 stateDir；currentRoot（身份根）只决定身份文件与树名映射。
+  const { mainRoot, currentRoot } = locateMainRoot(identityCwd);
   const config = loadTeamworkConfig({ mainRoot, explicitPath: arg(args, 'config', null) });
   const agentEnv = process.env[AGENT_ENV] ? { [AGENT_ENV]: process.env[AGENT_ENV] } : {};
   const automatic = resolveWatchIdentity(mainRoot, currentRoot, config, {
@@ -1201,7 +1583,7 @@ async function resolveContext(args) {
     ? false
     : args.includes('--auto-rearm') || process.env.TEAMWORK_WATCH_NO_REARM !== '1';
   return {
-    mainRoot, config, automatic, mode, agent, mailboxRoot, stateDir,
+    mainRoot, workRoot: currentRoot, config, automatic, mode, agent, mailboxRoot, stateDir,
     intervalMs, ackRetryMs, autoRearm, wantJson: args.includes('--json'),
   };
 }
@@ -1330,6 +1712,8 @@ async function main() {
       machine: automatic.machine?.id ?? null,
       mailboxRoot,
       stateDir,
+      workRoot: context.workRoot,
+      identityVia: automatic.via,
       running: lock.running,
       pid: lock.record?.pid ?? null,
       stopRequested: await stopRequested(stateDir, mode, agent),
@@ -1339,6 +1723,7 @@ async function main() {
       // 只反映本机存在 wait 进程，无法证明它挂在哪个宿主会话下；正常情况下 alive=false 或空列表
       // 说明没在跑或已退出未重挂（时钟回拨、pid 复用、休眠与并发读写可能造成短暂误判）
       waitPresences: await readWaitPresences(stateDir),
+      waitLease: await readWaitLeaseView(stateDir, mode, agent),
       // 换代交接标记的只读视图（v0.3.0）：无标记 / 损坏时为 null；legacy 表示 v0.2.x 旧格式
       handover: handoverState.kind === 'none' || handoverState.kind === 'corrupt' ? null : {
         state: handoverState.kind === 'legacy' ? 'handing-over' : handoverState.kind,
@@ -1380,6 +1765,30 @@ async function main() {
       console.log(JSON.stringify({ status: 'stopped', agent, mode }));
       return 0;
     }
+    const useLease = !args.includes('--allow-concurrent-wait');
+    let leaseToken = null;
+    if (useLease) {
+      leaseToken = await acquireWaitLease(stateDir, mode, agent, afterSequence, args.includes('--takeover-wait'));
+      process.once('exit', () => releaseWaitLeaseSync(stateDir, mode, agent, leaseToken));
+    }
+    const cursorBox = { value: afterSequence };
+    const leaseStartedAt = Date.now();
+    if (leaseToken) {
+      // 独立 unref 心跳定时器：awaitSuccessor 换代等待期间同样续租，且退出进程时不拖住事件循环
+      let heartbeatBusy = false;
+      const timer = setInterval(() => {
+        if (heartbeatBusy) return;
+        heartbeatBusy = true;
+        touchLeaseHeartbeat(stateDir, mode, agent, leaseToken, cursorBox.value, leaseStartedAt)
+          .finally(() => { heartbeatBusy = false; });
+      }, WAIT_LEASE_HEARTBEAT_MS);
+      timer.unref();
+      process.once('exit', () => clearInterval(timer));
+    }
+    const supersededExit = async () => {
+      console.log(JSON.stringify({ status: 'superseded', reason: 'wait_takeover', agent, mode }));
+      return 0;
+    };
     const initialLock = await awaitSuccessor(stateDir, mode, agent, statePath, 'wait');
     if (!initialLock.running) spawnWatcher(args);
     const startedAt = Date.now();
@@ -1393,7 +1802,7 @@ async function main() {
     let missingSince = null;
     let extension = null; // 运行期顺延状态（§3.2）：首次命中顺延时写入，失效时清空
     let lastStateCheck = 0;
-    let cursor = afterSequence;
+    let cursor = cursorBox.value;
     // 可交付判定：有 pending 时只交付 pending 本身且其 ack 文件尚未写出；无 pending 时只交付
     // 无需 ack 的通知（ackRequired === false）。需要 ack 的陈旧文件（含 v0.2.0 遗留无字段文件）
     // 一律跳过，否则消费者会拿到必定 ack 失败的过期 id，或被已 ack 的同一通知反复唤醒。
@@ -1419,6 +1828,7 @@ async function main() {
       return event.ackRequired === false;
     };
     while (true) {
+      if (leaseToken && !(await stillOwnsLease(stateDir, mode, agent, leaseToken))) return supersededExit();
       const notification = await readNotificationAfter(statePath, cursor);
       if (notification) {
         const event = notification.event;
@@ -1429,6 +1839,7 @@ async function main() {
             fail('WATCH_NOTIFICATION_CORRUPT', `通知文件名无法解析序号：${path.basename(notification.file)}`);
           }
           cursor = sequence;
+          cursorBox.value = cursor;
         };
         if (!(await isDeliverable(event))) {
           advance();
@@ -1442,8 +1853,8 @@ async function main() {
           advance();
           continue;
         }
-        await writeOutput(output);
-        return 0;
+        if (await deliverWithLease(stateDir, mode, agent, leaseToken, output)) return 0;
+        return supersededExit();
       }
       if (await stopRequested(stateDir, mode, agent)) {
         console.log(JSON.stringify({ status: 'stopped', agent, mode }));
@@ -1482,6 +1893,7 @@ async function main() {
       if (Date.now() - lastPresenceAt >= PRESENCE_HEARTBEAT_MS) {
         lastPresenceAt = Date.now();
         await writePresence(stateDir, mode, agent, cursor, presenceStartedAt);
+        cursorBox.value = cursor;
       }
       await sleep(100);
     }

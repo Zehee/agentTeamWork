@@ -226,6 +226,10 @@ function deriveChain(chain, coordinator) {
   }
 
   const active = entries.filter(isActive);
+  const activeTaskRecipients = new Set(active.filter((entry) => entry.kind === 'task').map((entry) => entry.to));
+  if (activeTaskRecipients.size > 1) {
+    errors.push(`同基名活跃任务书指向多个执行者收件人：${[...activeTaskRecipients].sort().join('、')}（撤回/改派须先归档前一执行者链，禁止同基名多执行者活跃并存）`);
+  }
   const activeTask = currentTask?.area === 'active' ? currentTask : null;
   const currentReports = currentTask
     ? reports.filter((entry) => entry.round === currentTask.round && entry.revision === currentTask.revision)

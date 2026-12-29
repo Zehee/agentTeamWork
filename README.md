@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/badge/license-MIT-6366F1.svg?style=flat)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%E2%89%A518-22D3EE.svg?style=flat&logo=nodedotjs&logoColor=white)](#mechanisms)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-FBBF24.svg?style=flat)](#features)
-[![Tests](https://img.shields.io/badge/tests-408%20passed-22C55E.svg?style=flat)](#verification)
+[![Tests](https://img.shields.io/badge/tests-413%20passed-22C55E.svg?style=flat)](#verification)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-8E9BD0.svg?style=flat)](#)
 [![Tag](https://img.shields.io/github/v/tag/Zehee/agentTeamWork?label=tag&color=6366F1&style=flat)](https://github.com/Zehee/agentTeamWork/tags)
 
@@ -61,7 +61,7 @@ agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报
 
 **适合你，如果：** 你有多个 Agent 会话、多台机器要并行改同一个仓库；你要每一次派单、每一份报告、每一条命令证据都留在 Git 里可审计；你不接受「Agent 说它做完了」这种自述。
 
-> 从一个真实电商中台项目的多 Agent 协作实践中提炼而来。全部机制经 **408 项端到端测试**实测：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次、同名工作树，预期全部被显式拒绝。
+> 从一个真实电商中台项目的多 Agent 协作实践中提炼而来。全部机制经 **413 项端到端测试**实测：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次、同名工作树，预期全部被显式拒绝。
 
 <a id="features"></a>
 
@@ -86,7 +86,7 @@ agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报
 </tr>
 <tr>
 <td>⚙️ <b>零依赖开箱即用</b><br>仅 Node ≥ 18 内置模块 + git；<code>init</code> 一条命令接入目标仓库，运行所需框架副本随仓分发、仓内自洽。</td>
-<td>🧪 <b>测试即契约</b><br>408 项端到端测试：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次，预期全部显式拒绝。</td>
+<td>🧪 <b>测试即契约</b><br>413 项端到端测试：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次，预期全部显式拒绝。</td>
 </tr>
 </table>
 
@@ -144,7 +144,8 @@ agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报
 | 版本化信箱 | `mailbox-watch.mjs` + `lib/task-protocol.mjs` | R/v/cancel + 非合同 notice；快照差分 + 综合列表 + 幂等 ack（返回 `nextAfterSequence`，`status`/`pending` 即时隐藏已落盘 ack 批次）+ 自动继任；`task_appended` 显式 `schedulable` 与归档 `actionHint`；换代交接走显式状态机 |
 | 换基 | `worktree-sync.mjs` | 只接受 SHA；活跃任务/脏树/未合入/缺失或同名树一律阻塞；与链推导共用 `chain.blocking` 单一事实源 |
 | 门禁互斥 | `gate-lock.mjs` | 同机跨树一把锁；活性通道 + token 握手；`--wait` 等待预算与 `--max-hold-seconds` 自我超时杀整棵进程树；`script_sha` 与 `gate.history.jsonl` 旁路审计 |
-| 状态推导 | `chain-status.mjs` | 信箱即状态；`blocking` 显式导出活跃异常、纯归档历史仅作 `archiveWarnings` 审计，不猜测 |
+| 状态推导 | `chain-status.mjs` | 信箱即状态；`blocking` 显式导出活跃异常、同基名多执行者活跃收件人判阻断、纯归档历史仅作审计 |
+| 撤回与归档 | `mailbox-task.mjs` | 主脑 `cancel` / `archive` 原子计划：默认 dry-run，`--apply` 落盘并复核/回滚，`--stage` 精确入暂存（不误用裸 `git add -u`） |
 | 只读体检 | `doctor.mjs` | 只读巡检 config / 运行文件 / chain / worktree / roadmap / 本机 watcher：区分 configured / workerRunning / waitObserved / blocked；纯归档审计归入 `auditNotes`（info，不计默认 warnings 与退出码，`--audit` 可升级），行动 warning 保留；`summary.ok` 仅 `status=ok` 为 true，退出码 0/1/2 |
 | 路线治理（可选） | `roadmap` 配置 + `roadmap-status.mjs` / `check-roadmap.mjs` | 三层坐标、双轴事项态、open_questions 闸与坐标机检；只读不写回 |
 
@@ -280,14 +281,14 @@ POSIX 按独立进程组（含 SIGHUP/SIGQUIT 转发）、Windows 按进程树�
 |---|---|---|
 | `smoke.mjs` | 251 | 身份 / 监控 / 锁 / 换基 / 链状态 / init / roadmap / fail-closed |
 | `lifecycle.test.mjs` | 17 | 版本更新 / notice 生命周期 / 取消 / 归档 / 快照 / ack / 自动继任 / 异步收信 |
-| `watcher-review.test.mjs` | 80 | 通知可见性 / notice 序号 / ack 幂等与 nextAfterSequence 游标 / 迟到 ack 与实时排队提示 / 扫描竞态 / outbox 清理 / presence / 交接状态机 |
-| `integration-review.test.mjs` | 60 | roadmap / init（含治理 profile、预算与标记安全）/ chain blocking / 换基 / doctor 审计分流 / gate-lock 超时与审计历史 / 发布一致性 |
+| `watcher-review.test.mjs` | 83 | 通知可见性 / ack 游标 / 排队与撤回后报告分类 / `--work-root` 身份解耦 / 并发 wait 租约接管 / 扫描竞态 / presence / 交接状态机 |
+| `integration-review.test.mjs` | 62 | roadmap / init（治理 profile 与标记安全）/ chain blocking / doctor 审计 / gate-lock 超时与历史 / mailbox-task 撤回归档 / 发布一致性 |
 
 ```bash
 node scripts/test/smoke.mjs              # 251 例端到端冒烟
 node --test scripts/test/lifecycle.test.mjs        # 17 例生命周期
-node --test scripts/test/watcher-review.test.mjs   # 80 例 watcher 审查回归
-node --test scripts/test/integration-review.test.mjs   # 60 例集成审查回归
+node --test scripts/test/watcher-review.test.mjs   # 83 例 watcher 审查回归
+node --test scripts/test/integration-review.test.mjs   # 62 例集成审查回归
 ```
 
 临时仓真跑（不是 mock），含故障注入：破坏身份、删锁文件、伪造轮次、同名工作树等，

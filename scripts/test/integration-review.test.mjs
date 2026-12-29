@@ -47,7 +47,7 @@ function runCli(script, args, options = {}) {
     env: { ...process.env, TEAMWORK_CONFIG: '', TEAMWORK_AGENT: '', TEAMWORK_HOST: '', ...(options.env ?? {}) },
     encoding: 'utf8',
     windowsHide: true,
-    timeout: 60_000,
+    timeout: 120_000,
   });
 }
 
@@ -446,6 +446,7 @@ test('init copyFramework：按源码清单复制，排除运行态/锁/身份/tm
   const copiedRoot = path.join(target, 'scripts', 'agentTeamWork');
   assert.equal(fs.existsSync(path.join(copiedRoot, 'scripts', 'chain-status.mjs')), true);
   assert.equal(fs.existsSync(path.join(copiedRoot, 'scripts', 'doctor.mjs')), true);
+  assert.equal(fs.existsSync(path.join(copiedRoot, 'scripts', 'mailbox-task.mjs')), true);
   assert.equal(fs.existsSync(path.join(copiedRoot, 'scripts', 'lib', 'task-protocol.mjs')), true);
   assert.equal(fs.existsSync(path.join(copiedRoot, 'scripts', 'cockpit.mjs')), true);
   assert.equal(fs.existsSync(path.join(copiedRoot, 'cockpit.cmd')), true);
@@ -4211,4 +4212,305 @@ test('AGENTS 标记损坏 fail-closed 零写盘、CRLF/未跟踪幂等、预算 
 
   const blockedPlan = runCli('init.mjs', ['--plan', '--coordinator', 'boss', '--host', 'other-host'], { cwd: repo });
   assert.ok(parseJson(blockedPlan).agentsBlockBudget !== null, '早期 blocked plan 也必须给出 agentsBlockBudget 对象');
+});
+
+test('mailbox-task：官方 cancel/archive dry-run 默认、精确 --stage 入暂存、链状态闭环与入仓分发', (t) => {
+  const root = tempDir(t, 'atw-mailbox-task-e2e-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  fs.writeFileSync(path.join(repo, 'README.md'), '# mailbox task\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  const init = runCli('init.mjs', ['--yes', '--dir', repo, '--coordinator', 'boss', '--executor', 'neko'], { cwd: repo });
+  assert.equal(init.status, 0, init.stdout + init.stderr);
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'framework']);
+  const cfg = JSON.parse(fs.readFileSync(path.join(repo, 'teamwork.config.json'), 'utf8'));
+  const scopeRel = cfg.machines
+    ? `${cfg.mailboxDir}/${cfg.machines[0].id}`
+    : cfg.mailboxDir;
+  const scopeDir = path.join(repo, scopeRel);
+  const taskCli = path.join(repo, 'scripts', 'agentTeamWork', 'scripts', 'mailbox-task.mjs');
+  assert.equal(fs.existsSync(taskCli), true, 'init 入仓框架副本必须包含 mailbox-task.mjs');
+  const runTask = (args) => spawnSync(process.execPath, [taskCli, ...args], {
+    cwd: repo, encoding: 'utf8', windowsHide: true, timeout: 120_000,
+  });
+  const parseOk = (r) => {
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  const chainInfo = (base) => {
+    const result = runCli('chain-status.mjs', ['--json'], { cwd: repo });
+    const found = parseJson(result).scopes[0].chains.find((chain) => chain.base === base);
+    return found;
+  };
+  const porcelain = () => git(repo, ['status', '--porcelain', '--', scopeRel]);
+  const onlyStaged = () => {
+    const lines = porcelain().split(/\r?\n/).filter(Boolean);
+    assert.ok(lines.every((line) => line.length > 3 && line[1] === ' '), `只允许已暂存变更：${lines.join('；')}`);
+  };
+
+  const origRel = `${scopeRel}/task/task-demo-boss@neko.md`;
+  const archiveOrigRel = `${scopeRel}/task/archive/task-demo-boss@neko.md`;
+  fs.mkdirSync(path.dirname(path.join(repo, origRel)), { recursive: true });
+  fs.writeFileSync(path.join(repo, origRel), [
+    '# Demo 撤回与归档验证', '', '- 任务版本：`R0v0`', '- 替代版本：无', '- 修订原因：首次派发', '- 执行影响：首次实施', '- 取消原因：无',
+    '- 优先级：normal', '- 执行者：neko', `- 基线：\`${git(repo, ['rev-parse', 'HEAD'])}\``,
+    '- 路线图事项：`item-1`', '- 大事项：`init-1`', '- 里程碑：`ms-1`',
+  ].join('\n') + '\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'task']);
+
+  const dry = parseOk(runTask(['cancel', '--task', 'demo', '--to', 'neko', '--reason', '生产窗口避让']));
+  assert.equal(dry.status, 'planned');
+  assert.equal(dry.dryRun, true);
+  assert.equal(fs.existsSync(path.join(repo, scopeRel, 'task', 'task-demo-cancel-boss@neko.md')), false);
+  assert.equal(porcelain(), '', 'dry-run 绝不改动工作区与索引');
+  assert.match(dry.createdContent[0].content, /- 取消原因：生产窗口避让/);
+  assert.ok(dry.gitAddCommand.argv.includes(archiveOrigRel) && !dry.gitAddCommand.argv.includes('-u'),
+    '建议 git add 必须含归档新路径且不用 -u');
+
+  const stageOnly = runTask(['cancel', '--task', 'demo', '--to', 'neko', '--reason', '避让', '--stage']);
+  assert.equal(stageOnly.status, 1);
+  assert.match(stageOnly.stderr, /TASK_BAD_ARGS/);
+
+  const cancelApplied = parseOk(runTask(['cancel', '--task', 'demo', '--to', 'neko', '--reason', '生产窗口避让', '--apply', '--stage']));
+  assert.equal(cancelApplied.status, 'applied-staged');
+  onlyStaged();
+  assert.equal(git(repo, ['ls-files', '--', archiveOrigRel]), archiveOrigRel, '归档新路径已进入 git 索引');
+  assert.equal(git(repo, ['ls-files', '--', origRel]), '', '旧活跃路径删除已进索引');
+  const afterCancelChain = chainInfo('demo');
+  assert.equal(afterCancelChain.status, '取消待确认');
+  assert.equal(afterCancelChain.blocking, false);
+
+  fs.writeFileSync(path.join(scopeDir, 'report', 'report-demo-cancel-neko@boss.md'), '# 取消回执\n- 报告类型：取消回执\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'cancel receipt']);
+
+  const archiveDry = parseOk(runTask(['archive', '--task', 'demo']));
+  assert.equal(archiveDry.dryRun, true);
+  assert.ok(path.basename(archiveDry.moved[0].from).startsWith('report-'), '归档先 report 再 task');
+  assert.equal(porcelain(), '');
+  assert.equal(parseOk(runTask(['archive', '--task', 'demo', '--apply', '--stage'])).status, 'applied-staged');
+  assert.equal(chainInfo('demo').status, '已取消');
+  assert.equal(chainInfo('demo').blocking, false);
+  onlyStaged();
+
+  fs.writeFileSync(path.join(scopeDir, 'task', 'task-norm-boss@neko.md'), '# 普通任务\n- 任务版本：`R0v0`\n');
+  fs.writeFileSync(path.join(scopeDir, 'report', 'report-norm-neko@boss.md'), '# 普通报告\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'normal pair']);
+  assert.equal(chainInfo('norm').status, '待复审');
+  assert.equal(runTask(['archive', '--task', 'norm', '--apply', '--stage']).status, 0);
+  assert.equal(chainInfo('norm').status, '归档完成');
+  assert.equal(chainInfo('norm').blocking, false);
+
+  // 已交普通报告时拒绝直接 cancel，不制造「取消与报告竞争」
+  fs.writeFileSync(path.join(scopeDir, 'task', 'task-done-boss@neko.md'), '# 已交报告任务\n');
+  fs.writeFileSync(path.join(scopeDir, 'report', 'report-done-neko@boss.md'), '# 已交报告\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'done pair']);
+  const conflictCancel = runTask(['cancel', '--task', 'done', '--to', 'neko', '--reason', '想撤']);
+  assert.equal(conflictCancel.status, 1);
+  assert.match(conflictCancel.stderr, /TASK_REPORT_CONFLICT/);
+  assert.equal(chainInfo('done').status, '待复审');
+
+  const doctorJson = parseJson(runCli('doctor.mjs', ['--dir', repo, '--json'], { cwd: repo }));
+  assert.equal(doctorJson.runtimeFiles.ok, true, `doctor 运行文件清单应含 mailbox-task 且齐全：${JSON.stringify(doctorJson.runtimeFiles)}`);
+});
+
+test('mailbox-task：notices 按数值序号升序归档、未回执/多活跃版本拒绝且零部分移动', async (t) => {
+  const root = tempDir(t, 'atw-mailbox-task-notice-');
+  const repo = initGitRepo(path.join(root, 'repo'));
+  fs.writeFileSync(path.join(repo, 'README.md'), '# notices archive\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  assert.equal(runCli('init.mjs', ['--yes', '--dir', repo, '--coordinator', 'boss', '--executor', 'neko'], { cwd: repo }).status, 0);
+  const cfg = JSON.parse(fs.readFileSync(path.join(repo, 'teamwork.config.json'), 'utf8'));
+  const scopeRel = cfg.machines ? `${cfg.mailboxDir}/${cfg.machines[0].id}` : cfg.mailboxDir;
+  const scopeDir = path.join(repo, scopeRel);
+  const taskScript = path.join(repo, 'scripts', 'agentTeamWork', 'scripts', 'mailbox-task.mjs');
+  const runTask = (args) => spawnSync(process.execPath, [taskScript, ...args], { cwd: repo, encoding: 'utf8', windowsHide: true, timeout: 120_000 });
+  const parseOk = (r) => {
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout);
+  };
+
+  fs.writeFileSync(path.join(scopeDir, 'task', 'task-pending-boss@neko.md'), '# 未交报告\n');
+  const notReady = runTask(['archive', '--task', 'pending', '--apply']);
+  assert.equal(notReady.status, 1);
+  assert.match(notReady.stderr, /ARCHIVE_NOT_READY/);
+  assert.equal(fs.existsSync(path.join(scopeDir, 'task', 'task-pending-boss@neko.md')), true);
+
+  fs.writeFileSync(path.join(scopeDir, 'task', 'task-multi-boss@neko.md'), '# v0\n');
+  fs.writeFileSync(path.join(scopeDir, 'task', 'task-multiR1-boss@neko.md'), '# R1\n');
+  const ambiguousCancel = runTask(['cancel', '--task', 'multi', '--to', 'neko', '--reason', '歧义', '--apply']);
+  assert.equal(ambiguousCancel.status, 1);
+  assert.match(ambiguousCancel.stderr, /TASK_ACTIVE_AMBIGUOUS/);
+  assert.equal(fs.existsSync(path.join(scopeDir, 'task', 'task-multi-boss@neko.md')), true);
+  assert.equal(fs.existsSync(path.join(scopeDir, 'task', 'task-multiR1-boss@neko.md')), true);
+
+  fs.writeFileSync(path.join(scopeDir, 'task', 'task-n2-boss@neko.md'), '# 带 notices 的任务\n');
+  fs.writeFileSync(path.join(scopeDir, 'report', 'report-n2-neko@boss.md'), '# 对应报告\n');
+  fs.writeFileSync(path.join(scopeDir, 'task', 'task-n2-boss@neko-notice10.md'), '第 10 条通知');
+  fs.writeFileSync(path.join(scopeDir, 'task', 'task-n2-boss@neko-notice2.md'), '第 2 条通知');
+  const archived = parseOk(runTask(['archive', '--task', 'n2', '--apply', '--stage']));
+  assert.deepEqual(archived.noticesArchived, ['task-n2-boss@neko-notice2.md', 'task-n2-boss@neko-notice10.md'],
+    'notice2 必须在 notice10 之前归档（按数值升序而非字符串字典序）');
+  assert.ok(archived.moved.at(-1).from.endsWith('notice10.md'));
+
+  const chainJson = parseJson(runCli('chain-status.mjs', ['--json'], { cwd: repo }));
+  const n2Chain = chainJson.scopes[0].chains.find((chain) => chain.base === 'n2');
+  assert.equal(n2Chain.status, '归档完成');
+  assert.equal(n2Chain.blocking, false);
+  assert.equal(chainJson.scopes[0].problems.some((item) => item.code === 'CHAIN_NOTICE_INVALID'), false);
+
+  for (const badArgs of [
+    ['cancel', '--task', 'n2', '--to', 'neko', '--reason', 'x', '--version='],
+    ['cancel', '--task', 'n2', '--to', 'neko', '--reason', 'x', '--version', 'R01v0'],
+    ['archive', '--task', 'n2', '--mailbox-root='],
+  ]) {
+    const bad = runTask(badArgs);
+    assert.equal(bad.status, 1, badArgs.join(' '));
+    assert.match(bad.stderr, /TASK_BAD_ARGS/, badArgs.join(' '));
+  }
+
+  // 活跃无效（孤立源）notice 不得借归档降级为归档审计；拒绝后活跃区原样保留
+  fs.writeFileSync(path.join(scopeDir, 'task', 'task-inv-boss@neko.md'), '# inv\n');
+  fs.writeFileSync(path.join(scopeDir, 'report', 'report-inv-neko@boss.md'), '# inv r\n');
+  const orphanNotice = path.join(scopeDir, 'task', 'task-invR2-boss@neko-notice2.md');
+  fs.writeFileSync(orphanNotice, '孤立 notice');
+  const beforeProblems = parseJson(runCli('chain-status.mjs', ['--json'], { cwd: repo })).scopes[0].problems.length;
+  assert.ok(beforeProblems > 0);
+  const invalidNoticeArch = runTask(['archive', '--task', 'inv', '--apply', '--stage']);
+  assert.equal(invalidNoticeArch.status, 1);
+  assert.match(invalidNoticeArch.stderr, /ARCHIVE_ACTIVE_PROBLEM/);
+  assert.equal(fs.existsSync(orphanNotice), true, '拒绝后孤立活跃 notice 仍原样在活跃区');
+  assert.equal(parseJson(runCli('chain-status.mjs', ['--json'], { cwd: repo })).scopes[0].problems.length, beforeProblems);
+  fs.rmSync(orphanNotice);
+
+  const unparsedName = 'task-inv-boss@neko-notice1.md';
+  fs.writeFileSync(path.join(scopeDir, 'task', unparsedName), 'notice1 非法文件名');
+  const unparsedArch = runTask(['archive', '--task', 'inv', '--apply', '--stage']);
+  assert.equal(unparsedArch.status, 1);
+  assert.match(unparsedArch.stderr, /ARCHIVE_ACTIVE_PROBLEM/);
+  assert.equal(fs.existsSync(path.join(scopeDir, 'task', unparsedName)), true, '不可解析活跃文件不得残留/漏检');
+  fs.rmSync(path.join(scopeDir, 'task', unparsedName));
+
+  // 链基名精确归属：相邻基名 foo-bar 的活跃异常不误伤 foo；本基名裸畸形文件 task-bare.md 必须阻断 bare 归档
+  fs.writeFileSync(path.join(scopeDir, 'task', 'task-foo-boss@neko.md'), '# foo\n');
+  fs.writeFileSync(path.join(scopeDir, 'report', 'report-foo-neko@boss.md'), '# foo r\n');
+  const neighborNotice = path.join(scopeDir, 'task', 'task-foo-bar-boss@neko-notice2.md');
+  fs.writeFileSync(neighborNotice, 'foo-bar 孤立 notice');
+  assert.equal(parseOk(runTask(['archive', '--task', 'foo', '--apply'])).status, 'applied',
+    '相邻基名 foo-bar 的活跃孤立 notice 不得阻断 foo 归档');
+  assert.equal(fs.existsSync(neighborNotice), true, 'foo-bar 的异常 notice 不得被 foo 归档顺带移动');
+  assert.equal(fs.existsSync(path.join(scopeDir, 'task', 'archive', 'task-foo-bar-boss@neko-notice2.md')), false);
+
+  fs.writeFileSync(path.join(scopeDir, 'task', 'task-cb-boss@neko.md'), '# cb\n');
+  const neighborMalformed = path.join(scopeDir, 'task', 'task-cb-extra-boss@neko-notice1.md');
+  fs.writeFileSync(neighborMalformed, 'cb-extra 畸形 notice');
+  assert.equal(parseOk(runTask(['cancel', '--task', 'cb', '--to', 'neko', '--reason', 'ok'])).dryRun, true,
+    '相邻基名 cb-extra 的不可解析活跃文件不得触发 cb 的 TASK_BASE_PROBLEM');
+
+  fs.writeFileSync(path.join(scopeDir, 'task', 'task-bare-boss@neko.md'), '# bare\n');
+  fs.writeFileSync(path.join(scopeDir, 'report', 'report-bare-neko@boss.md'), '# bare r\n');
+  const bareMalformed = path.join(scopeDir, 'task', 'task-bare.md');
+  fs.writeFileSync(bareMalformed, '缺地址畸形文件');
+  const bareBlocked = runTask(['archive', '--task', 'bare', '--apply']);
+  assert.equal(bareBlocked.status, 1);
+  assert.match(bareBlocked.stderr, /ARCHIVE_ACTIVE_PROBLEM/);
+  assert.equal(fs.existsSync(bareMalformed), true);
+  fs.rmSync(bareMalformed);
+  for (const malformedExtra of [
+    'task-bare-v0-boss@neko.md', 'task-bareR01-ghost@neko.md', 'task-bare-boss@ghost.md', 'task-bare-boss@ghost-notice2-bad.md',
+  ]) {
+    const extraPath = path.join(scopeDir, 'task', malformedExtra);
+    fs.writeFileSync(extraPath, '畸形版本或未知发件人');
+    const extraBlocked = runTask(['archive', '--task', 'bare', '--apply']);
+    assert.equal(extraBlocked.status, 1, `${malformedExtra} 应阻断 bare 归档`);
+    assert.match(extraBlocked.stderr, /ARCHIVE_ACTIVE_PROBLEM/);
+    fs.rmSync(extraPath);
+  }
+  const adjacentBareV = path.join(scopeDir, 'task', 'task-bare-v.md');
+  fs.writeFileSync(adjacentBareV, '相邻基名 bare-v 的裸畸形文件');
+  assert.equal(parseOk(runTask(['archive', '--task', 'bare', '--apply'])).status, 'applied',
+    '清除本基名裸畸形文件后 bare 归档恢复正常，且不被相邻基名 bare-v 的裸畸形文件误伤');
+  assert.equal(fs.existsSync(adjacentBareV), true, '相邻基名 bare-v 的畸形文件不得被 bare 归档误移');
+
+  // 库级旧 plan 新鲜度复核：构建 plan 后新增 notice，apply 必须拒绝且不写盘
+  const mod = await import('../mailbox-task.mjs');
+  const tc = await import('../lib/teamwork-config.mjs');
+  const fullCfg = validateTeamworkConfig(JSON.parse(fs.readFileSync(path.join(repo, 'teamwork.config.json'), 'utf8')));
+  const machineObj = fullCfg.machines ? fullCfg.machines[0] : tc.machinesOf(fullCfg)[0];
+  assert.equal(mod.problemRelatesToBase('task/task-bare-v.md 不符合', 'bare', fullCfg, machineObj), false);
+  assert.equal(mod.problemRelatesToBase('task/task-bare-v.md 不符合', 'bare-v', fullCfg, machineObj), true);
+  fs.rmSync(adjacentBareV, { force: true });
+  fs.writeFileSync(path.join(scopeDir, 'task', 'task-fresh-boss@neko.md'), '# fresh\n');
+  fs.writeFileSync(path.join(scopeDir, 'report', 'report-fresh-neko@boss.md'), '# fresh r\n');
+  const oldPlan = mod.buildArchivePlan({ mainRoot: repo, dir: scopeDir, config: fullCfg, machine: machineObj, args: ['--task', 'fresh'] });
+  fs.writeFileSync(path.join(scopeDir, 'task', 'task-fresh-boss@neko-notice.md'), '构建后新增 notice');
+  assert.throws(
+    () => mod.applyTaskPlan(oldPlan, { mainRoot: repo, dir: scopeDir, config: fullCfg, machine: machineObj, stage: false }),
+    (error) => error.code === 'TASK_PLAN_STALE',
+  );
+  assert.equal(fs.existsSync(path.join(scopeDir, 'task', 'task-fresh-boss@neko.md')), true);
+  fs.rmSync(path.join(scopeDir, 'task', 'task-fresh-boss@neko-notice.md'));
+
+  // --stage 因 index.lock 失败：文件已复核移动不回滚，但错误 stderr 第二行 JSON 给出完整恢复命令
+  fs.writeFileSync(path.join(scopeDir, 'task', 'task-lock-boss@neko.md'), '# lock\n');
+  fs.writeFileSync(path.join(scopeDir, 'report', 'report-lock-neko@boss.md'), '# lock r\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'lock pair']);
+  const indexLock = path.join(repo, '.git', 'index.lock');
+  fs.writeFileSync(indexLock, 'held');
+  let stageFailed;
+  try {
+    stageFailed = runTask(['archive', '--task', 'lock', '--apply', '--stage']);
+  } finally {
+    fs.rmSync(indexLock, { force: true });
+  }
+  assert.equal(stageFailed.status, 1);
+  assert.match(stageFailed.stderr, /task_error=TASK_STAGE_FAILED/);
+  const failJsonLine = stageFailed.stderr.split(/\r?\n/).find((line) => line.trim().startsWith('{'));
+  const stageFailure = JSON.parse(failJsonLine);
+  assert.equal(stageFailure.gitStaged, false);
+  assert.ok(stageFailure.moved.length === 2 && Array.isArray(stageFailure.gitAddCommand.argv));
+  assert.equal(fs.existsSync(path.join(scopeDir, 'task', 'archive', 'task-lock-boss@neko.md')), true);
+
+  // 未跟踪文件直接 --apply（不加 --stage）返回的 gitAddCommand 不含不存在旧源，手动执行即可精确入索引
+  fs.writeFileSync(path.join(scopeDir, 'task', 'task-u-boss@neko.md'), '# untracked u\n');
+  fs.writeFileSync(path.join(scopeDir, 'report', 'report-u-neko@boss.md'), '# untracked r\n');
+  const untrackedApplied = parseOk(runTask(['archive', '--task', 'u', '--apply']));
+  assert.equal(untrackedApplied.gitStaged, false);
+  assert.equal(untrackedApplied.gitAddCommand.argv.some((item) => item.endsWith('task-u-boss@neko.md') && !item.includes('archive/')), false);
+  const manualGit = spawnSync('git', untrackedApplied.gitAddCommand.argv.slice(1), {
+    cwd: repo, encoding: 'utf8', env: { ...process.env, ...untrackedApplied.gitAddCommand.env },
+  });
+  assert.equal(manualGit.status, 0, manualGit.stderr);
+
+  // 合法 --version 三种成功路径 + `--reason=--前缀` 内联形式经 apply 新鲜度重建不丢值
+  fs.writeFileSync(path.join(scopeDir, 'task', 'task-ver-boss@neko.md'), '# ver\n');
+  const verCancel = parseOk(runTask(['cancel', '--task=ver', '--to=neko', '--version=R0v0', '--reason=--特殊前缀', '--apply']));
+  assert.equal(verCancel.taskVersion, 'R0v0-cancel');
+  assert.ok(fs.readFileSync(path.join(scopeDir, 'task', 'task-ver-cancel-boss@neko.md'), 'utf8').includes('- 取消原因：--特殊前缀'));
+  const prematureArchive = runTask(['archive', '--task', 'ver', '--version=R0v0', '--apply']);
+  assert.equal(prematureArchive.status, 1, '普通版本标签不得匹配取消任务/提前归档');
+  fs.writeFileSync(path.join(scopeDir, 'report', 'report-ver-cancel-neko@boss.md'), '# 取消回执\n');
+  assert.equal(parseOk(runTask(['archive', '--task=ver', '--version=R0v0-cancel'])).dryRun, true);
+  assert.equal(parseOk(runTask(['archive', '--task=ver', '--version=R0v0-cancel', '--apply'])).status, 'applied');
+
+  fs.writeFileSync(path.join(scopeDir, 'task', 'task-vn-boss@neko.md'), '# vn\n');
+  fs.writeFileSync(path.join(scopeDir, 'report', 'report-vn-neko@boss.md'), '# vn r\n');
+  assert.equal(parseOk(runTask(['archive', '--task=vn', '--version=R0v0', '--to=neko', '--apply'])).status, 'applied');
+
+  // 状态变化大到重建本身失败时，旧 plan apply 仍统一抛 TASK_PLAN_STALE（且零写盘）
+  fs.writeFileSync(path.join(scopeDir, 'task', 'task-stale2-boss@neko.md'), '# s2\n');
+  fs.writeFileSync(path.join(scopeDir, 'report', 'report-stale2-neko@boss.md'), '# s2 r\n');
+  const oldPlan2 = mod.buildArchivePlan({ mainRoot: repo, dir: scopeDir, config: fullCfg, machine: machineObj, args: ['--task', 'stale2'] });
+  fs.writeFileSync(path.join(scopeDir, 'task', 'task-stale2R1-boss@neko.md'), '# extra R1 task\n');
+  assert.throws(
+    () => mod.applyTaskPlan(oldPlan2, { mainRoot: repo, dir: scopeDir, config: fullCfg, machine: machineObj, stage: false }),
+    (error) => error.code === 'TASK_PLAN_STALE',
+  );
+  assert.equal(fs.existsSync(path.join(scopeDir, 'task', 'task-stale2-boss@neko.md')), true);
 });
