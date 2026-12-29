@@ -202,6 +202,26 @@
   「见新鲜标记 / 锁文件 / 状态文件迹象短轮询」已由标记 `state` 决策取代）。`ensure` 输出带 `spawned`
   字段：未拉起候选时为 false；拉起后若落锁者不是自己拉起的进程，如实报 `already_running`
   （`spawned: true`）。锁仲裁保证不会永久双持；锁文件半写按瞬态重试，稳定损坏才 `WATCH_LOCK_CORRUPT`。
+- **本机成员 watcher 异常的会话级兜底闭环（主脑负责）**：
+  ① 先跑 `doctor --json`，结合 `mailbox-watch status` / `pending` 按 `mode + agent` 过滤，区分
+  `worker-only` / `wait-only` / `stopped` / `blocked`；无 blocker 的 worker 缺失可先 `ensure`。
+  自动模式下缺 alive `wait` 才触发会话恢复；人工 `pending` 轮询模式不挂 `wait`，`worker-only` 属预期，
+  仅 worker 缺失/不运行或 pending 无人消费时触发。需要恢复时优先定位该成员的原 Agent 会话。
+  ② 仅在用户单独明确授权桌面 GUI 自动化后（不包含在任何「全部默认」或初始化总授权中），主脑可使用
+  Computer Use 或同等「能看屏 + 模拟键鼠」能力定位该成员已有会话，按模式提醒：
+  自动模式执行 `ensure` → 读取 `pending` 整批并保存计划/TODO 后 `ack` → 以实际已 ack 批次的
+  `sequence` 重挂当前会话受跟踪 `wait`；人工模式执行 `ensure` → `pending` → 保存计划 → `ack`
+  → 继续手动 `pending` 轮询，不挂 `wait`。随后核对 `currentAssignments` 与工作树现状再继续原任务。
+  优先恢复原会话，不开重复窗口；主脑不得代成员 ack，也不得借「继续」扩任务、改 R/v、重置、强制换基、
+  重做已完成报告或推送。
+  ③ 配置/身份/锁/状态损坏（尤其 `WATCH_LOCK_CORRUPT` / `WATCH_STATE_CORRUPT`）或原因不明时停止自动
+  恢复、保留现场并上报，不反复 `ensure` 或注入消息。GUI 每步核对成员花名、工作树与输入框焦点，仅向已确认的
+  目标 Agent 对话输入区输入；不得向非目标成员会话的 shell/编辑器、不明窗口或终端 shell 提示符输入。
+  无能力、未授权、找不到原会话、约 2 分钟或连续 3 次动作无进展时，退为
+  一成员一张恢复卡或请用户介入。
+  ④ 发送提醒不等于恢复完成。主脑必须重跑 `doctor --json` / `status` 复核：自动模式以该成员
+  `workerRunning && waitObserved`（`armed`）闭合；人工 `pending` 轮询模式核对 `workerRunning` 与人工
+  轮询已恢复。仍异常就报告具体状态与错误，不得以消息已发送、窗口仍开着或 worker 存在冒充闭环。
 - 交接标记自 v0.3.0 起写 **v2 格式**（tmp + rename 原子替换）：`{v:2, state:'handing-over', at, pid,
   reason:null, failedAt:null}`；v0.2.x 写者只有 `{pid, at}`（无 `v` / `state`），新读者归一化为「旧格式」
   （忽略其 `state` / `reason` / `failedAt`，只保留 `pid`）。写失败 best-effort、不阻断换代；v0.3.1 起写失败

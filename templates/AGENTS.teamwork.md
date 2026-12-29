@@ -31,7 +31,7 @@
 
 ## 监控布防
 
-- **监控布防（闭环）= 常驻 worker（`ensure`）+ 当前会话受跟踪后台任务 `wait`（唤醒通道），两者缺一不可；
+- **自动模式（默认）监控布防（闭环）= 常驻 worker（`ensure`）+ 当前会话受跟踪后台任务 `wait`（唤醒通道），两者缺一不可；
   仅执行 `ensure` 不算布防完成。** `wait` 必须由当前会话的后台任务工具启动（任务列表中可见），
   游离 node 进程不会唤醒会话。
   主脑与各执行者在首次启动和会话恢复时执行
@@ -39,7 +39,8 @@
   watcher 正常事件退出前自动创建继任者，并将通知写入持久 outbox。Agent 将
   `mailbox-watch.mjs wait --after-sequence <已处理序号>` 作为受跟踪后台任务；新通知使 wait
   输出并退出。收到通知后先 ensure，接住整批并保存计划/TODO，再 ack，随后以本次序号重新 wait。
-- **结束回合 / 交报告前必检**：在本轮回复结束前，确认会话任务列表里有一条正在运行的
+  人工 `pending` 轮询模式不挂 `wait`，按 pending → 保存计划 → ack 闭环，`worker-only` 属预期。
+- **自动模式结束回合 / 交报告前必检**：在本轮回复结束前，确认会话任务列表里有一条正在运行的
   `mailbox-watch.mjs wait --after-sequence <最新已处理序号>`；刚处理完通知时必须先用本次已 ack 的
   最大 `sequence` 重挂新的 `wait`，不要用旧序号重挂。交完报告而会话内没有 `wait` 在等时，后续任务
   通知只会写进 outbox、不会唤醒会话——而 worker 进程仍然健康，外部健康检查全绿，极易误判为「布防正常」。
@@ -48,11 +49,24 @@
 - `wait` 必须是**当前会话的受跟踪后台任务**（游离 node 进程不会唤醒会话）；`wait` 以非零退出并把
   `watch_error=...` 写到 stderr、收到 stop 时以 exit 0 返回 `{"status":"stopped"}`——那都不是通知，
   先看退出码与 stdout 是否为通知格式。
-- 统一用**主仓绝对路径**脚本，并显式传 `--mode` 与
+- 本节相对命令仅在主仓根执行；跨树统一用**主仓绝对路径**脚本，并显式传 `--mode` 与
   `--state-dir <主仓>/<config.stateDir>/mailbox-watch`（默认 `<主仓>/scripts/.run/mailbox-watch`）；
   **执行者**再传 `--agent <花名>`，**主脑不得传 `--agent`**（主脑身份只能由主树/身份文件解析）。
   `--state-dir` 默认值就是 `<主仓>/<config.stateDir>/mailbox-watch`，省略与显式传默认值等价；显式 `--mode` 须与角色模式一致（否则 `WATCH_BAD_ARGS`）；执行者显式 `--agent` 会优先于树内身份文件被解析，本树布防须填本人花名（或省略 `--agent` 让本树身份文件解析），避免误监控他人信箱。
   同身份多实例按 `stop` → 核实无残留进程 → `ensure` → `pending`/`ack` → `wait` 收敛。
+- **本机成员 watcher 异常兜底闭环（主脑负责）**：先用 `doctor --json` 与 `status`/`pending`
+  按 `mode + agent` 诊断；自动模式缺 alive `wait` 才触发会话恢复，人工模式不挂 `wait`，仅 worker
+  缺失/不运行或 pending 无人消费时触发。无 blocker 的 worker 缺失先 `ensure`；仅在用户单独明确授权
+  桌面 GUI 自动化后（「全部默认」与初始化总授权均不包含），可用 Computer Use 或同等看屏+键鼠能力
+  定位该成员已有会话，按模式提醒：自动模式 `ensure` → 读取 pending 整批并保存计划后 `ack`
+  → 以实际已 ack 批次序号重挂当前会话受跟踪 `wait`；人工模式 `ensure` → pending → 保存计划 → ack
+  → 继续手动 pending 轮询，不挂 `wait`。随后核对 `currentAssignments` 与工作树现状再继续原任务。
+  不得代成员 ack、
+  开重复窗口或借恢复扩任务。配置/身份/锁/状态损坏或原因不明时停止自动恢复、保留现场并上报，
+  不反复 `ensure` 或注入消息；GUI 每步核对花名、工作树与焦点，仅输入目标 Agent 对话区，禁止非目标
+  shell/编辑器、不明窗口或终端 shell 提示符。无能力、未授权、定位失败、约 2 分钟或连续 3 次动作无进展
+  则退为一成员一张恢复卡或请用户介入。最后主脑必须重跑 `doctor --json`/`status`：自动模式以该成员
+  `armed` 闭合，人工轮询模式核对 `workerRunning` 与人工 pending；提醒已发送或 worker 存在均不等于恢复完成。
 - 定点 ack 幂等：`already_acknowledged` 表示已确认；`superseded` 表示旧批次被取代且未确认后继，
   读取 `supersededBy` 对应批次后仍须显式 ack。只有未知/伪造 id 才报 `WATCH_ACK_MISMATCH`，不得盲目循环 ack。
   `task_archived`/`report_archived` 是终态通知：无新任务时只需 ack + 重新 wait。

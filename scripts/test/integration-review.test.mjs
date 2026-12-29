@@ -22,6 +22,23 @@ function tempDir(t, prefix) {
   return root;
 }
 
+function assertConciseAgentsSection(text) {
+  const startMarker = '<!-- agentTeamWork:START -->';
+  const endMarker = '<!-- agentTeamWork:END -->';
+  const start = text.indexOf(startMarker);
+  const end = text.indexOf(endMarker, start);
+  assert.ok(start >= 0 && end > start, 'AGENTS 受管段标记不完整');
+  const managed = text.slice(start, end + endMarker.length);
+  const lines = managed.split(/\r?\n/).length;
+  const bytes = Buffer.byteLength(managed, 'utf8');
+  assert.ok(lines <= 50, `AGENTS 受管段应保持简洁：${lines} 行`);
+  assert.ok(bytes <= 4500, `AGENTS 受管段应保持简洁：${bytes} 字节`);
+  for (const heading of ['### 角色与信箱', '### 监控布防', '### 任务与交付', '### 工作树、路线与门禁']) {
+    assert.ok(managed.includes(heading), `AGENTS 缺少清晰分节：${heading}`);
+  }
+  return managed;
+}
+
 function runCli(script, args, options = {}) {
   return spawnSync(process.execPath, [path.join(scriptsDir, script), ...args], {
     cwd: options.cwd ?? repoRoot,
@@ -555,7 +572,7 @@ test('init AGENTS：路径统一正斜杠，flat 模式不生成 --machine 假�
   const fedRepo = initGitRepo(path.join(root, 'fed'));
   git(fedRepo, ['commit', '--allow-empty', '-q', '-m', 'init']);
   const fed = runCli('init.mjs', [
-    '--yes', '--dir', fedRepo, '--coordinator', 'boss', '--executor', 'neko', '--machine', 'alpha',
+    '--yes', '--dir', fedRepo, '--coordinator', 'boss', '--executor', 'neko', '--machine', 'alpha', '--host', 'h',
   ], { cwd: fedRepo });
   assert.equal(fed.status, 0, fed.stdout + fed.stderr);
   const fedAgents = fs.readFileSync(path.join(fedRepo, 'AGENTS.md'), 'utf8');
@@ -563,9 +580,23 @@ test('init AGENTS：路径统一正斜杠，flat 模式不生成 --machine 假�
   assert.match(fedAgents, /--machine alpha/);
   assert.match(fedAgents, /`agentTeamWork\/alpha\/\{task,report\}\//);
   // F2 防呆：init 生成的段落必须带闭环定义与「交报告前必检」，不能只改 templates/
-  assert.match(fedAgents, /监控布防（闭环）= 常驻 worker/);
-  assert.match(fedAgents, /仅执行 `ensure` 不算布防完成/);
-  assert.match(fedAgents, /结束回合 \/ 交报告前必检/);
+  assert.match(fedAgents, /自动模式（默认）闭环 = 常驻 worker（ensure）\+ 当前会话受跟踪 wait/);
+  assert.match(fedAgents, /人工 pending 模式不挂 wait/);
+  assert.match(fedAgents, /回合结束\/交报告前/);
+  const managedFedAgents = assertConciseAgentsSection(fedAgents);
+  assert.ok(managedFedAgents.includes('按机器域分目录'));
+  assert.ok(managedFedAgents.includes('supersededBy'));
+
+  const fedConfigPath = path.join(fedRepo, 'teamwork.config.json');
+  const fedConfig = JSON.parse(fs.readFileSync(fedConfigPath, 'utf8'));
+  fedConfig.roadmap = { file: 'roadmap.md', milestonesDir: 'milestones' };
+  writeJson(fedConfigPath, fedConfig);
+  const fedRoadmap = runCli('init.mjs', [
+    '--yes', '--dir', fedRepo, '--coordinator', 'boss', '--machine', 'alpha', '--host', 'h',
+  ], { cwd: fedRepo });
+  assert.equal(fedRoadmap.status, 0, fedRoadmap.stdout + fedRoadmap.stderr);
+  const managedFedRoadmap = assertConciseAgentsSection(fs.readFileSync(path.join(fedRepo, 'AGENTS.md'), 'utf8'));
+  assert.match(managedFedRoadmap, /活路线图 `design\/roadmap\.md`/);
 
   const flatRepo = initGitRepo(path.join(root, 'flat'));
   writeJson(path.join(flatRepo, 'teamwork.config.json'), {
@@ -581,6 +612,7 @@ test('init AGENTS：路径统一正斜杠，flat 模式不生成 --machine 假�
   const flatAgents = fs.readFileSync(path.join(flatRepo, 'AGENTS.md'), 'utf8');
   assert.equal(flatAgents.includes('\\'), false, flatAgents);
   assert.equal(flatAgents.includes('--machine'), false, flatAgents);
+  assert.match(flatAgents, /单机 flat 布局/);
   assert.match(flatAgents, /单机 flat/);
 });
 
@@ -700,7 +732,7 @@ test('配置守卫：transport 嵌套未知字段与 stateDir/mailboxDir=. 被�
   assert.doesNotThrow(() => validateTeamworkConfig(example));
 });
 
-test('文档与模板：task-template 报告路径含机器域并说明 flat 省略；README 快速开始续行可执行', () => {
+test('文档与模板：任务模板、AGENTS 与 watcher 恢复契约自洽', () => {
   const template = fs.readFileSync(path.join(repoRoot, 'templates', 'task-template.md'), 'utf8');
   assert.match(template, /<mailboxDir>\/<machineId>\/report\/report-/);
   assert.match(template, /flat[\s\S]*省略/);
@@ -712,6 +744,27 @@ test('文档与模板：task-template 报告路径含机器域并说明 flat 省
   assert.match(agentsTemplate, /监控布防（闭环）= 常驻 worker/);
   assert.match(agentsTemplate, /仅执行 `ensure` 不算布防完成/);
   assert.match(agentsTemplate, /结束回合 \/ 交报告前必检/);
+  assert.match(agentsTemplate, /本机成员 watcher 异常兜底闭环/);
+  assert.match(agentsTemplate, /Computer Use/);
+  assert.match(agentsTemplate, /自动模式以该成员\s+`armed` 闭合/);
+  for (const required of [
+    '人工 `pending` 轮询模式不挂 `wait`', '单独明确授权', '目标 Agent 对话',
+    '保留现场并上报', '不反复 `ensure`', '一成员一张恢复卡', '继续手动 pending 轮询，不挂 `wait`',
+  ]) {
+    assert.ok(agentsTemplate.includes(required), `AGENTS 模板缺少恢复边界：${required}`);
+  }
+
+  const protocol = fs.readFileSync(path.join(repoRoot, 'docs', 'protocol.md'), 'utf8');
+  assert.match(protocol, /本机成员 watcher 异常的会话级兜底闭环/);
+  assert.match(protocol, /Computer Use/);
+  assert.match(protocol, /发送提醒不等于恢复完成/);
+  assert.match(protocol, /WATCH_LOCK_CORRUPT[\s\S]*WATCH_STATE_CORRUPT/);
+  for (const required of [
+    '自动模式下缺 alive `wait` 才触发', '人工 `pending` 轮询模式不挂 `wait`',
+    '单独明确授权桌面 GUI 自动化', '目标 Agent 对话输入区', '终端 shell 提示符', '继续手动 `pending` 轮询，不挂 `wait`',
+  ]) {
+    assert.ok(protocol.includes(required), `协议缺少恢复边界：${required}`);
+  }
 
   const readme = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
   const verificationStart = readme.indexOf('<a id="verification"></a>');
@@ -724,23 +777,6 @@ test('文档与模板：task-template 报告路径含机器域并说明 flat 省
     if (!line.trim().startsWith('node ')) continue;
     assert.ok((line.match(/#/g) ?? []).length <= 1, `重复注释：${line}`);
   }
-  const start = readme.indexOf('# 或非交互一把梭');
-  assert.notEqual(start, -1);
-  const blockStart = readme.lastIndexOf('```bash', start);
-  const blockEnd = readme.indexOf('```', start);
-  const block = readme.slice(blockStart, blockEnd);
-  assert.equal(/\\\s+#/.test(block), false, block);
-  const command = block.slice(block.indexOf('# 或非交互一把梭'));
-  const lines = command.split(/\r?\n/).filter((line) => line.trim() !== '');
-  assert.ok(lines.some((line) => line.trim() === '# 或非交互一把梭'));
-  for (const line of lines) {
-    if (line.trim().startsWith('#')) continue;
-    if (line.trim().startsWith('node ')) {
-      assert.ok(line.endsWith('\\'));
-      continue;
-    }
-    assert.match(line, /^\s+--[a-z-]+(?:\s|<)[^#]*$/, line);
-  }
 });
 
 test('init：默认 roadmap designDir=design 落在仓内 design/，驾驶舱与手册随 init 入仓可执行', (t) => {
@@ -751,7 +787,7 @@ test('init：默认 roadmap designDir=design 落在仓内 design/，驾驶舱与
   git(repo, ['commit', '-q', '-m', 'init']);
 
   const first = runCli('init.mjs', [
-    '--yes', '--dir', repo, '--coordinator', 'boss', '--executor', 'neko',
+    '--yes', '--dir', repo, '--coordinator', 'boss', '--executor', 'neko', '--host', 'h',
   ], { cwd: repo });
   assert.equal(first.status, 0, first.stdout + first.stderr);
   const fwRoot = path.join(repo, 'scripts', 'agentTeamWork');
@@ -762,6 +798,19 @@ test('init：默认 roadmap designDir=design 落在仓内 design/，驾驶舱与
     assert.equal(fs.existsSync(path.join(fwRoot, rel)), true, `缺少复制文件：${rel}`);
   }
   assert.equal(fs.existsSync(path.join(repo, 'cockpit.cmd')), false, '不占用仓根启动器文件名');
+  const generatedAgents = fs.readFileSync(path.join(repo, 'AGENTS.md'), 'utf8');
+  const managedAgents = assertConciseAgentsSection(generatedAgents);
+  assert.match(managedAgents, /成员 watcher 异常（主脑兜底）/);
+  for (const required of [
+    'Computer Use', '自动模式（默认）', '人工 pending 模式不挂 wait',
+    'already_acknowledged', 'supersededBy', 'WATCH_ACK_MISMATCH',
+    '单独明确授权', '全部默认', '保留现场并上报', '不反复 ensure/注入',
+    '目标 Agent 对话区', '非目标 shell/编辑器', '一成员一张恢复卡',
+    '人工 ensure → pending/ack → 继续手动 pending（不挂 wait）',
+  ]) {
+    assert.ok(managedAgents.includes(required), `AGENTS 受管段缺少关键规则：${required}`);
+  }
+  assert.match(managedAgents, /自动模式 armed 才闭合/);
 
   const copiedCockpitStatus = spawnSync(process.execPath, [
     path.join(fwRoot, 'scripts', 'cockpit.mjs'), '--status',
@@ -777,7 +826,7 @@ test('init：默认 roadmap designDir=design 落在仓内 design/，驾驶舱与
   fs.mkdirSync(path.join(repo, 'design'), { recursive: true });
   fs.writeFileSync(path.join(repo, 'design', 'user-draft.txt'), 'user private draft\n', 'utf8');
   const second = spawnSync(process.execPath, [
-    path.join(fwRoot, 'scripts', 'init.mjs'), '--yes', '--dir', repo, '--coordinator', 'boss',
+    path.join(fwRoot, 'scripts', 'init.mjs'), '--yes', '--dir', repo, '--coordinator', 'boss', '--host', 'h',
   ], { cwd: repo, encoding: 'utf8', windowsHide: true, timeout: 60_000 });
   assert.equal(second.status, 0, second.stdout + second.stderr);
   const summary = JSON.parse(second.stdout);
@@ -811,7 +860,8 @@ test('init：默认 roadmap designDir=design 落在仓内 design/，驾驶舱与
   const roadmapText = fs.readFileSync(path.join(repo, 'design', 'roadmap.md'), 'utf8');
   assert.match(roadmapText, /随项目 Git 管理同步/);
   assert.doesNotMatch(roadmapText, /项目外设计文件夹/);
-  assert.match(fs.readFileSync(path.join(repo, 'AGENTS.md'), 'utf8'), /活路线图 `design\/roadmap\.md`/);
+  const roadmapAgents = assertConciseAgentsSection(fs.readFileSync(path.join(repo, 'AGENTS.md'), 'utf8'));
+  assert.match(roadmapAgents, /活路线图 `design\/roadmap\.md`/);
 });
 
 test('文档与配置：短 Runbook 契约与 README/CI 自洽（inspect/plan/apply/doctor）', (t) => {
@@ -830,10 +880,22 @@ test('文档与配置：短 Runbook 契约与 README/CI 自洽（inspect/plan/ap
   assert.match(readme, /```text\r?\n引入这个协作框架 https:\/\/github\.com\/Zehee\/agentTeamWork，你是主脑，按它的文档完成初始化配置。\r?\n```/);
   assert.doesNotMatch(readme, /<本仓库地址>|<框架地址>/);
   const aiEntryStart = readme.indexOf('> **🤖');
-  const aiEntryEnd = readme.indexOf('\n---', aiEntryStart);
-  assert.ok(aiEntryStart >= 0 && aiEntryEnd > aiEntryStart, '未找到顶部 AI 入口');
-  const aiEntry = readme.slice(aiEntryStart, aiEntryEnd);
+  const quickStartStart = readme.indexOf('<a id="quick-start"></a>');
+  const whyStart = readme.indexOf('<a id="why"></a>');
+  const mechanismsStart = readme.indexOf('<a id="mechanisms"></a>');
+  const federationStart = readme.indexOf('<a id="federation"></a>');
+  assert.ok(aiEntryStart >= 0 && aiEntryStart < quickStartStart && quickStartStart < whyStart,
+    'README 应按 AI 入口 → 快速开始 → 项目介绍排序');
+  assert.ok(whyStart < mechanismsStart && mechanismsStart < federationStart, 'README 核心机制位置异常');
+  const aiEntry = readme.slice(aiEntryStart, quickStartStart);
   assert.doesNotMatch(aiEntry, /引入这个协作框架|给用户的极简用法|--inspect/);
+  const quickStart = readme.slice(quickStartStart, whyStart);
+  assert.equal((readme.match(/## 🚀 快速开始/g) ?? []).length, 1);
+  assert.doesNotMatch(quickStart, /方式 B|前置条件|--inspect|--plan|旧 CLI|真实终端|```bash/);
+  const mechanisms = readme.slice(mechanismsStart, federationStart);
+  for (const required of ['--inspect', '--plan --answers', '--yes --answers', 'commitPaths', 'commitCommands', 'doctor --json']) {
+    assert.ok(mechanisms.includes(required), `核心机制缺少初始化原理：${required}`);
+  }
   assert.doesNotMatch(readme, /默认项目外平级|设计文档默认落项目外|默认 \.\.\/design/);
   for (const required of [
     '--inspect', '--plan --answers', '--yes --answers', 'doctor.mjs', 'worker-only', '未完全布防', '旧 CLI',
@@ -844,9 +906,6 @@ test('文档与配置：短 Runbook 契约与 README/CI 自洽（inspect/plan/ap
   }
   assert.equal(readme.includes('含全部脚本'), false, 'README 不应再声称复制含全部脚本');
   assert.equal(readme.includes('未列出成员保留'), false, '旧 CLI --force 说明必须区分 remote/subagent 与本机固定 executor');
-  assert.equal(readme.includes('node <框架路径>'), false, 'README 的框架路径命令必须用双引号包裹');
-  assert.ok(readme.includes('node "<框架路径>/scripts/init.mjs" --yes'), '旧 CLI 非交互命令路径须双引号包裹');
-  assert.ok(readme.includes('node "<框架路径>/scripts/init.mjs"'), '交互式旧 CLI 命令路径须双引号包裹');
 
   const runbook = fs.readFileSync(path.join(repoRoot, 'docs', 'agent-onboarding.md'), 'utf8').replace(/\r\n/g, '\n');
   const runbookLines = runbook.split('\n').length - (runbook.endsWith('\n') ? 1 : 0);
@@ -1574,7 +1633,7 @@ test('init --inspect：fresh/existing/自定义机器段/损坏配置结构化�
   assert.equal(freshJson.local.machineId, sanitizeMachineId(HERE));
   assert.equal(freshJson.local.registered, false);
   assert.equal(freshJson.installedFramework.exists, false);
-  assert.equal(freshJson.sourceFramework.version, '0.4.0');
+  assert.equal(freshJson.sourceFramework.version, '0.4.1');
   assert.ok(freshJson.sourceFramework.commit === null || /^[0-9a-f]{40}$/.test(freshJson.sourceFramework.commit));
   assert.deepEqual(snapshotTree(fresh), freshBefore, 'inspect 不得写盘或改 git index');
 

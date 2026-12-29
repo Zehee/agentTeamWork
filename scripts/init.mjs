@@ -60,7 +60,7 @@ import {
 import { resolveRoadmapPaths } from './lib/roadmap.mjs';
 
 export const FRAMEWORK_NAME = 'agentTeamWork';
-export const FRAMEWORK_VERSION = '0.4.0';
+export const FRAMEWORK_VERSION = '0.4.1';
 
 const scriptsSrc = path.dirname(fileURLToPath(import.meta.url));
 const frameworkRoot = path.resolve(scriptsSrc, '..');
@@ -687,57 +687,52 @@ function agentsSection(answers, scriptRel, scopeRel, machineId, roadmap) {
   return `${AGENTS_START}
 ## 多 Agent 协作闭环（agentTeamWork v${FRAMEWORK_VERSION} · ${modeLabel}）
 
-> 本段由 init.mjs 生成/更新，手工改动会在重跑 init 时被覆盖；协议全文见
-> ${docsRel}/protocol.md。名册事实源 = teamwork.config.json。
+> 本段由 init.mjs 更新；协议：${docsRel}/protocol.md。
+> 名册事实源 = teamwork.config.json，花名全局唯一。
 
-- **${answers.coordinator} 是本机主脑**：本机全局决策、派单、集成与最终验收唯一角色，
-  只能在 ${answers.host} 上行动（机器域绑定，框架强制）。执行者不得扩面、跳验收
-  或以自述代替证据。
-- **文件信箱承载任务/报告与协调通知**：主仓 \`${scopePosix}/{task,report}/\`（含 archive/），
-  按机器域分目录——本域调度只管本机 agent；各机信箱仍随 Git 同步，全局可读进度。
-  只有主脑写 task/；执行者读主仓 task/ 中 @自己 的任务，报告写主仓 report/。
-  命名 \`task|report-<taskname>[R<n>][-v<n>][-cancel]-<发送方>@<接收方>.md\`。
-  R 为返工轮，v 为当前轮修订；更新生成完整新 v 并归档旧版，撤回追加 -cancel。
-  报告记录实际任务版本。执行树同路径副本不作领取依据。task_appended 指追加新任务链，不是同链补话。
-  同链非合同协调由原任务完整主名追加 -notice/-noticeN（N≥2），仅主脑在 task/ 发给执行者；
-  不得修改、复用或据此放宽验收，冲突以最高 R/v 任务书为准。链终态后 notice 失效；收尾先归档
-  task/report，再按序号升序归档 notices。
-- **监控布防（闭环）= 常驻 worker（\`ensure\`）+ 当前会话受跟踪后台任务 \`wait\`（唤醒通道），两者缺一不可；
-  仅执行 \`ensure\` 不算布防完成。** \`wait\` 必须由当前会话的后台任务工具启动（任务列表中可见），
-  游离 node 进程不会唤醒会话。
-  主脑与执行者首次启动和会话恢复时执行 \`${run('mailbox-watch.mjs')} ensure\`，同身份仅一份且幂等；
-  正常事件退出前自动创建继任者并写通知 outbox。
-  Agent 将 \`${run('mailbox-watch.mjs')} wait --after-sequence <已处理序号>\` 作为受跟踪后台任务；
-  新通知使 wait 输出并退出。收到通知后先 ensure，接住整批并保存计划/TODO，再执行
-  \`${run('mailbox-watch.mjs')} ack --notification <id>\`，随后以本次序号重新 wait。
-  已确认返回 already_acknowledged；旧批次被取代返回 superseded/supersededBy 且不确认后继，
-  读取后继后仍须显式 ack；只有未知/伪造 id 才报 WATCH_ACK_MISMATCH。
-- **结束回合 / 交报告前必检**：在本轮回复结束前，确认会话任务列表里有一条正在运行的
-  \`${run('mailbox-watch.mjs')} wait --after-sequence <最新已处理序号>\`；刚处理完通知时先用本次已 ack 的
-  最大序号重挂新的 wait，不要用旧序号重挂。交完报告而会话内没有 wait 在等时，后续通知只会写进 outbox、
-  不会唤醒会话——而 worker 进程仍然健康，外部健康检查全绿，极易误判为「布防正常」。
-- **各机入场**：每个工作树根执行 \`${run('identity.mjs')} init --agent <花名>\`。
-- **任务书必录**：标题、任务版本（R/v）与修订字段（替代版本、修订原因、执行影响；取消时取消原因）、
-  路线坐标、执行者、工作树、基线 SHA、任务分支、先读与事实边界、目标、写入边界、实现约束、验收、
-  交付与自审（模板 scripts/agentTeamWork/templates/）。
-- **报告必录**：实际执行的任务版本（R/v）与执行批次、相同坐标、基线/HEAD SHA、实际改动（含越界披露）、
-  真实命令与结果逐项对照、未验证项/阻塞、自审。报告在 EV/工作目录审校定稿后一次 os.replace 进 report/，
-  临时文件不得放在信箱目录，落盘后禁止覆盖润色。多任务先接收调度：同基线且兼容可组成执行批次，其余进入 TODO；
-  取消优先，停止新操作、保留现场并交取消回执。
-- **路线治理（可选）**：模型与约定见 \`${docsRel}/roadmap.md\`，工具契约见
-  \`${docsRel}/roadmap-design.md\`。${roadmapState}
-  启用后任务坐标引用活路线图有效事项，open_questions 非空不得拆任务；验收全绿后
-  同批归档任务/报告并撤出活路线图，链归档不等于事项完成。门禁与查询：
-  \`${run('gate-lock.mjs')} run -- ${run('check-roadmap.mjs')}\` 机检，
-  \`${run('roadmap-status.mjs')}\` 只读查询事项态。
-- **工作树**：固定执行树一人一树，空闲 detached，任务建 \`feat/<task>-<agent>\`；
-  主树仅主脑写入；换基只走 \`${run('worktree-sync.mjs')} sync <花名> --to <SHA>\`，
-  顺序为上一链归档 → worktree-sync → 发布下一任务书。禁止裸 pull 和任务中换基；
-  删树前四核（报告归档/git cherry 零未合入/脏树无独有/链接不串树）。
-- **门禁互斥**：门禁与针对性测试经 \`${run('gate-lock.mjs')} run -- <命令>\`，
-  同机跨树一把锁，禁止并发重负载。生产数据长写窗口使用项目自身数据锁与窗口标志，不长占 gate-lock；
-  测试包装须等待数据窗口结束，不能只看门禁锁空闲。
-- **状态查询**：\`${run('chain-status.mjs')}\`${statusHint}。
+### 角色与信箱
+- **${answers.coordinator} 是本机主脑**：只能在 ${answers.host} 上行动，负责派单、集成与最终验收；
+  执行者不得扩面、跳验收或以自述代替证据。
+- **文件信箱**：主仓 \`${scopePosix}/{task,report}/\`，${machineId ? '按机器域分目录' : '单机 flat 布局'}；
+  只有主脑写 task/，执行者读主仓 task/ 并在主仓 report/ 交报告，执行树副本不作领取依据。
+- **版本与通知**：\`task|report-<taskname>[R<n>][-v<n>][-cancel]-<发送方>@<接收方>.md\`；更新生成新 v，
+  撤回追加 -cancel，报告记录实际版本。notice 仅主脑发执行者，不改复用/放宽验收，以最高 R/v 为准；
+  终态先归档 task/report 再按序 notices。
+
+### 监控布防
+- **自动模式（默认）闭环 = 常驻 worker（ensure）+ 当前会话受跟踪 wait。** 启动/恢复先执行
+  \`${run('mailbox-watch.mjs')} ensure\`；游离进程不能唤醒会话。通知：ensure → 接住整批/保存计划
+  → ack → 按已 ack 序号重挂 wait；回合结束/交报告前查 alive wait。人工 pending 模式不挂 wait，
+  按 pending → 保存计划 → ack 闭环，worker-only 属预期。
+- **ack 幂等**：already_acknowledged 已确认；superseded 须读取 supersededBy 并显式 ack 新 id；
+  仅未知/伪造 id 报 WATCH_ACK_MISMATCH，不得盲目循环 ack。
+- **身份与命令**：执行树根用 \`${run('identity.mjs')} init --agent <花名>\` 声明身份；相对命令仅在主仓根执行，
+  跨树用主仓绝对路径，状态目录为 \`<主仓>/<config.stateDir>/mailbox-watch\`；执行者 --agent 优先，主脑不得传。
+- **成员 watcher 异常（主脑兜底）**：先 doctor/status/pending 诊断；自动缺 wait、任一模式 worker 缺失/
+  pending 无人接才触发，人工缺 wait 正常。无 blocker 的 worker 缺失先 ensure；仅用户单独明确授权
+  桌面 GUI（全部默认不含）后，主脑可用 Computer Use/同等看屏键鼠提醒原会话按模式恢复：
+  自动 ensure → pending/ack → 受跟踪 wait；人工 ensure → pending/ack → 继续手动 pending（不挂 wait）；
+  再核对 currentAssignments 后继续，不代 ack、开重复窗口或扩任务。
+  配置/身份/锁/状态损坏或原因不明即停恢复、保留现场并上报，不反复 ensure/注入；GUI 每步核对花名、
+  工作树与焦点，仅输入目标 Agent 对话区，禁止非目标 shell/编辑器/不明窗口。无能力、未授权、定位失败、
+  约 2 分钟或连续 3 次无进展则退为一成员一张恢复卡或请人介入。复核：自动模式 armed 才闭合，
+  人工模式核对 workerRunning 与人工 pending；已提醒不等于已恢复。
+
+### 任务与交付
+- **任务与报告**：任务书/报告字段见 scripts/agentTeamWork/templates/。报告在 EV/工作目录定稿，临时文件不得入信箱，一次 os.replace 进 report/；
+  落盘后更正走新 v/R。
+- **调度与验收**：同基线兼容任务可组批，其余进 TODO；取消时停止新操作、保留现场并交回执。
+  执行者提交后报告停写，主脑复审、全绿合入推送并归档。
+
+### 工作树、路线与门禁
+- **工作树**：一人一树，主树仅主脑写入；换基只走
+  \`${run('worktree-sync.mjs')} sync <花名> --to <SHA>\`，按归档上一链 → sync → 派单顺序；
+  禁止裸 pull/任务中换基，删树四核见协议。
+- **路线治理（可选）**：${roadmapState}
+  启用后坐标引用有效事项、open_questions 非空不得派活；链归档不等于事项完成。check-roadmap 机检、
+  roadmap-status 查询，详见 ${docsRel}/roadmap.md。
+- **门禁与状态**：重负载经 \`${run('gate-lock.mjs')} run -- <命令>\` 互斥；生产数据窗口用业务锁，
+  测试包装须等窗口结束。\`${run('chain-status.mjs')}\`${statusHint}只读推导任务链，异常显式红。
 ${AGENTS_END}`;
 }
 

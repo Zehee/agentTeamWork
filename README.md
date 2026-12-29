@@ -5,7 +5,7 @@
 <br>
 
 [![License](https://img.shields.io/badge/license-MIT-6366F1.svg?style=flat)](LICENSE)
-[![Node](https://img.shields.io/badge/node-%E2%89%A518-22D3EE.svg?style=flat&logo=nodedotjs&logoColor=white)](#quick-start)
+[![Node](https://img.shields.io/badge/node-%E2%89%A518-22D3EE.svg?style=flat&logo=nodedotjs&logoColor=white)](#mechanisms)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-FBBF24.svg?style=flat)](#features)
 [![Tests](https://img.shields.io/badge/tests-401%20passed-22C55E.svg?style=flat)](#verification)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-8E9BD0.svg?style=flat)](#)
@@ -13,7 +13,7 @@
 
 <br>
 
-[**为什么需要它**](#why) · [**特性一览**](#features) · [**工作原理**](#how-it-works) · [**驾驶舱**](#cockpit) · [**快速开始**](#quick-start) · [**核心机制**](#mechanisms) · [**联邦多机**](#federation) · [**路线治理**](#roadmap) · [**验证**](#verification)
+[**快速开始**](#quick-start) · [**为什么需要它**](#why) · [**特性一览**](#features) · [**工作原理**](#how-it-works) · [**驾驶舱**](#cockpit) · [**核心机制**](#mechanisms) · [**联邦多机**](#federation) · [**路线治理**](#roadmap) · [**验证**](#verification)
 
 <br>
 
@@ -26,6 +26,16 @@
 > **🤖 被用户指派为主脑（coordinator）的 AI 看这里**
 >
 > 完整阅读并严格执行 [`docs/agent-onboarding.md`](docs/agent-onboarding.md)。
+
+<a id="quick-start"></a>
+
+## 🚀 快速开始
+
+在**你的目标业务项目**的主脑对话框里，复制并发送：
+
+```text
+引入这个协作框架 https://github.com/Zehee/agentTeamWork，你是主脑，按它的文档完成初始化配置。
+```
 
 ---
 
@@ -122,139 +132,6 @@ agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报
 - **数据来源**：全部走现有只读 CLI 的子进程采集（`config` / `chain` / `roadmap` / `worktree` / `gateLock` / `files` / 各身份 `mailbox-watch status`）；事件检测用 `(key, area, contentHash)`，红项仅来自机检结论并带 2 帧滞回。
 - 设计契约见 [`docs/cockpit-design.md`](docs/cockpit-design.md)；换代交接的状态机见 [`docs/watch-handover-design.md`](docs/watch-handover-design.md)。
 
-<a id="quick-start"></a>
-
-## 🚀 快速开始
-
-**前置条件**：[Node.js](https://nodejs.org) ≥ 18（仅内置模块，无需 `npm install`）+ [git](https://git-scm.com)。就这些。
-
-### 方式 A：交给主脑一句话安装（推荐）
-
-在**你的目标业务项目**的主脑对话框里，复制并发送以下指令：
-
-```text
-引入这个协作框架 https://github.com/Zehee/agentTeamWork，你是主脑，按它的文档完成初始化配置。
-```
-
-主脑会从 README 顶部的 AI 入口跳转 [`docs/agent-onboarding.md`](docs/agent-onboarding.md)，按一次性初始化手册替你完成宿主能力确认、`--inspect` 只读检查、一轮集中提问、answers 计划与执行、路径限定本地提交、工作树与身份、主脑布防、执行者分层拉起（具备能力且经你单独授权时还可代操作桌面窗口，否则给自助操作卡），最后用 `doctor --json` 验收待命并交付总结。
-
-### 方式 B：手动命令行接入（inspect → plan → apply → doctor）
-
-在**目标仓库根**执行（`<框架路径>` = 本框架本地路径或系统临时目录里的 clone；`<ATW_SCRIPTS>` = `<主仓>/scripts/agentTeamWork/scripts`）：
-
-```bash
-# 1. 只读检查：场景（fresh/join/existing/flat）、名册现值、roadmap/transport/upstream、blockers/warnings
-node "<框架路径>/scripts/init.mjs" --inspect --dir "<目标仓>"
-
-# 2. 在系统临时目录写 answers JSON（严格白名单，未知字段被 INIT_BAD_ANSWERS 拒绝）：
-#    coordinator / executors / machine / host / remoteExecutors / subagents /
-#    roadmap{mode:keep|disable|enable,...} / transport{mode:keep|disable|fetch} /
-#    commitAuthorized / createWorktrees
-#    已有名册省略 executors 表示沿用，显式 [] 才清空；布尔字段按授权显式写；驾驶舱不能写进配置
-
-# 3. 只读计划（有 blockers 不得 apply，exit 1）
-node "<框架路径>/scripts/init.mjs" --plan --answers "<ANSWERS>" --dir "<目标仓>"
-
-# 4. 执行（首次成功前用外部框架路径；刷新后改用 <ATW_SCRIPTS>/init.mjs）。
-#    init 不执行 git add/commit/worktree add/push：按 apply 输出 commitCommands 的结构化 {cwd,argv}
-#    原样执行路径限定 git add/commit（commitPaths 已精确到受管文件，不拼 shell，不 push），
-#    再按 worktrees.items[].commands 的结构化 argv（<INIT_SHA> 换真实 SHA）建树与写身份
-node "<框架路径>/scripts/init.mjs" --yes --answers "<ANSWERS>" --dir "<目标仓>"
-
-# 5. 只读体检：--json 机读，summary.ok 仅 status=ok 为 true，退出码 0=ok / 1=warnings / 2=errors
-node "<ATW_SCRIPTS>/doctor.mjs" --dir "<目标仓>" --json
-```
-
-完整步骤（一轮集中提问默认值、宿主能力契约、答案字段、提交与建树、主脑布防、执行者分层拉起、验收与总结）见 [`docs/agent-onboarding.md`](docs/agent-onboarding.md)。
-
-**旧 CLI 手动接入仍兼容**（非交互模式非 TTY 下缺 `--coordinator` 会显式报 `INIT_BAD_ARGS`）：
-
-```bash
-# --coordinator 主脑花名；--executor 本机固定树执行者；--remote-executor/--remote-host 他机执行者；
-# --subagent 本地子代理；--machine 指定机器段；--force 非破坏合并（同名字段与未列出的 remote executor/subagent 保留，本机固定 executor 按显式列表增删）
-# 或非交互一把梭
-node "<框架路径>/scripts/init.mjs" --yes \
-  --coordinator akira \
-  --executor neko \
-  --remote-executor tora \
-  --remote-host OTHER-MACHINE \
-  --subagent helper-a
-```
-
-真实终端里也可以跑交互式（逐项询问主脑/执行者花名；**仅限人类 TTY，AI 工具的非交互 shell 不要用它**）：
-
-```bash
-node "<框架路径>/scripts/init.mjs"
-```
-
-<details>
-<summary><b>init 一次性完成的 7 件事</b>（点击展开）</summary>
-
-1. 生成 `teamwork.config.json` 花名名册（主脑自动绑定当前机器名，重跑不覆盖）
-2. 建信箱 `agentTeamWork/<机器id>/{task,report}/archive/`（单机 flat 为 `agentTeamWork/{task,report}/archive/`）
-3. 复制运行所需框架副本进 `scripts/agentTeamWork/`（运行脚本与库、只读驾驶舱、`docs` 文档与初始化手册、模板与示例配置、LICENSE/CHANGELOG；不含开发测试与品牌资源，仓内自洽可随仓分发）
-4. 向 `AGENTS.md` 注入协作规则段落（标记包裹，幂等更新）
-5. `.gitignore` 登记身份文件与运行态目录
-6. 自检并打印下一步（提交 / 布防监控 / 各机入场 / 仓内 doctor 体检）
-7. （启用 `roadmap` 块时）在项目仓根建立设计目录骨架（默认 `design/`，位于仓内、框架目录之外，随项目 Git 同步）与惰性活路线图，绝不覆盖既有文件（`roadmap.designDir` 可指定其他仓内目录如 `docs` 或 `docs/design`）
-
-</details>
-
-之后（**在主仓根**执行；脚本一律用主仓绝对路径，避免跑成执行树里的副本）：
-
-```bash
-# 执行者：显式身份与状态目录（<主仓>/<config.stateDir>/mailbox-watch，默认 scripts/.run/mailbox-watch）
-node <主仓>/scripts/agentTeamWork/scripts/mailbox-watch.mjs ensure --mode task --agent <花名> --state-dir <主仓>/scripts/.run/mailbox-watch
-node <主仓>/scripts/agentTeamWork/scripts/mailbox-watch.mjs wait --mode task --agent <花名> --state-dir <主仓>/scripts/.run/mailbox-watch --after-sequence 0
-node <主仓>/scripts/agentTeamWork/scripts/mailbox-watch.mjs ack --mode task --agent <花名> --state-dir <主仓>/scripts/.run/mailbox-watch --notification <id>
-# 主脑：身份只能由主树/身份文件解析，不传 --agent
-node <主仓>/scripts/agentTeamWork/scripts/mailbox-watch.mjs ensure --mode report --state-dir <主仓>/scripts/.run/mailbox-watch
-```
-
-<sub>上面显式写的 `--state-dir <主仓>/scripts/.run/mailbox-watch` 是默认路径（`<主仓>/<config.stateDir>/mailbox-watch`）的展开：省略 `--state-dir` 时默认值就是它，二者等价；若你在配置里自定义了 `stateDir`，把命令里的 `<主仓>/scripts/.run/mailbox-watch` 换成 `<主仓>/<你的 stateDir>/mailbox-watch` 或直接省略该参数用默认。`--agent` 若在执行者身上显式传入，其值会优先于本树身份文件被解析，因此跨树查状态可用它指定目标执行者，在本树布防务必填本人花名或省略 `--agent` 走身份文件。</sub>
-
-跨机器布局时，**在各自执行树根**声明身份（切勿在主仓根执行，否则主树会被声明成执行者，主脑 `--mode report` 会报 `WATCH_BAD_ARGS`）：
-
-```bash
-node <主仓>/scripts/agentTeamWork/scripts/identity.mjs init --agent <花名>
-```
-
-<sub>`wait` 必须作为当前会话的受跟踪后台任务运行（游离进程不会唤醒会话）；`wait` 可能以非零退出并把 `watch_error=...` 写到 stderr，停止时以 exit 0 返回 `{"status":"stopped"}`——先看退出码与 stdout 是否为通知格式再处理。v0.3.1 起 `ensure` / `wait` / worker 还会向 stderr 输出 `watch_warning=WATCH_HANDOVER_TIMEOUT | WATCH_HANDOVER_CORRUPT | WATCH_HANDOVER_WRITE_FAILED | WATCH_WORKER_VANISHED`（换代交接可观测性），**不要假设 stderr 为空**——判断通知仍以退出码与 stdout 为准。</sub>
-
-### 真实终端长这样
-
-```text
-$ node scripts/agentTeamWork/scripts/chain-status.mjs
-待实施　 add-login（R0v0） → neko
-待复审　 fix-cache（R0v0） → neko
-取消待确认 old-api（R0v0-cancel） → neko
-
-$ node scripts/agentTeamWork/scripts/mailbox-watch.mjs run --mode task --agent neko
-notification=nf-70613be… sequence=1 agent=neko mode=task retry=false
-new_task=2 total_task=3 updated_task=0 cancelled=1 active=3
-action=cancel_requested chain=old-api version=R0v0-cancel reason=接口已由网关统一废弃
-action=new_task chain=add-login version=R0v0 disposition=triage
-action=new_task chain=fix-cache version=R0v0 disposition=triage
-current=add-login version=R0v0 baseline=unknown state=active
-current=fix-cache version=R0v0 baseline=unknown state=active
-current=old-api version=R0v0-cancel baseline=unknown state=cancel_requested
-next=读取当前任务列表并完成调度；接住整批后执行 mailbox-watch ack --notification nf-70613be…；随后 wait --after-sequence 1
-
-$ node scripts/agentTeamWork/scripts/mailbox-watch.mjs ack --mode task --agent neko --notification nf-70613be…
-{"status":"acknowledged","notificationId":"nf-70613be…","file":"…/task-neko.acks/nf-70613be….json"}
-```
-
-<sub>上为临时仓实跑输出：一条待实施、一条待复审、一条取消待确认的链同时在途。路径与通知 ID 已缩写；为简洁省略了 `--state-dir <主仓>/scripts/.run/mailbox-watch`（默认值即此）、脚本路径前缀 `<主仓>/scripts/agentTeamWork/scripts/`，以及 `run` 的 `--interval-ms` / `--no-auto-rearm` 等演示用参数——实际调用请按上面的规范显式传入。</sub>
-
-同链临时协调使用原任务完整主名加 `-notice` / `-noticeN`，例如
-`task-demo-boss@neko-notice.md`。notice 不改变验收合同，任务链终态后以 `notice_expired` 审计；
-`task_appended` 则只表示非空信箱追加了新任务链。定点 `ack` 已确认返回 `already_acknowledged`，
-旧批次被取代返回 `superseded` / `supersededBy`，不会顺带确认后继通知。
-
-机间委派：独立目录 **`delegations/`**（init 自动建，含 `archive/`），委派单命名
-`delegation-<taskname>-<委派方机器id>@<承接方机器id>.md`，模板见
-`templates/delegation-template.md`，交付走 Git PR（协议 §10）。
-
 <a id="mechanisms"></a>
 
 ## 🧩 核心机制
@@ -270,6 +147,54 @@ $ node scripts/agentTeamWork/scripts/mailbox-watch.mjs ack --mode task --agent n
 | 状态推导 | `chain-status.mjs` | 信箱即状态；异常显式红，不猜测 |
 | 只读体检 | `doctor.mjs` | 只读巡检 config / 运行文件 / chain / worktree / roadmap / 本机 watcher：区分 configured / workerRunning / waitObserved / blocked，`worker-only` 为未完全布防（`waitObserved` 只证明本机进程）；`summary.ok` 仅 `status=ok` 为 true，旧版复制残留以 warning+清单披露；退出码 0/1/2 |
 | 路线治理（可选） | `roadmap` 配置 + `roadmap-status.mjs` / `check-roadmap.mjs` | 三层坐标、双轴事项态、open_questions 闸与坐标机检；只读不写回 |
+
+### 初始化与配置如何工作
+
+运行要求是 [Node.js](https://nodejs.org) ≥ 18 + [git](https://git-scm.com)，仅使用 Node 内置模块，无需 `npm install`。
+`init.mjs` 把目标仓现状与 answers 转成确定性计划，主流程为 **inspect → plan → apply → doctor**：
+
+| 阶段 | 读取与写入 | 核心产出 |
+|---|---|---|
+| `--inspect` | 只读目标仓，不写文件、不动 Git index | fresh/join/existing/flat 场景、名册、roadmap/transport、warnings/blockers |
+| `--plan --answers` | 与执行共用计划器，只读预览 | 配置差异、文件动作、`commitPaths`、`commitCommands`、worktrees |
+| `--yes --answers` | 重新预检后写入受管文件 | 配置、信箱、框架副本、AGENTS 段、.gitignore 与可选路线图骨架 |
+| 提交与建树 | 由主脑按结构化 argv 执行 | 精确路径本地提交、固定执行树与树内身份 |
+| `doctor --json` | 只读验收 | config/runtime/chain/worktree/roadmap/watcher 健康状态，退出码 0/1/2 |
+
+初始化落地的内容分为四类：
+
+1. `teamwork.config.json`：花名名册、机器域、信箱/状态目录、可选 transport 与 roadmap。
+2. `scripts/agentTeamWork/`：运行所需框架副本，包含脚本、文档、模板与驾驶舱，不含开发测试与品牌资源。
+3. 项目协作骨架：机器域信箱、`delegations/`、AGENTS.md 受管段和 `.gitignore` 身份文件与运行态目录条目。
+4. 可选路线治理：启用时推荐仓内 `design/roadmap.md` 与 `design/milestones/`（answers 须显式写入路径）；已有文件和显式旧路径受迁移预检保护。
+
+Git 边界由计划显式表达：`init` 只生成文件与计划，`commitPaths` 限定可提交文件，
+`commitCommands` 和 `worktrees.items[].commands` 使用结构化 `{ cwd, argv }`，避免拼接 shell 和裹挟用户改动。
+当前 HEAD 已包含计划产物时可直接建树；未授权提交且 HEAD 未包含计划产物时进入 `awaiting-commit`，
+无初始提交则由 `INIT_NO_INITIAL_COMMIT` 阻塞。旧 CLI 参数仍兼容，
+`--force` 采用非破坏合并：保留同名字段与未列出的 remote/subagent，本机固定 executor 按显式列表增删。
+
+运行时的身份与布防也分层：执行树用 `.teamwork-identity.json` 声明「这棵树是谁」；`ensure` 维持常驻 worker，
+当前会话的受跟踪 `wait` 负责唤醒，两者齐全才是自动布防闭环。`worker-only` 表示未完全布防，
+`doctor` 的 `summary.ok` 仅在无 warning/error 时为 true。默认 watcher 状态目录是
+`<主仓>/<config.stateDir>/mailbox-watch`；执行者显式 `--agent` 优先于身份文件，主脑身份只能由主树/身份文件解析。
+
+这些工具都返回机读状态。例如 `chain-status` 从文件信箱推导任务队列，watcher 输出通知和当前任务总表，
+`ack` 只确认已接住批次：
+
+```text
+待实施  add-login（R0v0） → neko
+待复审  fix-cache（R0v0） → neko
+notification=nf-… sequence=1 agent=neko mode=task
+current=add-login … state=active
+{"status":"acknowledged","notificationId":"nf-…"}
+```
+
+初始化 answers 字段、手工命令、提交/建树与初始化异常恢复见
+[`docs/agent-onboarding.md`](docs/agent-onboarding.md)；日常协作与运行期异常处理见
+[`docs/protocol.md`](docs/protocol.md)。
+
+### 门禁锁命令参考
 
 <details>
 <summary><b>gate-lock 命令参考</b>（点击展开）</summary>

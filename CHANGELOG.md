@@ -6,6 +6,22 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)（1.0 前为 0.x，API/协议
 不保证兼容）；版本事实源 = git tag `v<semver>`（不另设 VERSION 文件，避免漂移）。
 
+## [0.4.1] - 2026-12-29
+
+### 新增
+
+- 本机成员 watcher 异常增加主脑会话级兜底闭环：doctor/status/pending 诊断，自动模式缺 alive wait 才触发，人工 pending 模式缺 wait 属预期；经用户单独明确授权桌面 GUI 后，主脑可用 Computer Use 或同等看屏+键鼠能力提醒原成员会话恢复。自动模式执行 ensure → pending/ack → 受跟踪 wait，人工模式继续手动 pending；目标对话区与焦点核验、fail-closed、止损退阶和 doctor/status 复核写入协议、AGENTS 模板及 init 实际生成段。
+
+### 变更
+
+- README 顶部 AI 入口只保留 Runbook 指引；快速开始紧随其后且仅保留含真实项目地址的一键复制指令。手动初始化命令改造为核心机制中的 inspect → plan → apply → doctor、受管文件、Git/工作树边界与运行状态原理说明。
+- init 生成的 AGENTS 受管段按角色与信箱、监控布防、任务与交付、工作树/路线/门禁四节组织，并以真实 init 测试约束不超过 50 行、4500 字节；保留 ack 幂等与 supersededBy、自动/人工 pending、取消现场、临时文件不得入信箱、Computer Use 恢复安全和 roadmap 入口等关键规则。
+
+### 验证
+
+- 三路独立评审经修复后由原评审复审，全部明确无未闭合项；固定 host 覆盖 flat、联邦、默认 roadmap 与联邦+roadmap 的生成尺寸和 CRLF。
+- smoke 251 + lifecycle 17 + watcher-review 77 + integration-review 56，共 401 项测试。
+
 ## [0.4.0] - 2026-12-28
 
 ### 新增（主脑一句话引导接入）
@@ -195,7 +211,8 @@
   设计文档默认外置（`roadmap.designDir`，默认 `../design`）
 - `init` 开箱即用：名册/信箱骨架/框架随仓分发/AGENTS 注入/设计目录惰性模板
 
-[Unreleased]: https://github.com/Zehee/agentTeamWork/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/Zehee/agentTeamWork/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/Zehee/agentTeamWork/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Zehee/agentTeamWork/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/Zehee/agentTeamWork/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Zehee/agentTeamWork/compare/v0.2.6...v0.3.0
