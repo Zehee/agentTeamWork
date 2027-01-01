@@ -6094,7 +6094,7 @@ test('init CLI：重跑保留 wake、修改 wake 更新分层 AGENTS 与 nextSte
   fs.writeFileSync(path.join(repo, 'README.md'), '# wake init\n', 'utf8');
   git(repo, ['add', '-A']);
   git(repo, ['commit', '-q', '-m', 'init']);
-  const argsYes = (extra = []) => ['--yes', '--dir', repo, '--coordinator', 'boss', '--executor', 'neko', ...extra];
+  const argsYes = (extra = []) => ['--yes', '--dir', repo, '--coordinator', 'boss', '--executor', 'neko', '--machine', 'mac-node', '--host', 'test-mac-host', ...extra];
   const init1 = runCli('init.mjs', argsYes(), { cwd: repo });
   assert.equal(init1.status, 0, `${init1.stdout}\n${init1.stderr}`);
   const configPath = path.join(repo, 'teamwork.config.json');
