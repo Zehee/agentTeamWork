@@ -1171,10 +1171,11 @@ console.log('== 收信解耦（仅主脑 pull / 节奏独立 / 失败容错） =
   await new Promise((resolve) => watchA.once('exit', resolve));
   check('主脑按独立节奏收信（≥2 次）', pullsA >= 2, `pulls=${pullsA}`);
 
-  // B. 执行者从不收信
-  fs.writeFileSync(marker, '', 'utf8');
-  await timedWatch(['--interval-ms', '50', '--agent', 'neko'], {}, 500);
-  const pullsB = fs.readFileSync(marker, 'utf8').length;
+  // B. 执行者从不收信（独立 marker：避免阶段 A 已派生的孤儿 node -e pull 子进程晚到写污染共享 marker）
+  const markerB = path.join(root, 'pull-marker-b.txt');
+  fs.writeFileSync(markerB, '', 'utf8');
+  await timedWatch(['--interval-ms', '50', '--agent', 'neko'], { PULL_MARKER: markerB }, 500);
+  const pullsB = fs.readFileSync(markerB, 'utf8').length;
   check('执行者不收信（0 次）', pullsB === 0, `pulls=${pullsB}`);
 
   // C. 收信失败降级：pull 恒失败，报告事件仍正常投递、进程正常退出
