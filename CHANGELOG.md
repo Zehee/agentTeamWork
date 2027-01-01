@@ -8,7 +8,7 @@
 
 ## [0.7.0] - 2027-01-01
 
-> 长程抗信息堆积与热/冷信息分层阶段 A（热路径减负、运行态安全 GC、紧凑巡检 flag 与大批展示截断）；默认输出与机器接口契约不变（唯一例外 `blockingTasksTotal`）。设计见 `docs/anti-accumulation-design.md`（阶段 B 目标契约尚未在本版实现）。
+> 长程抗信息堆积与热/冷信息分层：阶段 A（热路径减负、运行态安全 GC、紧凑巡检 flag 与大批展示截断）与阶段 B（`pending --brief` 三问决策差分视图、`fresh` 事件变化标记、`ensure.nextAction`、`status.lastAck`、push 指针最小化与默认文本紧凑化）；默认 JSON 接口只增键不删既有键（阶段 A 唯一例外 `blockingTasksTotal`；阶段 B 文本紧凑视图与 `pending --brief` 走显式/默认文本通道，`chain-status`/`doctor` 的 `--json` 默认全量不变）。设计见 `docs/anti-accumulation-design.md`。
 
 ### 新增
 
@@ -16,11 +16,18 @@
 - **`doctor` 只读补扫 worker 锁隔离残留**：新增 `WATCH_LOCK_ISOLATE_ORPHAN` warning，汇总 `stateDir` 根目录超龄（>30s）的 `task/report-*.lock.stale.*|release.*` 隔离副本（`wake/` 下仍由 `WAKE_LOCK_ORPHAN` info 报告），只读提示先 `mailbox-watch.mjs gc` dry-run 再 `--apply` 清理或人工核处。
 - **运行态安全 GC**：新增 `mailbox-watch.mjs gc` 子命令（默认 dry-run 零写盘，`--apply` 才删除；输出单行 JSON 含 `candidates`/`wouldRemove`/`skippedCount`/`skippedReasons`/`failed`/`recordsPresent` 等，锁隔离副本仅在记录合法、pid 已死、超龄 ≥600s 且无根锁时才进候选与删除；拒绝空 `--state-dir`/`--config` 防误落 cwd）；worker 持锁后自动 best-effort 清理死 pid presence 与受限 `.tmp` 白名单（仅扫 `stateDir` 根目录、`wake/`、`wake/records/` 的直接文件，不扫 `.acks/`/`.notifications/`，不碰锁隔离副本）。
 - **调度注解大批展示截断**：`taskSchedulingSummary` 对 `task_appended` 在 `blockers.length >= 10` 时新增整数键 `blockingTasksTotal`（`===10` 完整 10 项；`>10` 时 `blockingTasks` 截前 10 并在 `triageHint`/`actionHint` 附「等 N 个任务」），`blockingChains` 始终全量；`wait` 文本在带该键的事件上紧邻 `blocking_tasks=` 输出 `blocking_tasks_total=<N>`。`blockers < 10` 时默认输出逐字节不变。
+- **`pending --brief` 紧凑三问视图与 `fresh` 事件变化标记（阶段 B）**：`pending` 新增布尔 `--brief`（`--brief` 输出紧凑文本三问视图：`pending id/seq/retry/mode` → `anomaly:` → `do:` 全部未 ack 事件按取消→更新/返工→新增/追加→其余排序且带 `fresh=<true|false>` → `blocked:` 全量 `blockingChains` 并集 → `active/actionable` → `next: ack=<id> [wait_after=<seq>] file=<...>`；`--brief --json` 输出单行紧凑 JSON，保留全量 `hash` 与真值表必需字段；`retry:true` 全 `fresh:false` 仍列全量待办并给 `next.ack`，仅无未 ack 批次才输出 `status=empty` / `{"status":"empty"}`）；参数守卫 `--brief=...` 或非 `pending` 子命令带 `--brief` 报 `WATCH_BAD_ARGS`；默认无 flag `pending` JSON 不变。事件真值表新增 additive 可选布尔 `fresh`（旧 state 缺省按 `true` 展示）。
+- **`ensure.nextAction` 与 `status.lastAck`（阶段 B 只增键）**：`ensure` 成功返回新增 `nextAction`（`waitExpected:false` → `{action:'passive_poll'}`；`waitExpected:true` → `{action:'rearm_wait', afterSequence:<pendingSequence 或 null>}`，无 pending 时为 `null` 不填最大序号），原 `next` 字符串文案不变；`status` JSON 新增 `lastAck`（纯 state `acknowledgementHistory` 中 `sequence` 最大项 `{notificationId, sequence}`，空则 `null`）。
+- **push 指针最小化（阶段 B，`wake.mjs`）**：队列推送指针改为「唤醒头 + 完整 `notificationId` 与 `sequence` + 一行可执行 `pending` 命令（含 `--work-root`/`--state-dir`/非默认 `--config`/`--mailbox-root` 透传）+ 至多一行极短提醒」，任务书路径列表从指针移除；原指针里的 empty 重试（双格式）、`superseded`/`already_acknowledged`、执行顺序与不挂 `wait` 规则完整迁入 `docs/protocol.md` §5。
 
 ### 变更
 
 - **热路径减负**：归档 notice 除 `previousNotices` 引用外不再读正文/hash/excerpt；纯归档链不再调用 `deriveChain`；task 模式快照复用已列目录给 `collectChains` 的 `listed`，少 2 次 `readdir`（仍保留文件名级枚举与 `current.chains` 语义，阶段 A 不声称达到 O(WIP+Δ)）。
 - **`wake` 运行态治理**：`mergeSuppressionEntries` 改为新列表优先（`old` 独有项仍全量保留）；`cleanupRecordsBestEffort` 不再内部节流并返回删除计数，自动 `skip` 分支改为外部节流（距上次 ≥60s 或记录数超过上限时触发）调用。
+- **`NOTICE_EXCERPT_LIMIT` 下调（阶段 B）**：notice 存储与事件 `excerpt` 上限由 4000 下调为 1000 字符（`truncated` 判定同源），`hash` 仍对全文 sha256 计算。
+- **`formatMailboxEvent` 默认紧凑重排（阶段 B）**：`wait` 文本按异常→取消→更新/返工→新增/追加→其余排序，单事件只输出关键短字段（不再打印 64 位 `hash`/`notice_hash`，notice 保留 `notice_file`/`notice_sequence`/`expired`/`notice_excerpt`），`current=` 逐行改为 `active_count=`/`actionable_tasks=` 汇总，`warning=` 前移，末尾长句 `next=` 改为结构化 `next: ack=<id>|none wait_after=<seq>`。
+- **`chain-status`/`doctor` 默认文本紧凑化（阶段 B）**：`chain-status` 默认文本只列活跃链 + 纯归档链折叠行 + `CHAIN_ARCHIVE_SUMMARY` 一行计数（显式 `--active`/`--compact-warnings` 保持旧行为）；`doctor` 默认文本即紧凑行动视图（与 `--compact` 输出逐字节一致，折叠纯归档链与 `auditNotes` 明细，`--compact --json` 仍互斥报 `DOCTOR_BAD_ARGS`）；两者 `--json` 默认全量输出不变。
+- **push 成员流程同步（阶段 B）**：`init` 受管段/`nextSteps`、`templates/AGENTS.teamwork.md`、`docs/protocol.md`、`docs/agent-onboarding.md` 统一为「收到推送先 `pending`（或 `pending --brief`）取完整 id 与任务书 `file` → 读任务书全文 → 保存计划 → `ack` → 施工 → 原子报告 → 结束回合」。
 - **版本与文档**：`FRAMEWORK_VERSION` 升级为 `0.7.0`；`docs/protocol.md` 登记 `chain-status`/`doctor` 新参数、`blockingTasksTotal`/`blocking_tasks_total=` 与 `mailbox-watch.mjs gc` 契约。
 
 ## [0.6.0] - 2027-01-01

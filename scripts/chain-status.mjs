@@ -27,8 +27,10 @@
 //   node chain-status.mjs [--config <path>] [--mailbox-root <dir>] [--json]
 //   node chain-status.mjs --machine <机器域id>   只看一个机器域
 //   node chain-status.mjs --chain <基名>         只看一条链
-//   node chain-status.mjs --active               只看含活跃条目的链
+//   node chain-status.mjs --active               只看含活跃条目的链（显式传入保持旧版文本：归档审计逐条明细）
 //   node chain-status.mjs --compact-warnings     归档审计提示折叠为一行（仅文本输出）
+// 默认文本（v0.7.0 阶段 B 起）为紧凑视图：只列含活跃条目的链 + 纯归档链折叠行 + 归档审计一行计数；
+// 全量链列表与全量 archiveWarnings 用 --json（默认全量不变）。
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -329,13 +331,25 @@ function deriveChain(chain, coordinator) {
 }
 
 function formatScope(result, showMachine, options = {}) {
+  const legacyDetail = options.legacyDetail === true;
+  const selectedBase = options.selectedBase ?? null;
+  const compactWarnings = legacyDetail ? options.compactWarnings === true : true;
   const lines = [];
   if (showMachine) lines.push(`[${result.machine ?? '本机'}]`);
+  let foldedArchiveChains = 0;
   for (const chain of result.chains) {
+    const hasActive = Array.isArray(chain.entries) && chain.entries.some((entry) => entry.area === 'active');
+    if (!legacyDetail && !hasActive && chain.base !== selectedBase) {
+      foldedArchiveChains += 1;
+      continue;
+    }
     const assignee = chain.assignee ? ` → ${chain.assignee}` : '';
     const version = chain.version ?? (chain.currentRound === null ? '无任务书' : `R${chain.currentRound}`);
     lines.push(`${chain.status.padEnd(4, '　')} ${chain.base}（${version}）${assignee}`);
     for (const error of chain.errors ?? []) lines.push(`    ! ${error}`);
+  }
+  if (!legacyDetail && foldedArchiveChains > 0) {
+    lines.push(`（纯归档链 ${foldedArchiveChains} 条已折叠；全量列表用 --json）`);
   }
   for (const problem of result.problems) {
     lines.push(`! ${problem.code}: ${problem.detail}`);
@@ -344,8 +358,9 @@ function formatScope(result, showMachine, options = {}) {
     lines.push(`~ ${warning.code}: ${warning.detail}`);
   }
   const archiveWarnings = result.archiveWarnings ?? [];
-  if (options.compactWarnings === true && archiveWarnings.length > 0) {
-    lines.push(`~ CHAIN_ARCHIVE_SUMMARY: 共 ${archiveWarnings.length} 条归档审计提示（去掉 --compact-warnings 查看明细）`);
+  if (compactWarnings && archiveWarnings.length > 0) {
+    const hint = legacyDetail ? '去掉 --compact-warnings 查看明细' : '明细用 --json 查看全量';
+    lines.push(`~ CHAIN_ARCHIVE_SUMMARY: 共 ${archiveWarnings.length} 条归档审计提示（${hint}）`);
   } else {
     for (const warning of archiveWarnings) {
       lines.push(`~ ${warning.code}: ${warning.detail}`);
@@ -453,7 +468,11 @@ async function main() {
     console.log(JSON.stringify({ scopes }, null, 2));
   } else {
     console.log(scopes
-      .map((scope) => formatScope(scope, onlyMachine === null && scopes.length > 1, { compactWarnings }))
+      .map((scope) => formatScope(scope, onlyMachine === null && scopes.length > 1, {
+        legacyDetail: onlyActive,
+        compactWarnings,
+        selectedBase: only,
+      }))
       .join('\n\n'));
   }
   const hasError = scopes.some((scope) =>

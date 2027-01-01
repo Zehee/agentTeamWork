@@ -239,7 +239,10 @@
   快照（`delivered` 分支还会并入已投递事件自身的序号与通知 id，保证不低于它），**不会**让已布好防的
   `ensure` 变成失败。重读后的值仍可能与随后发生的并发变化有偏差：拿到 pending 就先读、先 ack，再按 `ack` 返回的
   `nextAfterSequence` 重挂；`ack` 返回 `superseded` 时改查 `pending` 取新批次。`ensure` 与 `status`/`pending` 同样
-  过滤已落盘 ack 的 pending。
+  过滤已落盘 ack 的 pending。`ensure` 成功返回另新增结构化只增键 `nextAction`（不替换 `next` 原字符串与文案）：
+  `waitExpected === false`（push/manual）为 `{ action: 'passive_poll' }`（不带 `afterSequence` 键）；`waitExpected === true` 时为
+  `{ action: 'rearm_wait', afterSequence: <整数或 null> }`——有未确认批次且 `pendingSequence` 为整数时取该批次序号，
+  无 pending（idle/刚 ack）或批次序号非整数时为 `null`（**严禁填 `sequence` 最大值**，以免跳过未处理并发批次）。
 - **同身份 `wait` 单活跃租约（短互斥临界区 + token fence，v0.5.0 起）**：默认同一 `(mode, agent, stateDir)` 只允许一条活跃 `wait` 租约。
   租约文件 `<mode>-<agent>.wait-lease.json`（`pid/token/mode/agent/afterSequence/startedAt/updatedAt`），短互斥文件 `<mode>-<agent>.wait-lease.mutex`（`wx` 独占创建）：
   **所有「读租约→活性/令牌判定→写租约」与「核对 token→写 stdout 通知」都在同一互斥临界区内执行**——互斥锁本身**年龄绝不参与活进程判定**：只有解析出的持有者 pid 确证已死
@@ -332,6 +335,9 @@
   读取错误（如标记路径被建成目录）按损坏处理、**`status` 不得因此崩溃**，且**不写 stderr**；展示优先级为
   `stop` 文件 > 锁 running > `handover`（`status` 输出原始字段、不做掩盖）。v0.6.0 起另增量输出只读 `wake`（`{ kind, waitExpected }`，
   所有身份均返回，取自 `resolveWakeKind`/`WAKE_KIND_META`；`pending` 输出结构不变，旧消费方可忽略）。
+  v0.7.0 阶段 B 起 `status` JSON 另只增键 `lastAck`：从 `state.acknowledgementHistory` 合法元素（`notificationId` 为字符串、`sequence` 为非负整数）中
+  取 `sequence` 最大者输出 `{ notificationId, sequence }`（并列取数组中位置更靠后者），无合法项为 `null`；**纯 state 派生、不做额外文件读取**，
+  因此 `ack` 落盘到 worker 消费落盘 state 之间存在读时滞后窗口（`pending` 已过滤该批次而 `lastAck` 仍是上一批），协议接受该窗口。
 - `ack` 定点操作幂等：已确认 id 返回 exit 0 + `already_acknowledged`；本 watcher 发出过但已被后继批次
   取代的 id 返回 exit 0 + `superseded` 与 `supersededBy`，**不会顺带 ack 后继通知**，主脑读取后继后仍须
   显式 ack 新 id。确认与取代记录各有界保留最近 100 条（`ack` 文件的非当前 pending 副本也会在消费/取代后按约 300s 清理），
@@ -365,6 +371,26 @@
   `blockers.length === 10` 时 `blockingTasks` 保留完整 10 项、`triageHint` 文案不变，注解事件仅新增整数键 `blockingTasksTotal: 10`；
   `blockers.length > 10` 时 `blockingTasks` 截前 10 项、`blockingTasksTotal` 为完整阻塞数，`triageHint`/`actionHint` 附「等 N 个任务」（N=`blockingTasksTotal`）。
   **`blockingChains` 任何情况下始终全量不截断**（功能输入，不得截断）；`wait` 文本在带 `blockingTasksTotal` 的事件上紧邻 `blocking_tasks=` 之后追加 `blocking_tasks_total=<N>`（无该键不输出，文本逐字节同旧）。
+- **`pending --brief` 紧凑三问视图（v0.7.0 阶段 B，显式 flag；默认无 flag `pending` JSON 保持原键与语义不变）**：
+  - 参数守卫：`--brief` 仅 `pending` 子命令支持；任一子命令（含 `pending`）出现 `--brief=...`，或非 `pending` 子命令出现 `--brief`，一律报 `WATCH_BAD_ARGS`（封死 `--brief=true` 被静默忽略）；`--brief --json` 合法。默认无 flag `pending` 仍是全量兼容通道（不新增 `--full`）。
+  - 数据源与默认 `pending` 同为 `pendingForRead` 实时重算视图（含 task 模式 `taskSchedulingSummary` 重算，不直读原始 `pendingNotification`）；`--brief` 输出紧凑文本，`--brief --json` 输出单行紧凑 JSON。三问顺序固定：① 异常 `anomaly` → ② 全部未 ack 待办事件 `do` 与阻塞 `blocked` → ③ 结构化下一步 `next`。
+  - 文本格式（行序固定；`do` 行缩进两空格）：
+    ```text
+    pending id=<完整id> seq=<批次sequence> retry=<true|false> mode=<task|report>
+    anomaly: none | <每条异常独立一行 anomaly: ...>
+    do:
+      action=<...> chain=<...> version=<...> name=<...> file=<...> fresh=<true|false> [cancelReason=<...>] [baselineRelation=<...>] [supersedes=<...>] [notice_sequence=<n> expired=<bool>]
+    blocked: none | <全量 blockingChains 空格分隔>
+    active: <currentAssignments 条数> actionable: <actionableTasks 逗号分隔或 ->
+    next: ack=<完整id> [wait_after=<批次sequence>] file=<可执行任务文件路径或 ->
+    ```
+    细节：`retry` 取 `Boolean(p.isRetry ?? (p.attempts > 1))`（持久化 `pendingNotification` 只带 `attempts`，缺省 false）；`anomaly` 收 `mailbox_problem` 的 `problem.code/detail` 与 `abnormal === true` 事件摘要（`<action> <chain> <version>`），`cancel_requested` 不进 `anomaly` 段而是排在 `do:` 第一行；`do` 内排序为 `cancel_requested`（`action === 'cancel_requested'` 或 `lifecycle === 'cancel_requested'`）最前 → `*_updated`/`*_rework` → `*_appended`/`new_*` → 其余（含 `*_archived`），同组按 `chain` 再按 `name` 的 `localeCompare`；`do` 始终列出全部未 ack 事件，绝不按 `fresh` 过滤；`fresh` 为 additive 可选布尔字段，仅表示相对上一批是否新引入/变化，旧 state 事件缺 `fresh` 键时文本显示 `fresh=true`、JSON `fresh` 为 `true`（不按 `freshEvents` 重算）；`cancelReason` 单行化（换行替换为空格）且非空非 null 才附，`baselineRelation` 非空且非 `unknown` 才附；`blocked` 为本批全部事件 `blockingChains` 去重保序并集（全量不截断，R5）；`active` 取 `currentAssignments.length`（report 模式同），report 模式 `actionable` 写 `-`；`next` 行仅在 `resolveWaitExpected` 为 true（session-wait）时输出 `wait_after=<批次 sequence>`，push/manual 省略该项；`next.file`：task 模式优先取批内 `name` 或文件名等于 `actionableTasks[0]` 的事件 `file`，无则取 `currentAssignments` 中同名项的 `file`，仍无则 `-`（不以归档或无关事件顶替，由 `pending` 全量输出为准）；report 模式取批内报告事件的 `file`（排除 `mailbox_problem` 等非报告事件，优先未归档且非取消回执的报告，其次未归档报告，再次其余报告事件，无则 `-`，绝不拿目录或无关事件顶替）；文本 `do` 行省略 64 位 `hash`。
+  - `--brief --json` schema（单行 `JSON.stringify`，与文本同源）：`{ id, sequence, retry, mode, anomaly: string[], do: Array<{ action, kind, chain, version, name, file, hash, fresh, ... }>, blocked: { chains: string[] } | null, active: number, actionable: string[], next: { ack, wait_after?, file } }`；`do` 元素保留全量 `hash` 并附该事件真值表中非空必需字段（`round`/`revision`/`lifecycle`/`previousVersion`/`previousFile`/`previousArchived`/`supersedes`/`baseline`/`baselineRelation`/`disposition`/`changeReason`/`impact`/`cancelReason`/`schedulable`/`blockingChains`/`blockingTasks`/`blockingTasksTotal`，不适用键省略而非 null；`cancel_requested` 即便 `cancelReason` 为 null（含事件本身缺该键时补 `null`）也恒保留该键）以及 notice 的 `sequence`/`expired`，另在 `abnormal === true` 时附 `abnormal: true` 并保留非 null/undefined 的 `problem`/`taskname`；notice 的 `excerpt`/`truncated` 不在 `--brief` 重复附带，需完整摘录时读默认无 flag `pending`（其中 `excerpt` 上限 1000、`hash` 始终为全文 sha256）；`blocked` 无阻塞链时为 `null`；`next.wait_after` 仅 session-wait 输出（push/manual 省略该键）。
+  - **empty 与非空硬规则（fail-safe）**：仅当 `pendingForRead` 无未 ack 批次时，文本输出单行 `status=empty`、`--brief --json` 输出 `{"status":"empty"}`；只要存在未 ack 批次（含 `retry=true` 且全部 `fresh=false`），就绝不输出 `status=empty`，`do` 绝不因 `fresh:false` 为空，必须逐行列全量未 ack 事件并给出 `next: ack=<完整id>`。`fresh:false`/`retry:true` 的未 ack 事件仍是必须接住、施工/回执并 `ack` 的待办：`fresh` 只是变化标记，不是过滤/跳过依据；只有 empty 才可结束回合且无需 `ack`。该约束同时适用于 `--brief`、`wait` 文本与 `pending` JSON 三种通道。
+  - notice `excerpt` 上限（v0.7.0 阶段 B）：存储与事件共用的 `NOTICE_EXCERPT_LIMIT` 由 `4000` 下调为 **`1000` 字符**（超出 `truncated:true`）；`hash` 仍对全文 sha256 计算，不影响 `notice_mutated` 判定。
+- **`wait` 文本紧凑格式（`formatMailboxEvent`，v0.7.0 阶段 B；`wait --json` 默认 JSON 不删键）**：
+  首行 `notification=<id> sequence=<seq> agent=<agent> mode=<mode> retry=<bool>`；第二行汇总 `new_<mode>=.. total_<mode>=.. updated_<mode>=.. cancelled=.. active_count=<N> actionable_tasks=<逗号分隔或 -> notices=.. expired_notices=..`（`current=` 不再逐行全量打印）；`warning=<code>:<detail>` 前移到汇总行之后、事件行之前（保留全部 problems）；事件按「异常 → 取消 → 更新/返工 → 新增/追加 → 其余（`notice_expired` 最末）」排序（同组按 `chain`、`name` 排序），每个事件一行关键字段
+  `action=/chain=/version=[/lifecycle=][/supersedes=][/baseline=][/baseline_relation=][/disposition=][/schedulable=][/blocking_tasks=][/blocking_tasks_total=][/change=][/impact=][/reason=][/notice_sequence=][/expired=]`（仅非空/已定义可选键输出；**不再打印 64 位 `hash`/`notice_hash`**）；任务/报告事件另起一行 `<mode>_file=<绝对路径> taskname=<任务名>`，notice 事件另起一行 `notice_file=<路径> taskname=<任务名>` 与 `notice_excerpt=<JSON 字符串>`（`truncated=true` 时紧跟 ` truncated=true`）；`action_hint=` 非空时保留；末尾不再输出长句 `next=`，改为结构化参数行 `next: ack=<notificationId> wait_after=<批次sequence>`（`ackRequired === false` 的通知为 `next: ack=none wait_after=<sequence>`；`wait_after` 即该批次序号，与 `ack` 返回的 `nextAfterSequence` 同源游标）。
 - **撤回后的新普通报告不误判版本倒退**：`compareTaskVersions` 让同 R/v 的 `cancel_requested` 排序高于普通版，这适用于挑当前任务文件，
   但若直接拿来比报告版本，会把前一条取消回执之后的新普通报告误判为 `version_regressed`（`abnormal:true`、`new_report=0`）。
   两层防护：① report 快照构建时若活跃 `report/` 中普通 `active` 报告与 cancel 回执并存，优先取最高普通 `active` 报告作为当前投递记录（不再被 cancel 的高排序遮蔽成 `null`）；
@@ -408,6 +434,7 @@
   未声明 `wake` 的旧配置与默认 `session-wait` 的既有字段取值、`status` 字符串、warning 文案与 `summary.ok`/exitCode 规则保持不变。
 - **外部推送（`codex-queue`）触发与补推**：worker 在 `delivery.confirm({ requireAck: true })` 成功落盘后才触发推送（先落盘后推送，保证醒来后第一次 `pending` 读到本批 `id`）；
   推送只是叫醒铃：入队成功（queued）不等于已消费（consumed），休眠/断网恢复后队列自消费，极端超时/接管允许至多一条重复短指针（`pending`/`ack` 幂等收敛）；
+  **指针最小化内容（v0.7.0 阶段 B）**：唤醒头 `[agentTeamWork 新任务推送]` + **完整 `notificationId` 与批次 `sequence`** + 一行可执行 `pending` 入口命令（`node "<watchScriptAbsPosix>" pending --mode task --agent <id> --state-dir <...> --work-root <...>`，并透传非默认 `--config`/`--mailbox-root`，确保执行树/主仓 cwd 都读到同一信箱）+ 至多一行极短提醒（如「以 pending 输出为准」）；目标约 0.4–0.7k 字符。**任务书路径列表不再列在指针文本中**（`decideAutoWake`/`manualTargetFiles` 内部 `targetFiles` 计算保留不动），成员改由 `pending`（或 `pending --brief` 的 `file`/`next: file=`）返回的当前权威 `file` 获取任务书路径；
   推送异常绝不阻断 `confirm`、不改 worker 换代/退出路径、绝不代 agent `ack`，失败不伤信箱 `pending`。默认 argv `['queue','--thread',threadId,'--message',pointerText, ...extraArgs]`（不含 `--resume`），
   `spawn(binary, args, { shell:false, windowsHide:true })` 永不拼 shell、不 spawn `.cmd/.bat/.ps1`；二进制按 `wake.binaryPath` → `config.toml` 的 `CODEX_CLI_PATH` → PATH 原生 exe → MSIX WindowsApps → 桌面用户 bin 顺序只读解析
   （win32 校验 `MZ`，PATH 仅 `.cmd/.bat` 跳过并提示改配 `binaryPath`）；线程预检只认 `session_index.jsonl` 或 `sessions/`/`archived_sessions/` 中精确 `-<threadId>.jsonl`，绝不按 mtime 猜 guardian；
@@ -418,8 +445,9 @@
   `lock_corrupt`/`lock_error` 不盲轮询而转恢复卡核处锁文件或卷硬链接支持；`skipped` 带 `code:'WAKE_STOPPED'`。`--force` 只越过 `already_pushed` 窗口判断，不越过 `stopRequested`、新鲜 `in_progress`、`minIntervalMs` 与二进制/线程预检；
   `--force` 仅 `wake` 子命令允许，`status --force`/`pending --force` 等报 `WATCH_BAD_ARGS`。
 - **唤醒后成员侧闭环与错误码**：`session-wait`：通知 → `ensure` → 读取整批并保存计划 → `ack` → 按 `ack` 返回的 `nextAfterSequence` 重挂受跟踪 `wait`（不按最大序号猜）；交报告/结束回合前确认有 alive `wait`。
-  push：收到 `[agentTeamWork 新任务推送]` 短指针 → 读任务书全文 → 运行指针中的 `pending`（取 `actionableTasks` 与完整 `id`）→ 保存计划 → `ack --notification <完整id>` → 按任务书施工与 `gate-lock` 验收
+  push：收到 `[agentTeamWork 新任务推送]` 短指针 → 运行 `pending`（推荐 `pending --brief`，需完整字段用 `pending`；两者读同一权威批次）→ 读任务书全文（路径取事件 `file`）→ 保存计划 → `ack --notification <完整id>` → 按任务书施工与 `gate-lock` 验收
   → 原子 `os.replace` 交报告到主仓 `report/` → **正常结束回合，不挂 `wait`**（同线程固定 `threadId` 滚动多轮）。manual：手动 `pending` → 保存计划 → `ack` 轮询。
+  push 指针精简后**成员侧行为规则完整落在本段**（指针只做叫醒铃）：① 批次完整 id 直接取自指针（或 `pending --brief` 的 `next: ack=<完整id>` / `--brief --json` 的 `next.ack`），`ack --notification <完整id>`；② 当 `pending` 返回 `{"status":"empty"}` 或 `pending --brief` 返回 `status=empty` 时，等 2 秒重试一次；仍 empty 说明批次已被确认，核对后直接结束回合即可；③ 若返回 `superseded`，按 `supersededBy` 读取新批次再 `ack`；`already_acknowledged` 表示已确认（仅未知/伪造 id 报 `WATCH_ACK_MISMATCH`，不盲目循环 ack）；④ 执行顺序以 `pending`（或 `pending --brief` 的 `actionable`（文本 `actionable:`）/`blocked` 与 `active` 计数）的当前权威批次与任务书为准：`actionableTasks`/`currentAssignments` 与 `actionHint` 给出顺序，前序未交报告不要并发多链；⑤ 严格按任务书基线与边界施工，报告原子写入主仓 `report/` 后正常结束回合，本会话内不挂也不应运行 `mailbox-watch.mjs wait`（会被拒 `WATCH_WAIT_NOT_EXPECTED`；`--brief`/`pending` 的 empty 才可结束回合且无需 `ack`）。
   `ack`：`already_acknowledged` 幂等；`superseded` 读 `supersededBy` 并显式 `ack` 新 id；仅未知/伪造 id 报 `WATCH_ACK_MISMATCH`，不盲目循环 ack。
   错误码：push/manual 身份运行 `wait` 首行即 `WATCH_WAIT_NOT_EXPECTED`（exit 1，优先于 `--after-sequence` 校验与 stop 检查）；`wake` 子命令非 push 身份报 `WAKE_NOT_CONFIGURED`（CLI 直接 stderr `watch_error=WAKE_NOT_CONFIGURED`、exit 1、stdout 为空且不写推送审计；库函数 `executeManualWake` 返回结构化 `failed` 并写审计）；
   `WAKE_BINARY_NOT_FOUND`/`WAKE_THREAD_NOT_FOUND`/`WAKE_SPAWN_FAILED`/`WAKE_TIMEOUT`/`WAKE_LEDGER_UNREADABLE`/`WATCH_STATE_CORRUPT`/`WATCH_ACK_CORRUPT` 等进入 `failed`（exit 1）；
@@ -563,11 +591,13 @@
   `ROADMAP_ARCHIVED_BUT_OPEN` 属于活路线图上仍需主脑收尾清理的非归档 warning（在普通 check-roadmap 中非 strict 不红，但确属待办），
   默认**保留为 warning** 不塞入审计桶。需要把归档审计也升级为告警时显式加 `doctor --audit`（审计项按 warning 计入 summary 与退出码）。
   对只读的旧版仓内 `chain-status` 缺 `blocking` 字段时，`doctor` 回退按 `status === '异常'` 兼容解释。
-- **紧凑查询 flag（v0.7.0 阶段 A，纯增量；默认输出逐字节不变）**：
-  - `chain-status --active`：只保留含活跃条目（`entries` 中有 `area === 'active'`）的链，每个 scope 过滤后重算 `blockingCount`/`hasBlockingAbnormal`；`--json` 下 `chains` 为子集而 `archiveWarnings` 数组不变（`scope.problems`/`warnings` 也不动），`hasError` 与退出码与不加 `--active` 一致；先执行 `--chain` 过滤，`--active --chain <纯归档链>` 报 `CHAIN_NOT_FOUND`。`--active=...` 赋值形式报 `CHAIN_BAD_ARGS`。
-  - `chain-status --compact-warnings`：仅文本输出有效，跳过逐条归档审计提示，若该 scope 的 `archiveWarnings` 非空则输出一行 `` ~ CHAIN_ARCHIVE_SUMMARY: 共 N 条归档审计提示（去掉 --compact-warnings 查看明细） ``；N 为当前 scope 输出 `archiveWarnings` 数组条数（`--active` 不缩小它，与 `--chain` 组合时按 `--chain` 过滤后计）。与 `--json` 同用报 `CHAIN_BAD_ARGS`；`--compact-warnings=...` 同样报 `CHAIN_BAD_ARGS`。默认不带新 flag 时文本与 `--json` 输出逐字节不变。
+- **默认紧凑文本与紧凑查询 flag（v0.7.0 阶段 A 引入 flag、阶段 B 默认文本翻转；`--json` 默认全量不变）**：
+  - **`chain-status` 默认文本（v0.7.0 阶段 B）**：只逐行打印含活跃条目（`entries` 中有 `area === 'active'`）的链，纯归档链折叠为一行 `（纯归档链 N 条已折叠；全量列表用 --json）`（N>0 时），`archiveWarnings` 默认折叠为一行 `~ CHAIN_ARCHIVE_SUMMARY: 共 N 条归档审计提示（明细用 --json 查看全量）`；`problems` 与非归档 `warnings` 仍逐条输出；退出码逻辑不变。全量链列表与全量 `archiveWarnings` 用 `chain-status --json`（**`--json` 默认全量输出永远不变**：`chains` 含纯归档链、`archiveWarnings` 全量、无默认新增字段；不新增 `--all`）。
+  - `chain-status --active`：只保留含活跃条目（`entries` 中有 `area === 'active'`）的链，每个 scope 过滤后重算 `blockingCount`/`hasBlockingAbnormal`；`--json` 下 `chains` 为子集而 `archiveWarnings` 数组不变（`scope.problems`/`warnings` 也不动），`hasError` 与退出码与不加 `--active` 一致；先执行 `--chain` 过滤，`--active --chain <纯归档链>` 报 `CHAIN_NOT_FOUND`。**显式 `--active` 保持旧版文本输出**（归档审计提示仍逐条明细，除非同时加 `--compact-warnings`）。`--active=...` 赋值形式报 `CHAIN_BAD_ARGS`。
+  - `chain-status --compact-warnings`：仅文本输出有效，跳过逐条归档审计提示，若该 scope 的 `archiveWarnings` 非空则输出一行 `` ~ CHAIN_ARCHIVE_SUMMARY: 共 N 条归档审计提示（去掉 --compact-warnings 查看明细） ``（显式 `--active` 旧行为）／默认紧凑文本为 `（明细用 --json 查看全量）`；N 为当前 scope 输出 `archiveWarnings` 数组条数（`--active` 不缩小它，与 `--chain` 组合时按 `--chain` 过滤后计）。与 `--json` 同用报 `CHAIN_BAD_ARGS`；`--compact-warnings=...` 同样报 `CHAIN_BAD_ARGS`。
+  - `--chain <基名>`：文本打印该链（不折叠被 `--chain` 选中的链，即使纯归档），与 `--active` 组合无结果仍按既有 `CHAIN_NOT_FOUND`。
   - 参数范围：`chain-status` 不接受 `--audit` 参数（该参数仅属于 `doctor`）。
-- **`doctor --compact`（文本专用，与 `--json` 互斥报 `DOCTOR_BAD_ARGS`；允许 `--compact --audit`）**：在 `report.chain.state === 'ok'` 时只打印 `hasActive === true` 的链行（某 scope 过滤后 0 行不留占位；全部 scope 合计 0 行且链总数 >0 时输出一行 `  （纯归档链已折叠；全量列表用 --json 或去掉 --compact）`）；`auditNotes` 非空时折叠为一行 `auditNotes: N 条（仅审计，不计入默认退出码；明细请去掉 --compact 或用 --json 查看全量）`，不展开前 20 条，空时不输出；头部 `chain:` 汇总行、`issues`/`watchers`/`note:` 段、`summary` 与 `exitCode` 均不变。`doctor --json` 每条链只增布尔键 `hasActive`（旧版 `chain-status` 输出缺 `entries` 时回落 `true` fail-visible）。`--audit` 是把归档审计升级为 warning 计入 `issues`/`summary`/退出码（文本 `issues` 块显示），与 `--compact` 组合时剩余 info 审计仍折叠；`--audit` 不用于展开 `auditNotes` 明细——查看明细请去掉 `--compact` 或用 `doctor --json`。
+- **`doctor` 默认文本即紧凑行动视图（v0.7.0 阶段 B；`doctor --compact` 仍接受且与默认输出逐字节一致，与 `--json` 互斥报 `DOCTOR_BAD_ARGS`；允许 `--compact --audit`）**：在 `report.chain.state === 'ok'` 时只打印 `hasActive === true` 的链行（某 scope 过滤后 0 行不留占位；全部 scope 合计 0 行且链总数 >0 时输出一行 `  （纯归档链已折叠；全量列表用 --json 或去掉 --compact）`）；`auditNotes` 非空时折叠为一行 `auditNotes: N 条（仅审计，不计入默认退出码；明细请去掉 --compact 或用 --json 查看全量）`，不展开明细，空时不输出；头部 `chain:` 汇总行、`issues`/`watchers`/`note:` 段、`summary` 与 `exitCode` 均不变。全量链列表与 `auditNotes` 明细用 `doctor --json`（**`doctor --json` 默认全量不变**、只增键：每条链只增布尔键 `hasActive`，旧版 `chain-status` 输出缺 `entries` 时回落 `true` fail-visible；注意移除 `--compact` **不会**展开默认文本，上述折叠提示中的「去掉 --compact」仅为阶段 A 兼容保留字样，查全量一律用 `--json`）。`--audit` 是把归档审计升级为 warning 计入 `issues`/`summary`/退出码（文本 `issues` 块显示），与 `--compact` 组合时剩余 info 审计仍折叠；`--audit` 不用于展开 `auditNotes` 明细——查看明细请用 `doctor --json`。
 - 事项完成只以出口验收并撤出活路线图为准。路线治理的三层模型、活路线图约定与
   归档撤出见可选模块 `docs/roadmap.md`（配置 `roadmap` 块启用）；不启用该模块的
   项目路线图治理自择，任务书/报告的路线坐标三行仍为必录。

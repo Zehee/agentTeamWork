@@ -455,3 +455,8 @@
 - 字符预算测试断言执行者单轮框架文本输入（紧凑指针 + `pending --brief` 文本）**≤ 2.5k 字符**（典型目标 ~1–1.5k），主脑默认紧凑巡检文本 **≤ 3k 字符**（按 20 活跃链 + 500 归档链夹具实测锁定）。
 - `fresh` 幂等顺序测试（剥旧 `fresh` 键后 id 与无 `fresh` 基线完全一致、旧 `fresh:true` 合并后正确覆写为 `false`、交付与持久化同数组、`retry:true` 全 `fresh:false` 时 `--brief` 仍列全量待办且带 `next.ack` 不输出 empty）；`lastAck` 乱序 ack 历史取 `sequence` 最大项；指针新断言与 `wkiAssertQueueArgv` 新片段全过，protocol 中迁移的 empty 重试/superseded/不并发/不挂 wait 规则存在性断言通过；`ensure` 的 `next` 原字符串精确断言原样通过（只增 `nextAction` 且三态 `afterSequence` 符合契约）。
 - 四套件干净全量全绿；代码 diff 独立评审闭合；**`v0.7.0` 发版前 GitHub Actions 全矩阵（含 macos-15-intel Node 18/24）真实全绿**后打注解 tag `v0.7.0` 与 GitHub Release。
+
+### 阶段 B 实现评审收口注记（v2.2.1，仅精确化落地细节，不改基线与架构决策）
+- `pending --brief` report 模式 `next.file`：仅取批内报告事件（`kind === 'report'`、非 `<mailbox>` 链、非 `mailbox_problem*`）的 `file`，优先未归档且非 `cancel_requested` 的报告，其次未归档报告，再次其余报告事件，无则 `-`；绝不取 `mailbox_problem` 的目录 `file` 或无关批首事件顶替。`docs/protocol.md` 按此口径写明。
+- `--brief --json` 的 `do` 元素在既有字段外保留 `taskname`、非空 `problem` 与 `abnormal`（仅 `true` 时附 `abnormal:true`）；`cancel_requested` 恒带 `cancelReason` 键（事件缺键时补 `null`）。`excerpt`/`truncated` 不在 `--brief` 重复附带（需完整摘录读默认无 flag `pending`），已在协议明示。
+- `buildPointerText` 缺省/空 `notificationId` 回退占位 `id=-`（正常路径恒为 `nf-...`）。`init` `nextActions` 自检行括号说明更新为「`--json` 默认全量输出不变，默认文本已为紧凑视图」（保留 `--compact` 命令子串兼容）。`doctor` 折叠提示保留阶段 A 原字样，协议注明「去掉 `--compact` 不会展开默认文本，查全量一律用 `--json`」。

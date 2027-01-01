@@ -19,7 +19,8 @@
 // 用法：
 //   node doctor.mjs [--dir <repo>] [--json] [--audit] [--compact]
 // --audit：把默认只作 info 审计备注的归档历史提示升级为 warning（计入 summary.warnings 与退出码 1）。
-// --compact：文本输出折叠纯归档链行与 auditNotes 明细（与 --json 互斥；明细用 --json 或去掉 --compact 查看全量）。
+// 默认文本即紧凑行动视图（v0.7.0 阶段 B 起）：折叠纯归档链行与 auditNotes 明细；全量链列表与 auditNotes 明细用 --json 查看（--json 默认全量不变）。
+// --compact：保留兼容（与默认文本逐字节一致；与 --json 互斥报 DOCTOR_BAD_ARGS）。
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1143,7 +1144,7 @@ function collectReport(mainRoot, targetDir, options = {}) {
 }
 
 function formatReport(report, options = {}) {
-  const compact = options.compact === true;
+  const compact = options.compact !== false;
   const lines = [];
   const allIssues = report.issues ?? [];
   const actionIssues = report.actionIssues ?? allIssues.filter((item) => item.severity !== 'info');
@@ -1302,7 +1303,7 @@ function main() {
   const report = located.ok
     ? collectReport(located.root, targetDir, { audit: options.audit })
     : notInRepoReport(targetDir, located.detail);
-  process.stdout.write(`${options.json ? JSON.stringify(report, null, 2) : formatReport(report, { compact: options.compact })}\n`);
+  process.stdout.write(`${options.json ? JSON.stringify(report, null, 2) : formatReport(report)}\n`);
   return report.summary.exitCode;
 }
 

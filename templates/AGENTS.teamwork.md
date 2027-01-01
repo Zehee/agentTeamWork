@@ -45,8 +45,8 @@
   `manual-pending`（只允许 `kind`；`executor`/`coordinator` 可声明）；`subagent` 禁配 `wake`，校验细则见 `docs/protocol.md` §5。
 - **push 与 manual-pending 成员不挂也不运行 `wait`**（该模式 `wait` 会被拒并返回 `WATCH_WAIT_NOT_EXPECTED`）：
   push 布防 = worker `ensure` + `doctor` 该成员 `push-armed`（`armed:true`、`waitExpected:false`），无需会话 `wait`；
-  收到 `[agentTeamWork 新任务推送]` 后：读任务书全文 → `pending`（取 `actionableTasks` 与完整 `id`）→ 保存计划
-  → 对已读批次 `ack --notification <完整id>` → 按任务书施工与 `gate-lock` 验收 → 原子 `os.replace` 交报告到主仓 `report/`
+  收到 `[agentTeamWork 新任务推送]` 后：先运行 `pending`（或 `pending --brief`）取完整批次 `id` 与任务书 `file`
+  → 读任务书全文 → 保存计划 → 对已读批次 `ack --notification <完整id>` → 按任务书施工与 `gate-lock` 验收 → 原子 `os.replace` 交报告到主仓 `report/`
   → 正常结束回合不挂 `wait`。推送只是叫醒铃（queued ≠ consumed，休眠/断网恢复后队列自消费）；改 `wake` 须按 `stop --agent` → 编辑名册
   → `init` → commit 配置与 AGENTS → `ensure` 顺序，否则旧文案会催挂 `wait`。`wake-blocked` 修配置/核对 `threadId`，
   `push-failed` 用 `mailbox-watch.mjs wake --agent <花名>` 补推（只认 `status==='pushed'`，不盲轮询）；

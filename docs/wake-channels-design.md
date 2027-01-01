@@ -8,6 +8,8 @@
 > 本契约定义**名册 `wake` 配置、布防模式分层、`doctor` 判定、推送触发与持久化、主脑恢复分派、
 > AGENTS 生成与测试契约**。信箱 `pending` / `ack` / outbox / 序号 / 换代锁语义一律不改。
 >
+> **v0.7.0 演进注记**：push 指针文本、成员侧 `pending`/`--brief` 闭环、`formatMailboxEvent` 默认紧凑格式已按 `docs/anti-accumulation-design.md`（§5）升级，现行契约以 `docs/protocol.md` 为准；下文 §3/§4 中 v0.6.0 指针模板与成员闭环顺序保留作历史记录。
+>
 > **版本沿革**
 > - v1（草案）→ v2（第一轮闭合）：确立 `WAKE_KIND_META`、三模式 `doctor` 矩阵、`confirm` 后推送、按文件名与注解
 >   `schedulable` 触发、压制表接棒、`WAKE_KIND_META` 驱动 AGENTS/护栏方向。第一轮评审的字段误用、WindowsApps 路径、
@@ -833,3 +835,10 @@ decideAutoWake({ event, suppressionEntries, now = Date.now(), previousHasRecord 
 遵循仓库既有规则（`memory/rules/atw-review-until-closed-before-release` 与 `macos-ci-required-for-release`）：
 设计稿经原三位独立评审 `resume` 复审至全部明确「无未闭合项」；实现完成后对代码 diff 再走独立 sub 评审并 `resume` 复审至无未闭合项；
 本地四套件（smoke / lifecycle / watcher / integration）全绿且 README 计数自洽；GitHub macOS CI 通过后随下一正式版本发布。
+
+## 附：v0.7.0 指针与信息契约变更注记
+
+- **push 指针最小化**：唤醒文本改为「唤醒头 `[agentTeamWork 新任务推送]` + 完整 `notificationId` 与批次 `sequence` + 一行可执行 `pending` 命令（含 `--work-root`/`--state-dir`/非默认 `--config`/`--mailbox-root` 透传）+ 至多一行极短提醒」；任务书路径列表不再列在指针中，改由 `pending` 返回的事件 `file` 获取。
+- **成员侧闭环**：由「读任务书 → `pending`」改为「先运行 `pending`（推荐 `pending --brief`，需完整字段用 `pending`）→ 读任务书全文 → 保存计划 → `ack --notification <完整id>` → 施工 → 原子报告到主仓 `report/` → 结束回合不挂 `wait`」；v0.6.0 指针里的 empty 重试（双格式）、`superseded`/`already_acknowledged`、执行顺序与「不挂 `wait`」规则已完整迁入 `docs/protocol.md` §5。
+- **默认文本紧凑化**：`formatMailboxEvent` 默认输出改为紧凑重排（异常/取消在前、去 64 位 hash、结构化 `next: ack=<id>|none wait_after=<seq>`）；`pending --brief`、`ensure.nextAction`、`status.lastAck` 为新增增量能力；`chain-status`/`doctor` 默认文本即紧凑视图，全量用 `--json`（`--json` 默认全量不变）。
+- 现行契约以 `docs/protocol.md` 与 `docs/anti-accumulation-design.md` 为准；本文档 §3/§4 的 v0.6.0 指针模板与成员闭环顺序保留作历史记录。

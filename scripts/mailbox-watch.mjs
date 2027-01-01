@@ -265,6 +265,16 @@ export async function scanMailboxOnce({
   return delivery;
 }
 
+/** 事件展示排序：异常最前 → 取消 → 更新/返工 → 新增/追加 → 其余（notice_expired 最末）。 */
+function mailboxEventDisplayPriority(event) {
+  if (event.abnormal === true) return 0;
+  if (event.action === 'cancel_requested' || event.lifecycle === 'cancel_requested') return 1;
+  if (event.action === 'notice_expired') return 5;
+  if (event.action.endsWith('_updated') || event.action.endsWith('_rework')) return 2;
+  if (event.action.endsWith('_appended') || event.action.startsWith('new_')) return 3;
+  return 4;
+}
+
 export function formatMailboxEvent(event) {
   const events = event.events ?? [];
   const freshEvents = event.isRetry ? events : (event.freshEvents ?? events);
@@ -273,15 +283,21 @@ export function formatMailboxEvent(event) {
   const cancelled = freshEvents.filter((item) => item.action === 'cancel_requested').length;
   const notices = freshEvents.filter((item) => item.action === 'notice_added').length;
   const expiredNotices = freshEvents.filter((item) => item.action === 'notice_expired').length;
+  const actionable = Array.isArray(event.actionableTasks) ? event.actionableTasks : [];
   const lines = [
     `notification=${event.notificationId ?? 'legacy'} sequence=${event.sequence ?? 0} agent=${event.agent} mode=${event.mode} retry=${event.isRetry === true}`,
-    `new_${event.mode}=${events.length === 0 ? event.fresh.length : added} total_${event.mode}=${event.total} updated_${event.mode}=${updated} cancelled=${cancelled} active=${event.currentAssignments?.length ?? event.total} notices=${notices} expired_notices=${expiredNotices}`,
+    `new_${event.mode}=${events.length === 0 ? event.fresh.length : added} total_${event.mode}=${event.total} updated_${event.mode}=${updated} cancelled=${cancelled} active_count=${event.currentAssignments?.length ?? event.total} actionable_tasks=${actionable.join(',') || '-'} notices=${notices} expired_notices=${expiredNotices}`,
   ];
-  for (const item of events) {
+  for (const problem of event.problems ?? []) lines.push(`warning=${problem.code}:${problem.detail}`);
+  const ordered = [...events].sort((left, right) => mailboxEventDisplayPriority(left) - mailboxEventDisplayPriority(right)
+    || String(left.chain ?? '').localeCompare(String(right.chain ?? ''))
+    || String(left.name ?? '').localeCompare(String(right.name ?? '')));
+  for (const item of ordered) {
     const fields = [
       `action=${item.action}`,
       `chain=${item.chain}`,
       `version=${item.version ?? 'unknown'}`,
+      item.lifecycle ? `lifecycle=${item.lifecycle}` : null,
       item.previousVersion ? `supersedes=${item.previousVersion}` : null,
       item.baseline ? `baseline=${item.baseline}` : null,
       item.baselineRelation && item.baselineRelation !== 'unknown' ? `baseline_relation=${item.baselineRelation}` : null,
@@ -296,29 +312,28 @@ export function formatMailboxEvent(event) {
       item.kind === 'notice' ? `expired=${item.expired === true}` : null,
     ].filter(Boolean);
     lines.push(fields.join(' '));
-    lines.push(`taskname=${item.taskname ?? item.chain}`);
-    lines.push(`${item.kind === 'notice' ? 'notice' : event.mode}_file=${item.file}`);
+    const tasknameField = `taskname=${item.taskname ?? item.chain ?? '-'}`;
+    if (item.file) {
+      lines.push(`${item.kind === 'notice' ? 'notice' : event.mode}_file=${item.file} ${tasknameField}`);
+    } else {
+      lines.push(tasknameField);
+    }
     if (item.kind === 'notice') {
-      lines.push(`notice_hash=${item.hash}`);
       lines.push(`notice_excerpt=${JSON.stringify(item.excerpt ?? '')}${item.truncated ? ' truncated=true' : ''}`);
     }
   }
   if (events.length === 0) {
     for (const entry of event.fresh) {
-      lines.push(`taskname=${entry.taskname}`);
-      lines.push(`${event.mode}_file=${path.join(event.directory, entry.name)}`);
+      lines.push(`fresh=${entry.action} taskname=${entry.taskname} ${event.mode}_file=${path.join(event.directory, entry.name)}`);
     }
   }
-  for (const assignment of event.currentAssignments ?? []) {
-    lines.push(`current=${assignment.chain} version=${assignment.version} baseline=${assignment.baseline ?? 'unknown'} state=${assignment.state}`);
-  }
-  for (const problem of event.problems ?? []) lines.push(`warning=${problem.code}:${problem.detail}`);
   if (typeof event.actionHint === 'string' && event.actionHint !== '') {
     lines.push(`action_hint=${event.actionHint}`);
   }
+  const sequence = event.sequence ?? 0;
   lines.push(event.ackRequired === false
-    ? `next=读取当前任务列表并完成调度（该通知无需 ack）；随后 wait --after-sequence ${event.sequence ?? 0}`
-    : `next=读取当前任务列表并完成调度；接住整批后执行 mailbox-watch ack --notification ${event.notificationId}，随后以 ack 返回的 nextAfterSequence 执行 wait --after-sequence <nextAfterSequence>`);
+    ? `next: ack=none wait_after=${sequence}`
+    : `next: ack=${event.notificationId} wait_after=${sequence}`);
   return lines.join('\n');
 }
 
@@ -1161,6 +1176,12 @@ export async function ensureReport(statePath, baselineState, delivered = null, w
     next: ensureNextHint(sequence, pendingId, pendingSequence),
   };
   if (!waitExpected) result.next = ensurePassiveHint(sequence, pendingId, pendingSequence);
+  result.nextAction = waitExpected
+    ? {
+      action: 'rearm_wait',
+      afterSequence: pendingId && Number.isInteger(pendingSequence) ? pendingSequence : null,
+    }
+    : { action: 'passive_poll' };
   return result;
 }
 
@@ -1538,16 +1559,199 @@ async function awaitSuccessor(stateDir, mode, agent, statePath, caller) {
   return readWorkerLockWithRetry(stateDir, mode, agent);
 }
 
+/* ---------- pending --brief 紧凑三问视图（v0.7.0 阶段 B） ----------
+   数据源与默认 pending 同为 pendingForRead（实时重算），三问顺序：异常 → 全部未 ack 待办/阻塞
+   → 结构化下一步参数。do 始终列出全部未 ack 事件（绝不按 fresh 过滤）；fresh 只是变化标记。 */
+const BRIEF_EVENT_EXTRA_KEYS = [
+  'round', 'revision', 'lifecycle', 'previousVersion', 'previousFile', 'previousArchived',
+  'supersedes', 'baseline', 'baselineRelation', 'disposition', 'changeReason', 'impact',
+  'cancelReason', 'schedulable', 'blockingChains', 'blockingTasks', 'blockingTasksTotal',
+  'abnormal', 'problem', 'taskname',
+];
+
+function briefSingleLine(value) {
+  return String(value ?? '').replace(/[\r\n]+/g, ' ').trim();
+}
+
+function briefEventGroup(event) {
+  if (event.action === 'cancel_requested' || event.lifecycle === 'cancel_requested') return 0;
+  if (event.action.endsWith('_updated') || event.action.endsWith('_rework')) return 1;
+  if (event.action.endsWith('_appended') || event.action.startsWith('new_')) return 2;
+  return 3;
+}
+
+function briefAnomalySummaries(sortedEvents) {
+  const out = [];
+  for (const event of sortedEvents) {
+    if (event.action === 'cancel_requested') continue;
+    let summary = null;
+    if (event.action === 'mailbox_problem' && event.problem && typeof event.problem === 'object') {
+      summary = briefSingleLine(`${event.problem.code ?? 'MAILBOX_PROBLEM'}: ${event.problem.detail ?? ''}`);
+    } else if (event.abnormal === true) {
+      summary = briefSingleLine(`${event.action} ${event.chain ?? '-'} ${event.version ?? '-'}`);
+    }
+    if (summary && !out.includes(summary)) out.push(summary);
+  }
+  return out;
+}
+
+function briefNextFile(sortedEvents, pending, mode) {
+  if (mode === 'task') {
+    const target = Array.isArray(pending.actionableTasks) ? pending.actionableTasks[0] : null;
+    if (typeof target !== 'string' || target === '') return '-';
+    const matchEvent = sortedEvents.find((event) => event.name === target
+      || (typeof event.file === 'string' && path.basename(event.file) === target));
+    if (matchEvent?.file) return matchEvent.file;
+    const assignments = Array.isArray(pending.currentAssignments) ? pending.currentAssignments : [];
+    const matchAssignment = assignments.find((item) => item && (item.name === target
+      || (typeof item.file === 'string' && path.basename(item.file) === target)));
+    return matchAssignment?.file || '-';
+  }
+  const reportEvents = sortedEvents.filter((event) => event.kind === 'report'
+    && event.chain !== '<mailbox>'
+    && !String(event.action ?? '').startsWith('mailbox_problem')
+    && typeof event.file === 'string' && event.file.length > 0);
+  const liveReports = reportEvents.filter((event) => event.action !== 'cancel_requested'
+    && !String(event.action).endsWith('_archived'));
+  const preferred = liveReports[0]
+    ?? reportEvents.find((event) => !String(event.action).endsWith('_archived'))
+    ?? reportEvents[0];
+  return preferred?.file || '-';
+}
+
+export function buildPendingBrief(pending, options = {}) {
+  if (!pending || typeof pending !== 'object') return { status: 'empty' };
+  const mode = pending.mode ?? options.mode ?? 'task';
+  const events = Array.isArray(pending.events) ? pending.events : [];
+  // 持久化 pendingNotification 只带 attempts（无 isRetry）；直接事件可带 isRetry，二者取其一
+  const retry = Boolean(pending.isRetry ?? ((pending.attempts ?? 0) > 1));
+  const sorted = [...events].sort((left, right) => briefEventGroup(left) - briefEventGroup(right)
+    || String(left.chain ?? '').localeCompare(String(right.chain ?? ''))
+    || String(left.name ?? '').localeCompare(String(right.name ?? '')));
+  const blockedChains = [];
+  for (const event of events) {
+    if (!Array.isArray(event.blockingChains)) continue;
+    for (const chain of event.blockingChains) {
+      if (typeof chain === 'string' && !blockedChains.includes(chain)) blockedChains.push(chain);
+    }
+  }
+  const active = Array.isArray(pending.currentAssignments) ? pending.currentAssignments.length : 0;
+  const actionable = mode === 'task' && Array.isArray(pending.actionableTasks) ? [...pending.actionableTasks] : [];
+  const next = { ack: pending.id ?? null };
+  if (options.waitExpected !== false && Number.isInteger(pending.sequence)) next.wait_after = pending.sequence;
+  next.file = briefNextFile(sorted, pending, mode);
+  const doItems = sorted.map((event) => {
+    const item = { action: event.action, kind: event.kind, chain: event.chain };
+    if (event.version !== undefined) item.version = event.version;
+    if (event.name !== undefined) item.name = event.name;
+    if (event.file !== undefined) item.file = event.file;
+    if (event.hash !== undefined) item.hash = event.hash;
+    item.fresh = event.fresh !== false;
+    for (const key of BRIEF_EVENT_EXTRA_KEYS) {
+      if (!Object.prototype.hasOwnProperty.call(event, key)) continue;
+      const value = event[key];
+      if (value === undefined) continue;
+      if (key === 'abnormal' && value !== true) continue;
+      if (value === null && !(key === 'cancelReason' && event.action === 'cancel_requested')) continue;
+      item[key] = value;
+    }
+    if (event.action === 'cancel_requested' && !Object.prototype.hasOwnProperty.call(item, 'cancelReason')) {
+      item.cancelReason = null;
+    }
+    if (event.kind === 'notice') {
+      if (event.sequence !== undefined && event.sequence !== null) item.sequence = event.sequence;
+      if (event.expired !== undefined && event.expired !== null) item.expired = event.expired;
+    }
+    return item;
+  });
+  return {
+    id: pending.id ?? null,
+    sequence: Number.isInteger(pending.sequence) ? pending.sequence : null,
+    retry,
+    mode,
+    anomaly: briefAnomalySummaries(sorted),
+    do: doItems,
+    blocked: blockedChains.length > 0 ? { chains: blockedChains } : null,
+    active,
+    actionable,
+    next,
+  };
+}
+
+export function formatPendingBriefText(brief) {
+  if (!brief || brief.status === 'empty') return 'status=empty';
+  const lines = [
+    `pending id=${brief.id ?? '-'} seq=${brief.sequence ?? '-'} retry=${brief.retry === true} mode=${brief.mode}`,
+  ];
+  if (brief.anomaly.length === 0) {
+    lines.push('anomaly: none');
+  } else {
+    for (const summary of brief.anomaly) lines.push(`anomaly: ${summary}`);
+  }
+  lines.push('do:');
+  for (const item of brief.do) {
+    const fields = [
+      `action=${item.action}`,
+      `chain=${item.chain ?? '-'}`,
+      `version=${item.version ?? '-'}`,
+      `name=${item.name ?? '-'}`,
+      `file=${item.file ?? '-'}`,
+      `fresh=${item.fresh === true ? 'true' : 'false'}`,
+    ];
+    if (item.cancelReason !== undefined && item.cancelReason !== null
+        && briefSingleLine(item.cancelReason) !== '') {
+      fields.push(`cancelReason=${briefSingleLine(item.cancelReason)}`);
+    }
+    if (item.baselineRelation !== undefined && item.baselineRelation !== null
+        && item.baselineRelation !== '' && item.baselineRelation !== 'unknown') {
+      fields.push(`baselineRelation=${briefSingleLine(item.baselineRelation)}`);
+    }
+    if (typeof item.supersedes === 'string' && item.supersedes !== '') fields.push(`supersedes=${item.supersedes}`);
+    if (item.kind === 'notice') {
+      fields.push(`notice_sequence=${item.sequence ?? '-'}`);
+      fields.push(`expired=${item.expired === true}`);
+    }
+    lines.push(`  ${fields.join(' ')}`);
+  }
+  lines.push(`blocked: ${brief.blocked ? brief.blocked.chains.join(' ') : 'none'}`);
+  lines.push(`active: ${brief.active} actionable: ${brief.actionable.length > 0 ? brief.actionable.join(',') : '-'}`);
+  const nextParts = [`ack=${brief.next.ack ?? '-'}`];
+  if (Object.prototype.hasOwnProperty.call(brief.next, 'wait_after')) nextParts.push(`wait_after=${brief.next.wait_after}`);
+  nextParts.push(`file=${brief.next.file ?? '-'}`);
+  lines.push(`next: ${nextParts.join(' ')}`);
+  return lines.join('\n');
+}
+
+/** status.lastAck：仅从已读出的 state.acknowledgementHistory 取 sequence 最大项（并列取靠后），纯 state 派生。 */
+function lastAckFromState(state) {
+  const history = Array.isArray(state?.acknowledgementHistory) ? state.acknowledgementHistory : [];
+  let latest = null;
+  for (const item of history) {
+    if (!item || typeof item.notificationId !== 'string'
+        || !Number.isInteger(item.sequence) || item.sequence < 0) continue;
+    if (latest === null || item.sequence >= latest.sequence) {
+      latest = { notificationId: item.notificationId, sequence: item.sequence };
+    }
+  }
+  return latest;
+}
+
 const KNOWN_FLAGS = new Set([
   '--config', '--mode', '--agent', '--mailbox-root', '--state-dir', '--interval-ms',
   '--ack-retry-ms', '--notification', '--after-sequence', '--json', '--auto-rearm', '--no-auto-rearm',
-  '--work-root', '--takeover-wait', '--allow-concurrent-wait', '--force', '--apply',
+  '--work-root', '--takeover-wait', '--allow-concurrent-wait', '--force', '--apply', '--brief',
 ]);
 
 /** 未知参数 fail-closed：拼错的身份参数曾静默回落主树身份（与红线相悖，R8 P1）。 */
 function assertKnownFlags(args, command = null) {
   if (command !== 'wake' && args.some((item) => item === '--force' || item.startsWith('--force='))) {
     fail('WATCH_BAD_ARGS', '--force 仅 wake 子命令支持');
+  }
+  if (args.some((item) => item.startsWith('--brief='))) {
+    fail('WATCH_BAD_ARGS', '--brief 不接受赋值参数');
+  }
+  if (command !== 'pending' && args.includes('--brief')) {
+    fail('WATCH_BAD_ARGS', '--brief 仅 pending 子命令支持');
   }
   if (command !== 'gc' && args.some((item) => item === '--apply' || item.startsWith('--apply='))) {
     fail('WATCH_BAD_ARGS', '--apply 仅 gc 子命令支持');
@@ -2160,6 +2364,14 @@ async function main() {
         return pending;
       }
     })();
+    if (command === 'pending' && args.includes('--brief')) {
+      const brief = buildPendingBrief(pendingForRead, {
+        mode,
+        waitExpected: resolveWaitExpected(config, mode, agent),
+      });
+      console.log(wantJson ? JSON.stringify(brief) : formatPendingBriefText(brief));
+      return 0;
+    }
     const result = command === 'pending' ? pendingForRead : {
       agent,
       mode,
@@ -2192,6 +2404,7 @@ async function main() {
         legacy: handoverState.kind === 'legacy',
       },
       handoverCorrupt: handoverState.kind === 'corrupt',
+      lastAck: lastAckFromState(state),
     };
     console.log(JSON.stringify(result ?? { status: 'empty' }, null, 2));
     return 0;

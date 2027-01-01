@@ -69,7 +69,7 @@ export function sameMailboxScope(existingScope, expectedScope) {
 
 const DEFAULT_ACK_RETRY_MS = 60_000;
 const NOTIFICATION_HISTORY_LIMIT = 100;
-const NOTICE_EXCERPT_LIMIT = 4000;
+const NOTICE_EXCERPT_LIMIT = 1000;
 export const BLOCKING_TASKS_DISPLAY_LIMIT = 10;
 
 async function listFiles(directory, optional = false) {
@@ -1178,15 +1178,18 @@ function eventPriority(event) {
   return 4;
 }
 
-function mergeEvents(pendingEvents, newEvents) {
-  const result = new Map();
-  const keyFor = (event) => event.kind === 'notice'
+function mergeEventKey(event) {
+  return event.kind === 'notice'
     ? `${event.kind}:${event.name}`
     : event.chain === '<mailbox>'
       ? `${event.kind}:${event.chain}:${event.action}:${event.problem?.code ?? ''}:${event.problem?.detail ?? ''}`
       : `${event.kind}:${event.chain}`;
-  for (const event of pendingEvents) result.set(keyFor(event), event);
-  for (const event of newEvents) result.set(keyFor(event), event);
+}
+
+function mergeEvents(pendingEvents, newEvents) {
+  const result = new Map();
+  for (const event of pendingEvents) result.set(mergeEventKey(event), event);
+  for (const event of newEvents) result.set(mergeEventKey(event), event);
   return [...result.values()].sort((left, right) => eventPriority(left) - eventPriority(right)
     || left.chain.localeCompare(right.chain)
     || (left.sequence ?? 0) - (right.sequence ?? 0)
@@ -1239,10 +1242,13 @@ export function createDelivery({
     mode,
   });
   const events = scheduling ? scheduling.events : mergedEvents;
+  const idEvents = events.map(({ fresh: _dropFresh, ...rest }) => rest);
   const currentAssignments = assignmentsFor(scan.current);
   const id = pending && !hasFresh
     ? pending.id
-    : notificationIdFor(previousSnapshot, scan.retained, events);
+    : notificationIdFor(previousSnapshot, scan.retained, idEvents);
+  const freshKeySet = new Set((Array.isArray(freshEvents) ? freshEvents : []).map(mergeEventKey));
+  const finalEvents = idEvents.map((item) => ({ ...item, fresh: freshKeySet.has(mergeEventKey(item)) }));
   const sequence = (state.sequence ?? 0) + 1;
   const fresh = (hasFresh ? freshEvents : events).map((event) => ({
     name: event.name,
@@ -1260,7 +1266,7 @@ export function createDelivery({
     total: currentAssignments.length,
     fresh,
     freshEvents,
-    events,
+    events: finalEvents,
     currentAssignments,
     ...(scheduling ? {
       remainingActiveTasks: scheduling.remainingActiveTasks,
@@ -1342,7 +1348,7 @@ export function createDelivery({
     latest.pendingNotification = requireAck ? {
       id,
       sequence,
-      events,
+      events: finalEvents,
       currentAssignments,
       ...(scheduling ? {
         remainingActiveTasks: scheduling.remainingActiveTasks,

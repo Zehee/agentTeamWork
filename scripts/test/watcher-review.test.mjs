@@ -27,6 +27,13 @@ import * as cfgA from '../lib/teamwork-config.mjs';
 import * as snapA from '../lib/mailbox-snapshot.mjs';
 import * as watchA from '../mailbox-watch.mjs';
 import * as csA from '../chain-status.mjs';
+import * as sbS from '../lib/mailbox-snapshot.mjs';
+import * as sbWake from '../lib/wake.mjs';
+import * as sbWatch from '../mailbox-watch.mjs';
+import * as sbChain from '../chain-status.mjs';
+import * as sbCfg from '../lib/teamwork-config.mjs';
+import * as sbInit from '../init.mjs';
+import * as sbProto from '../lib/task-protocol.mjs';
 
 const scriptsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const watchScript = path.join(scriptsDir, 'mailbox-watch.mjs');
@@ -165,7 +172,8 @@ test('notice 允许缺号但拒绝动态序号倒退，文本输出携带完整�
   const output = formatMailboxEvent(delivery.event);
   assert.match(output, /notices=1/);
   assert.match(output, /notice_file=.*-notice2\.md/);
-  assert.match(output, /notice_hash=[a-f0-9]{64}/);
+  assert.match(output, /notice_sequence=2/);
+  assert.equal(output.includes('notice_hash='), false, '紧凑事件文本不再打印 64 位 notice_hash');
   assert.match(output, /notice_excerpt=.*pause pytest/);
   await delivery.confirm();
 
@@ -4165,8 +4173,10 @@ test('runWakeHook：confirm 落盘后 direct 推送、argv/指针文本与 ok �
   assert.deepEqual(calls[0].argv.slice(0, 4), ['queue', '--thread', wkwThreadV7, '--message']);
   assert.equal(calls[0].argv.length, 5, '未配 extraArgs 时默认 argv 恰好 5 项（无 --resume）');
   const text = calls[0].argv[4];
-  assert.equal(text.includes(taskFile) || text.includes(wakeW.toPosixPath(taskFile)), true, '指针文本应含任务书路径');
-  assert.equal(text.includes('task-beta-boss@codex.md'), true);
+  assert.equal(text.trimEnd().split('\n').length, 3, '新指针固定 3 行');
+  assert.equal(text.includes(`id=${event.notificationId}`), true, '指针首行应含完整批次 id');
+  assert.equal(text.includes('pending --mode task --agent codex'), true, '指针第二行应为 pending 拉取命令');
+  assert.equal(text.includes(taskFile), false, '新指针不再内嵌任务书路径');
   assert.equal(text.includes('mailbox-watch.mjs'), true);
   assert.equal(text.includes('--work-root'), true);
   assert.equal(text.includes('--state-dir'), true);
@@ -5058,7 +5068,8 @@ test('wake 契约补测④（N5-1）：P1 failed 后插队 notice 按全批事�
   assert.equal(pushed.result, 'pushed', JSON.stringify(pushed));
   assert.equal(pushed.reason, 'direct');
   assert.equal(calls.length, 1, 'P1 failed 不算已妥善处理，插队 notice 批须从 event.events 重算补推 C');
-  assert.ok(calls[0][4].includes('task-gamma-boss@codex.md'), calls[0][4]);
+  assert.ok(calls[0][4].includes(`id=${idP2}`) && calls[0][4].includes('pending --mode task'), calls[0][4]);
+  assert.ok(pushed.targetFiles.some((file) => String(file).includes('task-gamma-boss@codex.md')), JSON.stringify(pushed.targetFiles));
   const recP2 = wkwReadJson(wakeW.wakeRecordPathFor(fx.watchStateDir, idP2));
   assert.equal(recP2.status, 'ok');
 
@@ -5173,7 +5184,8 @@ test('wake 契约补测⑧（N6-1）：handoff spawn rc=1 提交 failed 保留 B
   assert.equal(retriedHandoff.result, 'pushed', JSON.stringify(retriedHandoff));
   assert.equal(retriedHandoff.reason, 'handoff');
   assert.equal(argvList.length, 2, 'H1 failed + P2 后 handoff 恰补推 B 1 次（合计 spawn 2 次）');
-  assert.ok(argvList[1][4].includes('task-beta-boss@codex.md'));
+  assert.ok(argvList[1][4].includes('pending --mode task') && argvList[1][4].includes(`id=${idH2}`), argvList[1][4]);
+  assert.ok(retriedHandoff.targetFiles.some((file) => String(file).includes('task-beta-boss@codex.md')), JSON.stringify(retriedHandoff.targetFiles));
   assert.deepEqual(wakeW.readSuppressionEntries(fx.watchStateDir, 'task', 'codex').entries, [], '推送成功后 B 压制项应清空');
 });
 
@@ -6349,10 +6361,12 @@ test('阶段 A chain-status CLI --active/--compact-warnings/参数守卫/--chain
 
   const def = run(base);
   assert.equal(def.status, 0, def.stderr);
-  assert.match(def.stdout, /归档完成 done/);
-  assert.match(def.stdout, /已取消.*gone/);
-  assert.match(def.stdout, /~ CHAIN_ARCHIVE_INCONSISTENT: /);
-  assert.match(def.stdout, /~ CHAIN_ARCHIVE_UNPARSED_FILE: /);
+  assert.match(def.stdout, /（纯归档链 3 条已折叠；全量列表用 --json）/);
+  assert.match(def.stdout, /~ CHAIN_ARCHIVE_SUMMARY: 共 2 条归档审计提示（明细用 --json 查看全量）/);
+  assert.equal(def.stdout.includes('归档完成 done'), false, '默认文本折叠纯归档链');
+  assert.equal(def.stdout.includes('已取消'), false);
+  assert.equal(def.stdout.includes('~ CHAIN_ARCHIVE_INCONSISTENT:'), false, '默认文本折叠归档审计明细');
+  assert.equal(def.stdout.includes('~ CHAIN_ARCHIVE_UNPARSED_FILE:'), false);
   assert.match(def.stdout, /待实施.*live/);
   assert.match(def.stdout, /取消待确认 cancel/);
 
@@ -6393,16 +6407,21 @@ test('阶段 A chain-status CLI --active/--compact-warnings/参数守卫/--chain
   assert.equal(compact.status, 0, compact.stderr);
   const compactSummaryLines = compact.stdout.split('\n').filter((line) => line.startsWith('~ CHAIN_ARCHIVE_'));
   assert.deepEqual(compactSummaryLines, [
-    `~ CHAIN_ARCHIVE_SUMMARY: 共 ${warningCount} 条归档审计提示（去掉 --compact-warnings 查看明细）`,
+    `~ CHAIN_ARCHIVE_SUMMARY: 共 ${warningCount} 条归档审计提示（明细用 --json 查看全量）`,
   ]);
   assert.equal(compact.stdout.includes('CHAIN_ARCHIVE_INCONSISTENT'), false);
   assert.equal(compact.stdout.includes('CHAIN_ARCHIVE_UNPARSED_FILE'), false);
-  assert.match(chainLinesOf(compact.stdout), /done/, '--compact-warnings 不隐藏链行');
+  assert.equal(chainLinesOf(compact.stdout).includes('done'), false, '默认 --compact-warnings 仍折叠纯归档链行');
 
   const compactActive = run([...base, '--active', '--compact-warnings']);
   assert.equal(compactActive.status, 0, compactActive.stderr);
   const compactActiveLines = compactActive.stdout.split('\n').filter((line) => line.startsWith('~ CHAIN_ARCHIVE_'));
-  assert.deepEqual(compactActiveLines, compactSummaryLines, '计数不随 --active 缩小');
+  assert.equal(compactActiveLines.length, 1);
+  assert.equal(
+    compactActiveLines[0],
+    `~ CHAIN_ARCHIVE_SUMMARY: 共 ${warningCount} 条归档审计提示（去掉 --compact-warnings 查看明细）`,
+    '显式 --active 保持旧提示且计数不随 --active 缩小',
+  );
   assert.equal(chainLinesOf(compactActive.stdout).includes('done'), false);
 
   const badCompactJson = run([...base, '--compact-warnings', '--json']);
@@ -6644,3 +6663,1238 @@ test('阶段 A worker 自动清扫：白名单 .tmp 与死 pid presence 清理�
   assert.equal(fs.existsSync(path.join(stateDir, 'task-neko.lock')), false, 'worker 退出后释放根锁');
 });
 
+const sbnRepoRoot = path.resolve(scriptsDir, '..');
+const sbnScriptsDir = path.join(sbnRepoRoot, 'scripts');
+const sbnThread = '01a2cb88-d06a-7960-8b8c-864dbeaf6afd';
+
+function sbnTemp(t, prefix = 'atw-sb-') {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 }));
+  return root;
+}
+
+function sbnWriteFile(file, content) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, content, 'utf8');
+  return file;
+}
+
+function sbnWriteJson(file, value) {
+  sbnWriteFile(file, `${JSON.stringify(value, null, 2)}\n`);
+  return file;
+}
+
+function sbnReadJson(file) {
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
+function sbnEnv(extra = {}) {
+  const env = { ...process.env };
+  delete env.TEAMWORK_CONFIG;
+  delete env.TEAMWORK_AGENT;
+  delete env.TEAMWORK_HOST;
+  delete env.TEAMWORK_WATCH_NO_REARM;
+  return { ...env, TEAMWORK_WATCH_NO_REARM: '1', ...extra };
+}
+
+function sbnRun(script, args, options = {}) {
+  return spawnSync(process.execPath, [path.join(sbnScriptsDir, script), ...args], {
+    cwd: options.cwd,
+    env: sbnEnv(options.env ?? {}),
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: options.timeout ?? 120_000,
+    maxBuffer: 64 * 1024 * 1024,
+  });
+}
+
+function sbnGit(cwd, args) {
+  const result = spawnSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 60_000,
+    env: {
+      ...process.env,
+      GIT_CONFIG_COUNT: '3',
+      GIT_CONFIG_KEY_0: 'user.email',
+      GIT_CONFIG_VALUE_0: 'sb@test',
+      GIT_CONFIG_KEY_1: 'user.name',
+      GIT_CONFIG_VALUE_1: 'sb',
+      GIT_CONFIG_KEY_2: 'maintenance.auto',
+      GIT_CONFIG_VALUE_2: 'false',
+    },
+  });
+  assert.equal(result.status, 0, `git ${args.join(' ')}: ${result.stderr ?? result.error?.message}`);
+  return (result.stdout ?? '').trim();
+}
+
+function sbnFlatConfig() {
+  return { agents: [{ id: 'boss', role: 'coordinator' }, { id: 'neko', role: 'executor' }] };
+}
+
+function sbnNf(ch) {
+  return `nf-${ch.repeat(20)}`;
+}
+
+function sbnCount(source, needle) {
+  return source.split(needle).length - 1;
+}
+
+function sbnMakeDirs(mailboxRoot) {
+  for (const kind of ['task', 'report']) fs.mkdirSync(path.join(mailboxRoot, kind, 'archive'), { recursive: true });
+}
+
+/** CLI 可用的临时 git 仓夹具：root = 临时 git 仓（teamwork.config.json 在根），信箱 = root/agentTeamWork。 */
+function sbnCliRepo(t, { rawConfig = sbnFlatConfig(), prefix = 'atw-sb-cli-' } = {}) {
+  const root = sbnTemp(t, prefix);
+  sbnGit(root, ['init', '-q', '-b', 'master']);
+  sbnWriteJson(path.join(root, 'teamwork.config.json'), rawConfig);
+  const mailbox = path.join(root, 'agentTeamWork');
+  sbnMakeDirs(mailbox);
+  const stateDir = path.join(root, 'state');
+  fs.mkdirSync(stateDir, { recursive: true });
+  const configPath = path.join(root, 'teamwork.config.json');
+  const config = sbCfg.loadTeamworkConfig({ mainRoot: root });
+  const run = (script, args, options = {}) => sbnRun(script, args, { cwd: root, ...options });
+  const writeTask = (name, content = '# task\n') => sbnWriteFile(path.join(mailbox, 'task', name), content);
+  const writeReport = (name, content = '# report\n') => sbnWriteFile(path.join(mailbox, 'report', name), content);
+  const writeArchiveTask = (name, content = '# archived task\n') => sbnWriteFile(path.join(mailbox, 'task', 'archive', name), content);
+  const writeArchiveReport = (name, content = '# archived report\n') => sbnWriteFile(path.join(mailbox, 'report', 'archive', name), content);
+  const archiveTask = (name) => fs.renameSync(path.join(mailbox, 'task', name), path.join(mailbox, 'task', 'archive', name));
+  return {
+    root, mailbox, stateDir, configPath, config, run, writeTask, writeReport,
+    writeArchiveTask, writeArchiveReport, archiveTask,
+  };
+}
+
+/** 纯库层信箱夹具（无 git）：mailboxRoot 含 task/report 与 archive 骨架。 */
+function sbnLibFixture(t, { prefix = 'atw-sb-lib-', rawConfig = sbnFlatConfig() } = {}) {
+  const root = sbnTemp(t, prefix);
+  const mailboxRoot = path.join(root, 'mailbox');
+  sbnMakeDirs(mailboxRoot);
+  const stateDir = path.join(root, 'state');
+  fs.mkdirSync(stateDir, { recursive: true });
+  const config = sbCfg.validateTeamworkConfig(rawConfig);
+  const writeTask = (name, content = '# task\n') => sbnWriteFile(path.join(mailboxRoot, 'task', name), content);
+  const scan = (options = {}) => sbWatch.scanMailboxOnce({
+    mode: 'task', agent: 'neko', mailboxRoot, stateDir, config, ...options,
+  });
+  return { root, mailboxRoot, stateDir, config, writeTask, scan };
+}
+
+// ---------------------------------------------------------------------------
+// 1. fresh 与 id / 同源 / 重投闭环
+// ---------------------------------------------------------------------------
+test('阶段 B fresh 标记：跨批合并覆写、id 与剥 fresh 基线一致、持久化/outbox 同源、纯重投仍全量列出未 ack 待办', async (t) => {
+  const fix = sbnCliRepo(t, { prefix: 'atw-sb-fresh-' });
+  const scan = (now) => sbWatch.scanMailboxOnce({
+    mode: 'task', agent: 'neko', mailboxRoot: fix.mailbox, stateDir: fix.stateDir, config: fix.config,
+    now, ackRetryMs: 60_000,
+  });
+  const statePath = path.join(fix.stateDir, 'task-neko.json');
+
+  fix.writeTask('task-alpha-boss@neko.md', '# alpha\n');
+  const d1 = await scan(1000);
+  assert.ok(d1, '批 1 应产生投递');
+  const id1 = d1.event.notificationId;
+  assert.equal(d1.event.events.length, 1);
+  assert.equal(d1.event.events[0].action, 'new_task');
+  assert.equal(d1.event.events[0].fresh, true, '批 1 新事件必须 fresh:true');
+  assert.equal(d1.event.freshEvents.length, 1);
+  assert.equal(Object.prototype.hasOwnProperty.call(d1.event.freshEvents[0], 'fresh'), false, 'freshEvents 元素不得带 fresh 键');
+  await d1.confirm({ requireAck: true });
+  const state1 = await sbS.readDeliveryState(statePath);
+  assert.deepEqual(state1.pendingNotification.events, d1.event.events, '持久化 pendingNotification.events 与交付 event.events 同源同值');
+  assert.equal(state1.pendingNotification.events[0].fresh, true);
+  const outbox1 = await sbS.readNotificationAfter(statePath, 0);
+  assert.equal(outbox1.event.notificationId, id1);
+  assert.deepEqual(outbox1.event.events, d1.event.events, 'outbox 文件 events 与交付一致');
+
+  // 未 ack 时新链到达 → 合并批 2
+  fix.writeTask('task-beta-boss@neko.md', '# beta\n');
+  const d2 = await scan(2000);
+  assert.ok(d2, '未 ack 时新链到达必须产生合并批');
+  const id2 = d2.event.notificationId;
+  assert.equal(d2.event.isRetry, false);
+  assert.notEqual(id2, id1);
+  assert.equal(d2.event.events.length, 2);
+  const alpha2 = d2.event.events.find((item) => item.chain === 'alpha');
+  const beta2 = d2.event.events.find((item) => item.chain === 'beta');
+  assert.equal(alpha2.fresh, false, '批 1 遗留链在批 2 必须被无条件覆写为 fresh:false');
+  assert.equal(beta2.fresh, true, '批 2 新链 fresh:true');
+  assert.equal(beta2.action, 'task_appended');
+  assert.equal(
+    d2.event.freshEvents.every((item) => !Object.prototype.hasOwnProperty.call(item, 'fresh')),
+    true,
+    'freshEvents 不附 fresh',
+  );
+  await d2.confirm({ requireAck: true });
+  const state2 = await sbS.readDeliveryState(statePath);
+  assert.deepEqual(state2.pendingNotification.events, d2.event.events);
+  assert.equal(state2.pendingNotification.events.every((item) => typeof item.fresh === 'boolean'), true);
+  const outbox2 = await sbS.readNotificationAfter(statePath, 0);
+  assert.equal(outbox2.event.notificationId, id2);
+  assert.deepEqual(outbox2.event.events, d2.event.events);
+
+  // id 输入不含 fresh：剥掉 fresh 后的基线事件 + 前后快照重算必须等于交付 id
+  const idEvents = d2.event.events.map(({ fresh: _fresh, ...rest }) => rest);
+  const baselineId = sbProto.notificationIdFor(state1.notifiedSnapshot, state2.notifiedSnapshot, idEvents);
+  assert.equal(id2, baselineId, 'notificationId 必须只由剥掉 fresh 的基线输入决定');
+  assert.notEqual(
+    sbProto.snapshotHash(idEvents),
+    sbProto.snapshotHash(d2.event.events),
+    '带 fresh 的事件哈希应与基线不同（证明 fresh 确实被写入且未混入 id 输入）',
+  );
+
+  // 纯重投：拨 now 超过 nextRetryAt
+  const d3 = await scan(2000 + 61_000);
+  assert.ok(d3, '超过 nextRetryAt 应产生纯重投');
+  assert.equal(d3.event.isRetry, true);
+  assert.equal(d3.event.notificationId, id2, '纯重投沿用同一 pending id');
+  assert.equal(d3.event.sequence, d2.event.sequence + 1);
+  assert.equal(d3.event.events.length, 2);
+  assert.equal(d3.event.events.every((item) => item.fresh === false), true, '纯重投全部事件 fresh:false');
+  assert.equal(d3.event.freshEvents.length, 0);
+  await d3.confirm({ requireAck: true });
+  const state3 = await sbS.readDeliveryState(statePath);
+  assert.equal(state3.pendingNotification.attempts, 2);
+  assert.deepEqual(state3.pendingNotification.events, d3.event.events);
+  assert.equal(state3.pendingNotification.events.every((item) => item.fresh === false), true);
+
+  // CLI pending --brief：retry=true 且全 fresh:false 时仍须逐行列全量未 ack 待办、带 next ack、绝不输出 empty
+  const brief = fix.run('mailbox-watch.mjs', ['pending', '--brief', '--agent', 'neko', '--state-dir', fix.stateDir]);
+  assert.equal(brief.status, 0, brief.stderr);
+  const lines = brief.stdout.trim().split(/\r?\n/);
+  assert.equal(lines[0], `pending id=${id2} seq=${d3.event.sequence} retry=true mode=task`);
+  const doIdx = lines.indexOf('do:');
+  const blockedIdx = lines.findIndex((line) => line.startsWith('blocked:'));
+  assert.ok(doIdx >= 0 && blockedIdx > doIdx);
+  const rows = lines.slice(doIdx + 1, blockedIdx);
+  assert.equal(rows.length, 2, '重投全 fresh:false 时 --brief 仍必须逐行列全量未 ack 待办');
+  assert.equal(rows.every((row) => row.includes('fresh=false')), true);
+  assert.equal(rows.some((row) => row.includes('action=new_task') && row.includes('chain=alpha')), true);
+  assert.equal(rows.some((row) => row.includes('action=task_appended') && row.includes('chain=beta')), true);
+  const nextLine = lines.find((line) => line.startsWith('next: '));
+  assert.ok(nextLine.includes(`ack=${id2}`), '重投时 next 必须给出完整 ack id');
+  assert.ok(nextLine.includes(`wait_after=${d3.event.sequence}`), 'session-wait 下 next 必须带 wait_after');
+  assert.equal(brief.stdout.includes('status=empty'), false, '存在未 ack 批次时绝不能输出 empty');
+});
+
+// ---------------------------------------------------------------------------
+// 2. pending --brief 文本/JSON schema、排序、next.file 回退与参数守卫
+// ---------------------------------------------------------------------------
+test('阶段 B pending --brief 三问视图：排序/字段/schema/回退与 CLI 参数守卫', async (t) => {
+  const id = sbnNf('a');
+  const pending = {
+    id,
+    sequence: 12,
+    mode: 'task',
+    events: [
+      {
+        action: 'notice_added', kind: 'notice', chain: 'chain-n', version: 'R0v0',
+        name: 'task-chain-n-boss@neko-notice.md', file: '/mailbox/task/task-chain-n-boss@neko-notice.md',
+        hash: 'd'.repeat(64), sequence: 2, expired: false, fresh: true,
+      },
+      {
+        action: 'task_appended', kind: 'task', chain: 'chain-z', version: 'R0v0',
+        name: 'task-chain-z-boss@neko.md', file: '/mailbox/task/task-chain-z-boss@neko.md',
+        hash: 'e'.repeat(64), schedulable: false, blockingChains: ['chain-a', 'chain-b'],
+        blockingTasks: ['task-chain-a-boss@neko.md'], triageHint: 'x', fresh: true,
+      },
+      {
+        action: 'task_updated', kind: 'task', chain: 'chain-b', version: 'R0v1', lifecycle: 'active',
+        name: 'task-chain-b-v1-boss@neko.md', file: '/mailbox/task/task-chain-b-v1-boss@neko.md',
+        hash: 'b'.repeat(64), previousVersion: 'R0v0', baselineRelation: 'same', fresh: false,
+      },
+      {
+        action: 'cancel_requested', kind: 'task', chain: 'chain-c', version: 'R0v0-cancel', lifecycle: 'cancel_requested',
+        name: 'task-chain-c-cancel-boss@neko.md', file: '/mailbox/task/task-chain-c-cancel-boss@neko.md',
+        hash: 'c'.repeat(64), cancelReason: null, fresh: true,
+      },
+      {
+        action: 'mailbox_problem', kind: 'task', chain: '<mailbox>', name: 'mailbox', taskname: 'mailbox',
+        file: '/mailbox/task', abnormal: true, problem: { code: 'WATCH_NAME_INVALID', detail: 'bad\nname' }, fresh: true,
+      },
+      {
+        action: 'task_appended', kind: 'task', chain: 'chain-y', version: 'R0v0',
+        name: 'task-chain-y-boss@neko.md', file: '/mailbox/task/task-chain-y-boss@neko.md',
+        hash: 'f'.repeat(64), blockingChains: ['chain-a'],
+      },
+    ],
+    currentAssignments: [
+      { chain: 'chain-a', version: 'R0v0', baseline: null, state: 'active', file: '/mailbox/task/task-chain-a-boss@neko.md' },
+      { chain: 'chain-b', version: 'R0v1', baseline: null, state: 'active', file: '/mailbox/task/task-chain-b-v1-boss@neko.md' },
+    ],
+    actionableTasks: ['task-chain-a-boss@neko.md', 'task-chain-z-boss@neko.md'],
+    attempts: 1,
+  };
+
+  const brief = sbWatch.buildPendingBrief(pending, { mode: 'task', waitExpected: true });
+  assert.deepEqual(Object.keys(brief), ['id', 'sequence', 'retry', 'mode', 'anomaly', 'do', 'blocked', 'active', 'actionable', 'next']);
+  assert.equal(brief.id, id);
+  assert.equal(brief.sequence, 12);
+  assert.equal(brief.retry, false);
+  assert.equal(brief.mode, 'task');
+  // do 行数 == 未 ack 事件数（绝不按 fresh 过滤）
+  assert.equal(brief.do.length, pending.events.length);
+  assert.deepEqual(brief.do.map((item) => item.chain), ['chain-c', 'chain-b', 'chain-y', 'chain-z', '<mailbox>', 'chain-n']);
+  assert.equal(brief.do[0].action, 'cancel_requested', 'cancel_requested 恒在 do 第一行');
+  assert.equal(Object.prototype.hasOwnProperty.call(brief.do[0], 'cancelReason'), true, 'cancel_requested 保留 cancelReason 键（null 也保留）');
+  assert.equal(brief.do[0].cancelReason, null);
+  // anomaly 不含 cancel，只含 mailbox_problem 摘要（单行化）
+  assert.deepEqual(brief.anomaly, ['WATCH_NAME_INVALID: bad name']);
+  // blocked 为全量 blockingChains 去重保序并集
+  assert.deepEqual(brief.blocked, { chains: ['chain-a', 'chain-b'] });
+  assert.equal(brief.active, 2);
+  assert.deepEqual(brief.actionable, ['task-chain-a-boss@neko.md', 'task-chain-z-boss@neko.md']);
+  // fresh 语义：false 保留、缺键按 true 展示（fail-visible）
+  assert.equal(brief.do.find((item) => item.chain === 'chain-b').fresh, false);
+  assert.equal(brief.do.find((item) => item.chain === 'chain-y').fresh, true, '旧 state 事件缺 fresh 键时展示为 true');
+  assert.equal(brief.do.find((item) => item.chain === 'chain-c').fresh, true);
+  // 全量 64 位 hash 与 notice 字段
+  assert.equal(brief.do.find((item) => item.chain === 'chain-z').hash, 'e'.repeat(64));
+  assert.equal(brief.do.find((item) => item.chain === 'chain-n').sequence, 2);
+  assert.equal(brief.do.find((item) => item.chain === 'chain-n').expired, false);
+  assert.equal(brief.do.find((item) => item.chain === 'chain-z').schedulable, false);
+  assert.deepEqual(brief.do.find((item) => item.chain === 'chain-z').blockingChains, ['chain-a', 'chain-b']);
+  // next: session-wait 含 wait_after；file 走 currentAssignments 回退
+  assert.deepEqual(brief.next, {
+    ack: id,
+    wait_after: 12,
+    file: '/mailbox/task/task-chain-a-boss@neko.md',
+  });
+  // push/manual：无 wait_after 键
+  const briefPush = sbWatch.buildPendingBrief(pending, { mode: 'task', waitExpected: false });
+  assert.deepEqual(briefPush.next, { ack: id, file: '/mailbox/task/task-chain-a-boss@neko.md' });
+  assert.equal(Object.prototype.hasOwnProperty.call(briefPush.next, 'wait_after'), false);
+  // next.file 回退规则：批内事件命中 → 事件 file；都无对应 → '-'
+  const byEvent = sbWatch.buildPendingBrief({ ...pending, actionableTasks: ['task-chain-b-v1-boss@neko.md'] });
+  assert.equal(byEvent.next.file, '/mailbox/task/task-chain-b-v1-boss@neko.md');
+  const noMatch = sbWatch.buildPendingBrief({ ...pending, actionableTasks: ['task-unlisted-boss@neko.md'] });
+  assert.equal(noMatch.next.file, '-');
+  const staleName = sbWatch.buildPendingBrief({ ...pending, actionableTasks: ['task-chain-b-boss@neko.md'] });
+  assert.equal(staleName.next.file, '-', '匹配不到对应事件/当前分配时回退 -，不得用归档或无关事件顶替');
+  // retry 标志来自 isRetry 或 attempts > 1
+  assert.equal(sbWatch.buildPendingBrief({ ...pending, attempts: 2 }).retry, true);
+  assert.equal(sbWatch.buildPendingBrief({ ...pending, isRetry: true }).retry, true);
+  // 空批次
+  assert.deepEqual(sbWatch.buildPendingBrief(null), { status: 'empty' });
+  assert.deepEqual(sbWatch.buildPendingBrief(undefined), { status: 'empty' });
+
+  // 文本格式
+  const text = sbWatch.formatPendingBriefText(brief);
+  const textLines = text.split('\n');
+  assert.equal(textLines[0], `pending id=${id} seq=12 retry=false mode=task`);
+  assert.equal(textLines[1], 'anomaly: WATCH_NAME_INVALID: bad name');
+  assert.ok(textLines.includes('blocked: chain-a chain-b'));
+  assert.ok(textLines.includes('active: 2 actionable: task-chain-a-boss@neko.md,task-chain-z-boss@neko.md'));
+  assert.equal(textLines[textLines.length - 1], `next: ack=${id} wait_after=12 file=/mailbox/task/task-chain-a-boss@neko.md`);
+  const rowLines = textLines.filter((line) => line.startsWith('  action='));
+  assert.equal(rowLines.length, 6);
+  assert.ok(rowLines[0].startsWith('  action=cancel_requested chain=chain-c'));
+  assert.ok(rowLines[1].includes('action=task_updated') && rowLines[1].includes('baselineRelation=same') && rowLines[1].includes('supersedes=') === false);
+  assert.ok(rowLines[4].includes('action=mailbox_problem'));
+  assert.ok(rowLines[5].includes('action=notice_added') && rowLines[5].includes('notice_sequence=2') && rowLines[5].includes('expired=false'));
+  assert.equal(/[0-9a-f]{64}/.test(text), false, '文本 do 行不得打印 64 位 hash');
+  assert.equal(text.includes('current='), false);
+  const textPush = sbWatch.formatPendingBriefText(briefPush);
+  assert.ok(textPush.split('\n').at(-1).startsWith(`next: ack=${id} file=`), 'push/manual 文本 next 不含 wait_after');
+  assert.equal(textPush.includes('wait_after'), false);
+  assert.equal(sbWatch.formatPendingBriefText({ status: 'empty' }), 'status=empty');
+  assert.equal(sbWatch.formatPendingBriefText(sbWatch.buildPendingBrief(null)), 'status=empty');
+  assert.equal(sbWatch.formatPendingBriefText(null), 'status=empty');
+
+  // ---------------- 真实 CLI 验证 ----------------
+  const fix = sbnCliRepo(t, { prefix: 'atw-sb-brief-' });
+  const scan = (now) => sbWatch.scanMailboxOnce({
+    mode: 'task', agent: 'neko', mailboxRoot: fix.mailbox, stateDir: fix.stateDir, config: fix.config,
+    now, ackRetryMs: 60_000,
+  });
+  // 批 1：aa / old(v0) / keep / cancelme(base)
+  fix.writeTask('task-aa-boss@neko.md', '# aa\n');
+  fix.writeTask('task-old-boss@neko.md', '# old v0\n');
+  fix.writeTask('task-keep-boss@neko.md', '# keep\n');
+  fix.writeTask('task-cancelme-boss@neko.md', '# cancelme\n');
+  const b1 = await scan(1000);
+  assert.ok(b1);
+  await b1.confirm({ requireAck: true });
+  const ack1 = fix.run('mailbox-watch.mjs', ['ack', '--notification', b1.event.notificationId, '--agent', 'neko', '--state-dir', fix.stateDir]);
+  assert.equal(ack1.status, 0, ack1.stderr);
+  assert.equal(JSON.parse(ack1.stdout).status, 'acknowledged');
+  await scan(2000);
+
+  // 批 2：old 升 v1、cancelme 发 cancel、新增 zz（task_appended）、坏文件名（mailbox_problem）、notice
+  fix.archiveTask('task-old-boss@neko.md');
+  fix.writeTask('task-old-v1-boss@neko.md', '# old v1\n');
+  fix.writeTask('task-cancelme-cancel-boss@neko.md', '# 撤回\n- 取消原因：范围调整\n');
+  fix.writeTask('task-zz-boss@neko.md', '# zz\n');
+  fix.writeTask('task-Bad Name@neko.md', '# bad\n');
+  fix.writeTask('task-aa-boss@neko-notice.md', '# notice\n正文\n');
+  const b2 = await scan(3000);
+  assert.ok(b2);
+  assert.deepEqual(
+    [...b2.event.events.map((item) => item.action)].sort(),
+    ['cancel_requested', 'mailbox_problem', 'notice_added', 'task_appended', 'task_updated'],
+  );
+  await b2.confirm({ requireAck: true });
+  const pendingId = b2.event.notificationId;
+  const pendingSeq = b2.event.sequence;
+
+  const briefRes = fix.run('mailbox-watch.mjs', ['pending', '--brief', '--agent', 'neko', '--state-dir', fix.stateDir]);
+  assert.equal(briefRes.status, 0, briefRes.stderr);
+  const briefText = briefRes.stdout.trimEnd();
+  const blines = briefText.split(/\r?\n/);
+  assert.equal(blines[0], `pending id=${pendingId} seq=${pendingSeq} retry=false mode=task`);
+  const anomalyLines = blines.filter((line) => line.startsWith('anomaly: '));
+  assert.equal(anomalyLines.length, 1, 'anomaly 仅一条 mailbox_problem 摘要（cancel 不进 anomaly）');
+  assert.ok(anomalyLines[0].includes('WATCH_UNPARSED_FILE'), anomalyLines[0]);
+  assert.ok(anomalyLines[0].includes('Bad Name'));
+  const bDoIdx = blines.indexOf('do:');
+  const bBlockedIdx = blines.findIndex((line) => line.startsWith('blocked: '));
+  const brows = blines.slice(bDoIdx + 1, bBlockedIdx);
+  assert.equal(brows.length, 5, 'CLI do 行数 == 未 ack 事件数');
+  assert.ok(brows[0].includes('action=cancel_requested') && brows[0].includes('chain=cancelme'));
+  assert.ok(brows[0].includes('cancelReason=范围调整'));
+  assert.ok(brows[1].includes('action=task_updated') && brows[1].includes('chain=old'));
+  assert.ok(brows[2].includes('action=task_appended') && brows[2].includes('chain=zz'));
+  assert.ok(brows[3].includes('action=mailbox_problem') && brows[3].includes('chain=<mailbox>'));
+  assert.ok(brows[4].includes('action=notice_added') && brows[4].includes('notice_sequence=1') && brows[4].includes('expired=false'));
+  assert.ok(blines.includes('blocked: aa keep old'), 'blocked 为全量 blockingChains 并集');
+  const activeLine = blines.find((line) => line.startsWith('active: '));
+  assert.match(activeLine, /^active: 5 actionable: task-aa-boss@neko\.md,/);
+  const cliNext = blines.find((line) => line.startsWith('next: '));
+  const expectedNextFile = path.resolve(fix.mailbox, 'task', 'task-aa-boss@neko.md');
+  assert.equal(
+    cliNext,
+    `next: ack=${pendingId} wait_after=${pendingSeq} file=${expectedNextFile}`,
+    'actionableTasks[0] 无批内事件时 next.file 回退 currentAssignments，且 session-wait 含 wait_after',
+  );
+  assert.equal(/[0-9a-f]{64}/.test(briefText), false);
+  assert.equal(briefText.includes('current='), false);
+
+  // --brief --json：单行紧凑 JSON
+  const jsonRes = fix.run('mailbox-watch.mjs', ['pending', '--brief', '--json', '--agent', 'neko', '--state-dir', fix.stateDir]);
+  assert.equal(jsonRes.status, 0, jsonRes.stderr);
+  const jsonStdout = jsonRes.stdout.trim();
+  assert.equal(jsonStdout.split('\n').length, 1, '--brief --json 必须输出单行紧凑 JSON');
+  const briefJson = JSON.parse(jsonStdout);
+  assert.deepEqual(Object.keys(briefJson), ['id', 'sequence', 'retry', 'mode', 'anomaly', 'do', 'blocked', 'active', 'actionable', 'next']);
+  assert.equal(briefJson.id, pendingId);
+  assert.equal(briefJson.sequence, pendingSeq);
+  assert.equal(briefJson.retry, false);
+  assert.equal(briefJson.do.length, 5);
+  assert.equal(briefJson.anomaly.length, 1);
+  assert.equal(briefJson.blocked.chains.join(' '), 'aa keep old');
+  assert.equal(briefJson.active, 5);
+  assert.deepEqual(briefJson.actionable, [
+    'task-aa-boss@neko.md', 'task-keep-boss@neko.md', 'task-old-v1-boss@neko.md', 'task-zz-boss@neko.md',
+  ]);
+  assert.deepEqual(briefJson.next, { ack: pendingId, wait_after: pendingSeq, file: expectedNextFile });
+  for (const item of briefJson.do) {
+    assert.equal(typeof item.action, 'string');
+    assert.equal(typeof item.kind, 'string');
+    assert.equal(typeof item.chain, 'string');
+    assert.equal(typeof item.fresh, 'boolean');
+    if (item.action !== 'mailbox_problem') assert.match(item.hash, /^[0-9a-f]{64}$/, 'do 元素保留全量 64 位 hash');
+  }
+  const cancelItem = briefJson.do.find((item) => item.action === 'cancel_requested');
+  assert.equal(Object.prototype.hasOwnProperty.call(cancelItem, 'cancelReason'), true);
+  assert.equal(cancelItem.cancelReason, '范围调整');
+  const zzItem = briefJson.do.find((item) => item.chain === 'zz');
+  assert.deepEqual(zzItem.blockingChains, ['aa', 'keep', 'old']);
+  assert.equal(zzItem.schedulable, false);
+  const noticeItem = briefJson.do.find((item) => item.action === 'notice_added');
+  assert.equal(noticeItem.sequence, 1);
+  assert.equal(noticeItem.expired, false);
+
+  // push 身份（waitExpected=false）真实 CLI：next 不含 wait_after
+  const pushConfigPath = path.join(fix.root, 'teamwork-push.config.json');
+  sbnWriteJson(pushConfigPath, {
+    agents: [
+      { id: 'boss', role: 'coordinator' },
+      { id: 'neko', role: 'executor', wake: { kind: 'codex-queue', threadId: sbnThread } },
+    ],
+  });
+  const pushRes = fix.run('mailbox-watch.mjs', [
+    'pending', '--brief', '--json', '--config', pushConfigPath, '--agent', 'neko', '--state-dir', fix.stateDir,
+  ]);
+  assert.equal(pushRes.status, 0, pushRes.stderr);
+  const pushBrief = JSON.parse(pushRes.stdout);
+  assert.deepEqual(pushBrief.next, { ack: pendingId, file: expectedNextFile });
+  const pushTextRes = fix.run('mailbox-watch.mjs', [
+    'pending', '--brief', '--config', pushConfigPath, '--agent', 'neko', '--state-dir', fix.stateDir,
+  ]);
+  assert.equal(pushTextRes.status, 0, pushTextRes.stderr);
+  assert.equal(pushTextRes.stdout.includes('wait_after'), false, 'push 模式文本 next 不得输出 wait_after');
+
+  // 默认 pending（无 flag）仍是合法 JSON 且键结构兼容旧版
+  const fullRes = fix.run('mailbox-watch.mjs', ['pending', '--agent', 'neko', '--state-dir', fix.stateDir]);
+  assert.equal(fullRes.status, 0, fullRes.stderr);
+  const full = JSON.parse(fullRes.stdout);
+  for (const key of ['id', 'sequence', 'events', 'currentAssignments', 'remainingActiveTasks', 'actionableTasks',
+    'actionHint', 'nextRetryAt', 'attempts', 'firstNotifiedAt']) {
+    assert.equal(Object.prototype.hasOwnProperty.call(full, key), true, `默认 pending 仍须保留键 ${key}`);
+  }
+  assert.equal(full.id, pendingId);
+  assert.equal(full.events.length, 5);
+  assert.equal(full.events.every((item) => typeof item.action === 'string' && typeof item.chain === 'string'), true);
+  assert.equal(full.events.every((item) => typeof item.fresh === 'boolean'), true);
+  assert.match(full.events.find((item) => item.action === 'task_updated').hash, /^[0-9a-f]{64}$/);
+
+  // 参数守卫：--brief=... 与非 pending 子命令用 --brief 一律 WATCH_BAD_ARGS
+  for (const args of [
+    ['pending', '--brief=true', '--agent', 'neko', '--state-dir', fix.stateDir],
+    ['status', '--brief', '--agent', 'neko', '--state-dir', fix.stateDir],
+    ['ensure', '--brief', '--agent', 'neko', '--state-dir', fix.stateDir],
+    ['pending', '--brief=', '--agent', 'neko', '--state-dir', fix.stateDir],
+  ]) {
+    const guarded = fix.run('mailbox-watch.mjs', args);
+    assert.notEqual(guarded.status, 0, `应拒绝：${args.join(' ')}`);
+    assert.ok(guarded.stderr.includes('WATCH_BAD_ARGS'), `stderr 应含 WATCH_BAD_ARGS：${guarded.stderr}`);
+  }
+
+  // 空批次（无 pending 的新夹具）：文本 status=empty、JSON {"status":"empty"}
+  const emptyFix = sbnCliRepo(t, { prefix: 'atw-sb-empty-' });
+  const emptyText = emptyFix.run('mailbox-watch.mjs', ['pending', '--brief', '--agent', 'neko', '--state-dir', emptyFix.stateDir]);
+  assert.equal(emptyText.status, 0, emptyText.stderr);
+  assert.equal(emptyText.stdout.trim(), 'status=empty');
+  const emptyJson = emptyFix.run('mailbox-watch.mjs', ['pending', '--brief', '--json', '--agent', 'neko', '--state-dir', emptyFix.stateDir]);
+  assert.equal(emptyJson.status, 0, emptyJson.stderr);
+  assert.equal(emptyJson.stdout.trim(), '{"status":"empty"}');
+  const emptyDefault = emptyFix.run('mailbox-watch.mjs', ['pending', '--agent', 'neko', '--state-dir', emptyFix.stateDir]);
+  assert.equal(emptyDefault.status, 0, emptyDefault.stderr);
+  assert.deepEqual(JSON.parse(emptyDefault.stdout), { status: 'empty' });
+
+  // report 模式 --brief：混合事件 next.file 只取报告文件、problem/cancelReason 机读字段完整、manual-pending 无 wait_after
+  const sbRMixed = sbWatch.buildPendingBrief({
+    id: sbnNf('a'), sequence: 4, mode: 'report', attempts: 2,
+    currentAssignments: [{ chain: 'demo', name: 'report-demo-neko@boss.md' }],
+    events: [
+      { action: 'cancel_requested', kind: 'report', chain: 'zz-cancel', version: 'R0v0', name: 'report-cancel-neko@boss.md', file: '/mb/report/report-cancel-neko@boss.md' },
+      { action: 'mailbox_problem', kind: 'report', chain: '<mailbox>', abnormal: true, problem: { code: 'BAD_NAME', detail: 'bad\nname' }, file: '/mb/report' },
+      { action: 'report_archived', kind: 'report', chain: 'old', version: 'R0v1', name: 'report-old-neko@boss.md', file: '/mb/report/archive/report-old-neko@boss.md' },
+      { action: 'new_report', kind: 'report', chain: 'demo', version: 'R0v0', name: 'report-demo-neko@boss.md', file: '/mb/report/report-demo-neko@boss.md' },
+    ],
+  }, { mode: 'report', waitExpected: false });
+  assert.equal(sbRMixed.retry, true);
+  assert.equal(sbRMixed.active, 1);
+  assert.deepEqual(sbRMixed.actionable, []);
+  assert.equal(sbRMixed.next.file, '/mb/report/report-demo-neko@boss.md');
+  assert.equal(Object.prototype.hasOwnProperty.call(sbRMixed.next, 'wait_after'), false);
+  const sbRCancelItem = sbRMixed.do.find((item) => item.action === 'cancel_requested');
+  assert.equal(Object.prototype.hasOwnProperty.call(sbRCancelItem, 'cancelReason'), true);
+  assert.equal(sbRCancelItem.cancelReason, null);
+  const sbRProblemItem = sbRMixed.do.find((item) => item.action === 'mailbox_problem');
+  assert.equal(sbRProblemItem.abnormal, true);
+  assert.deepEqual(sbRProblemItem.problem, { code: 'BAD_NAME', detail: 'bad\nname' });
+  assert.equal(sbRMixed.anomaly.length, 1);
+  const sbRProblemOnly = sbWatch.buildPendingBrief({
+    id: sbnNf('b'), sequence: 5, mode: 'report', currentAssignments: [],
+    events: [{ action: 'mailbox_problem', kind: 'report', chain: '<mailbox>', file: '/mb/report' }],
+  }, { mode: 'report', waitExpected: true });
+  assert.equal(sbRProblemOnly.next.file, '-', 'report 模式不得拿 mailbox_problem 目录顶替 next.file');
+  const sbRMixedText = sbWatch.formatPendingBriefText(sbRMixed);
+  assert.ok(sbRMixedText.includes('active: 1 actionable: -'), sbRMixedText);
+  assert.equal(sbRMixedText.includes('wait_after='), false, sbRMixedText);
+
+  fix.writeReport('report-demo-neko@boss.md', '# demo report\n');
+  const sbRBossStateDir = path.join(fix.root, 'state-boss-report');
+  const sbRBossDelivery = await sbWatch.scanMailboxOnce({
+    mode: 'report', agent: 'boss', mailboxRoot: fix.mailbox, stateDir: sbRBossStateDir, config: fix.config,
+    now: 5000, ackRetryMs: 60_000,
+  });
+  assert.ok(sbRBossDelivery, 'report 首次扫描应产生投递');
+  await sbRBossDelivery.confirm({ requireAck: true });
+  const sbRBossJsonRun = fix.run('mailbox-watch.mjs', ['pending', '--brief', '--json', '--mode', 'report', '--state-dir', sbRBossStateDir]);
+  assert.equal(sbRBossJsonRun.status, 0, sbRBossJsonRun.stderr);
+  const sbRBossBrief = JSON.parse(sbRBossJsonRun.stdout);
+  assert.equal(sbRBossBrief.mode, 'report', sbRBossJsonRun.stdout);
+  assert.deepEqual(sbRBossBrief.actionable, []);
+  assert.ok(Array.isArray(sbRBossBrief.do) && sbRBossBrief.do.some((item) => item.action === 'new_report'), JSON.stringify(sbRBossBrief));
+  assert.ok(String(sbRBossBrief.next.file).endsWith('report-demo-neko@boss.md'), JSON.stringify(sbRBossBrief.next));
+  assert.equal(sbRBossBrief.next.wait_after, sbRBossBrief.sequence, 'coordinator report 默认 session-wait 输出 wait_after');
+});
+
+// ---------------------------------------------------------------------------
+// 3. ensure.nextAction 三态与源码守卫
+// ---------------------------------------------------------------------------
+test('阶段 B ensure.nextAction 三态映射、next 原串保持与 ensure 调用点源码守卫', async (t) => {
+  const root = sbnTemp(t, 'atw-sb-ensure-');
+  const statePath = path.join(root, 'task-neko.json');
+  const baseState = (overrides = {}) => ({
+    version: 2,
+    scope: 'scope-sb',
+    notifiedSnapshot: { chains: {}, notices: {} },
+    pendingNotification: null,
+    sequence: 0,
+    notificationHistory: [],
+    acknowledgedNotifications: [],
+    acknowledgementHistory: [],
+    ...overrides,
+  });
+  const pendingNote = (extra = {}) => ({
+    id: sbnNf('b'),
+    sequence: 4,
+    events: [{ action: 'new_task', chain: 'chain-x' }],
+    nextRetryAt: Date.now() + 600_000,
+    ...extra,
+  });
+
+  // 有 pending 且 pendingSequence 为整数 → rearm_wait + afterSequence=seq
+  await sbS.writeDeliveryState(statePath, baseState({ sequence: 7, pendingNotification: pendingNote() }));
+  let baseline = await sbS.readDeliveryState(statePath);
+  let report = await sbWatch.ensureReport(statePath, baseline);
+  assert.equal(report.sequence, 7);
+  assert.equal(report.pendingNotificationId, sbnNf('b'));
+  assert.equal(report.pendingSequence, 4);
+  assert.deepEqual(report.nextAction, { action: 'rearm_wait', afterSequence: 4 });
+  assert.equal(report.next, sbWatch.ensureNextHint(7, sbnNf('b'), 4));
+
+  // 有 pending 但 pendingSequence 非整数（缺失/null）→ afterSequence:null
+  await sbS.writeDeliveryState(statePath, baseState({
+    sequence: 7, pendingNotification: pendingNote({ sequence: null }),
+  }));
+  baseline = await sbS.readDeliveryState(statePath);
+  report = await sbWatch.ensureReport(statePath, baseline);
+  assert.equal(report.pendingSequence, null);
+  assert.deepEqual(report.nextAction, { action: 'rearm_wait', afterSequence: null });
+  assert.equal(report.next, sbWatch.ensureNextHint(7, sbnNf('b'), null));
+
+  // 无 pending（idle，state.sequence=99）→ afterSequence:null，严禁填 99
+  await sbS.writeDeliveryState(statePath, baseState({ sequence: 99, pendingNotification: null }));
+  baseline = await sbS.readDeliveryState(statePath);
+  report = await sbWatch.ensureReport(statePath, baseline);
+  assert.equal(report.pendingNotificationId, null);
+  assert.equal(report.pendingSequence, null);
+  assert.deepEqual(report.nextAction, { action: 'rearm_wait', afterSequence: null });
+  assert.notEqual(report.nextAction.afterSequence, 99, '无 pending 时严禁把 state.sequence 最大值填进 afterSequence');
+  assert.equal(report.next, sbWatch.ensureNextHint(99, null, null));
+
+  // waitExpected:false（push/manual）→ {action:'passive_poll'} 且无 afterSequence 键
+  await sbS.writeDeliveryState(statePath, baseState({ sequence: 7, pendingNotification: pendingNote() }));
+  baseline = await sbS.readDeliveryState(statePath);
+  report = await sbWatch.ensureReport(statePath, baseline, null, false);
+  assert.deepEqual(report.nextAction, { action: 'passive_poll' });
+  assert.equal(Object.prototype.hasOwnProperty.call(report.nextAction, 'afterSequence'), false);
+  assert.equal(report.next, sbWatch.ensurePassiveHint(7, sbnNf('b'), 4));
+  // waitExpected:false 且 idle
+  await sbS.writeDeliveryState(statePath, baseState({ sequence: 12, pendingNotification: null }));
+  baseline = await sbS.readDeliveryState(statePath);
+  report = await sbWatch.ensureReport(statePath, baseline, null, false);
+  assert.deepEqual(report.nextAction, { action: 'passive_poll' });
+  assert.equal(report.next, sbWatch.ensurePassiveHint(12, null, null));
+
+  // 源码守卫（阶段 B 落地参数表）
+  const watchSource = fs.readFileSync(path.join(sbnScriptsDir, 'mailbox-watch.mjs'), 'utf8');
+  assert.equal(sbnCount(watchSource, 'next: ensureNextHint(sequence, pendingId, pendingSequence)'), 1);
+  assert.equal(sbnCount(watchSource, '...(await ensureReport(statePath, baselineState'), 3);
+});
+
+// ---------------------------------------------------------------------------
+// 4. status.lastAck
+// ---------------------------------------------------------------------------
+test('阶段 B status.lastAck：取 acknowledgementHistory 最大 sequence（并列取靠后）、空为 null、状态损坏 fail-closed', (t) => {
+  const fix = sbnCliRepo(t, { prefix: 'atw-sb-lastack-' });
+  const statePath = path.join(fix.stateDir, 'task-neko.json');
+  const stateWith = (acknowledgementHistory, overrides = {}) => ({
+    version: 2,
+    scope: 'scope-sb-task',
+    notifiedSnapshot: { chains: {}, notices: {} },
+    pendingNotification: null,
+    sequence: 12,
+    notificationHistory: [],
+    acknowledgedNotifications: [],
+    acknowledgementHistory,
+    ...overrides,
+  });
+  const runStatus = () => fix.run('mailbox-watch.mjs', ['status', '--agent', 'neko', '--state-dir', fix.stateDir]);
+
+  // 乱序 + 并列：sequence [3, 9, 5, 9] → 取靠后的第二个 9
+  sbnWriteJson(statePath, stateWith([
+    { notificationId: sbnNf('1'), sequence: 3 },
+    { notificationId: sbnNf('2'), sequence: 9 },
+    { notificationId: sbnNf('3'), sequence: 5 },
+    { notificationId: sbnNf('4'), sequence: 9 },
+  ]));
+  let res = runStatus();
+  assert.equal(res.status, 0, res.stderr);
+  const status = JSON.parse(res.stdout);
+  assert.deepEqual(status.lastAck, { notificationId: sbnNf('4'), sequence: 9 }, '并列最大 sequence 必须取数组中靠后项');
+  for (const key of ['agent', 'mode', 'machine', 'mailboxRoot', 'stateDir', 'workRoot', 'identityVia', 'running',
+    'pid', 'stopRequested', 'sequence', 'activeChains', 'pending', 'wake', 'waitPresences', 'waitLease',
+    'handover', 'handoverCorrupt', 'lastAck']) {
+    assert.equal(Object.prototype.hasOwnProperty.call(status, key), true, `status 原有键未丢：${key}`);
+  }
+  assert.equal(status.agent, 'neko');
+  assert.equal(status.mode, 'task');
+  assert.equal(status.sequence, 12);
+  assert.equal(status.pending, null);
+  assert.deepEqual(status.wake, { kind: 'session-wait', waitExpected: true });
+
+  // 空数组 → null
+  sbnWriteJson(statePath, stateWith([]));
+  res = runStatus();
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(JSON.parse(res.stdout).lastAck, null);
+  assert.equal(JSON.parse(res.stdout).sequence, 12);
+
+  // 缺省 acknowledgementHistory → null
+  const legacy = stateWith(undefined);
+  delete legacy.acknowledgementHistory;
+  sbnWriteJson(statePath, legacy);
+  res = runStatus();
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(JSON.parse(res.stdout).lastAck, null);
+
+  // 非法项（sequence 非整数/负数）在 validateState 即被拒绝，status 走 WATCH_STATE_CORRUPT fail-closed；
+  // 「全非法 → null」的纯函数回退分支在 CLI 路径上不可达，因读取即拒。
+  sbnWriteJson(statePath, stateWith([
+    { notificationId: sbnNf('5'), sequence: '9' },
+    { notificationId: sbnNf('6'), sequence: -1 },
+  ]));
+  res = runStatus();
+  assert.notEqual(res.status, 0, '非法 acknowledgementHistory 必须 fail-closed');
+  assert.ok(res.stderr.includes('WATCH_STATE_CORRUPT'), res.stderr);
+});
+
+// ---------------------------------------------------------------------------
+// 5. excerpt 1000 边界与 truncated
+// ---------------------------------------------------------------------------
+test('阶段 B notice excerpt 1000 边界：999/1000 不截断、1001 截为 1000 且 hash 仍对全文', async (t) => {
+  const fx = sbnLibFixture(t, { prefix: 'atw-sb-excerpt-' });
+  const bodies = {
+    e999: 'a'.repeat(999),
+    e1000: 'b'.repeat(1000),
+    e1001: 'c'.repeat(1001),
+  };
+  for (const [base, body] of Object.entries(bodies)) {
+    fx.writeTask(`task-${base}-boss@neko.md`, `# ${base}\n`);
+    fx.writeTask(`task-${base}-boss@neko-notice.md`, body);
+  }
+  const delivery = await fx.scan();
+  assert.ok(delivery);
+  const noticeEvents = delivery.event.events.filter((item) => item.kind === 'notice');
+  assert.equal(noticeEvents.length, 3);
+  const byName = new Map(noticeEvents.map((item) => [item.name, item]));
+  for (const [base, body] of Object.entries(bodies)) {
+    const event = byName.get(`task-${base}-boss@neko-notice.md`);
+    assert.ok(event, `缺少 notice 事件：${base}`);
+    assert.equal(event.action, 'notice_added');
+    assert.equal(event.hash, createHash('sha256').update(body).digest('hex'), 'hash 仍对全文 sha256');
+    if (body.length <= 1000) {
+      assert.equal(event.truncated, false);
+      assert.equal(event.excerpt.length, body.length);
+      assert.equal(event.excerpt, body);
+    } else {
+      assert.equal(event.truncated, true);
+      assert.equal(event.excerpt.length, 1000);
+      assert.equal(event.excerpt, body.slice(0, 1000));
+    }
+  }
+  await delivery.confirm({ requireAck: true });
+  const state = await sbS.readDeliveryState(path.join(fx.stateDir, 'task-neko.json'));
+  const storedByChain = new Map(
+    state.pendingNotification.events.filter((item) => item.kind === 'notice').map((item) => [item.chain, item]),
+  );
+  assert.equal(storedByChain.get('e999').excerpt.length, 999);
+  assert.equal(storedByChain.get('e999').truncated, false);
+  assert.equal(storedByChain.get('e1000').excerpt.length, 1000);
+  assert.equal(storedByChain.get('e1000').truncated, false);
+  assert.equal(storedByChain.get('e1001').excerpt.length, 1000);
+  assert.equal(storedByChain.get('e1001').truncated, true);
+});
+
+// ---------------------------------------------------------------------------
+// 6. push 指针精简与 runWakeHook argv
+// ---------------------------------------------------------------------------
+function sbnWakeFixture(t, { wake = { kind: 'codex-queue', threadId: sbnThread } } = {}) {
+  const root = sbnTemp(t, 'atw-sb-wake-');
+  const mailboxRoot = path.join(root, 'mailbox');
+  sbnMakeDirs(mailboxRoot);
+  const watchStateDir = path.join(root, 'state');
+  fs.mkdirSync(watchStateDir, { recursive: true });
+  const mainRoot = path.join(root, 'repo');
+  fs.mkdirSync(mainRoot, { recursive: true });
+  const workRoot = path.join(root, 'work');
+  fs.mkdirSync(workRoot, { recursive: true });
+  const codexHome = path.join(root, 'codex-home');
+  fs.mkdirSync(codexHome, { recursive: true });
+  const config = {
+    agents: [
+      { id: 'boss', role: 'coordinator' },
+      { id: 'codex', role: 'executor', wake },
+    ],
+  };
+  const fakeBinary = path.join(root, 'fake-codex.exe');
+  fs.writeFileSync(fakeBinary, Buffer.concat([Buffer.from('MZ'), Buffer.from([0x90, 0x00, 0x66, 0x61, 0x6b, 0x65])]));
+  fs.writeFileSync(
+    path.join(codexHome, 'session_index.jsonl'),
+    `${JSON.stringify({ id: wake.threadId })}\n`,
+    'utf8',
+  );
+  const env = { CODEX_HOME: codexHome, PATH: '', ProgramFiles: path.join(root, 'pf-empty'), LOCALAPPDATA: '' };
+  const scan = (options = {}) => sbWatch.scanMailboxOnce({
+    mode: 'task', agent: 'codex', mailboxRoot, stateDir: watchStateDir, config, ...options,
+  });
+  const hookOptions = (overrides = {}) => ({
+    config,
+    agent: 'codex',
+    mode: 'task',
+    mainRoot,
+    workRoot,
+    watchStateDir,
+    stopFilePath: path.join(watchStateDir, 'task-codex.stop'),
+    stateFilePath: path.join(watchStateDir, 'task-codex.json'),
+    watchScriptAbsPosix: sbWake.toPosixPath(path.join(sbnScriptsDir, 'mailbox-watch.mjs')),
+    env,
+    homeDir: root,
+    platform: process.platform,
+    arch: process.arch,
+    runner: async () => ({ rc: 0, timedOut: false, durationMs: 5 }),
+    threadId: wake.threadId,
+    binaryPath: fakeBinary,
+    ...overrides,
+  });
+  return { root, mailboxRoot, watchStateDir, mainRoot, workRoot, codexHome, config, fakeBinary, env, scan, hookOptions };
+}
+
+test('阶段 B push 指针最小化：3 行文本、完整 id/seq、入口 pending 与透传，runWakeHook argv 携带本批 id/序号', async (t) => {
+  const id = sbnNf('c');
+  const direct = sbWake.buildPointerText({
+    agentId: 'neko',
+    watchScriptAbsPosix: 'D:\\repo\\scripts\\mailbox-watch.mjs',
+    watchStateDirPosix: 'D:\\tmp\\state',
+    workRootPosix: 'D:\\tmp\\work',
+    passthroughText: '--config "D:/tmp/cfg.json" --mailbox-root "D:/tmp/mb"',
+    targetFiles: ['task-keep-boss@neko.md'],
+    directory: 'D:/tmp/mb/task',
+    notificationId: id,
+    totalTargetCount: 1,
+    sequence: 7,
+  });
+  const lines = direct.split('\n');
+  assert.equal(lines.length, 3, '指针固定 3 行');
+  assert.equal(lines[0], `[agentTeamWork 新任务推送] id=${id} seq=7`);
+  assert.ok(lines[0].startsWith('[agentTeamWork 新任务推送]'));
+  assert.ok(lines[1].includes('node "D:/repo/scripts/mailbox-watch.mjs" pending --mode task --agent neko'));
+  assert.ok(lines[1].includes('--state-dir "D:/tmp/state"'));
+  assert.ok(lines[1].includes('--work-root "D:/tmp/work"'));
+  assert.ok(lines[1].includes('--config "D:/tmp/cfg.json"'), '指针必须透传 --config');
+  assert.ok(lines[1].includes('--mailbox-root "D:/tmp/mb"'), '指针必须透传 --mailbox-root');
+  assert.ok(lines[2].length > 0 && lines[2].includes('pending'));
+  for (const forbidden of ['task-keep-boss@neko.md', 'WATCH_WAIT_NOT_EXPECTED', '等 2 秒', '2 秒', 'lib/wake.mjs', 'supersededBy']) {
+    assert.equal(direct.includes(forbidden), false, `指针不得再含已迁移/移除内容：${forbidden}`);
+  }
+  const noSeq = sbWake.buildPointerText({
+    agentId: 'neko',
+    watchScriptAbsPosix: '/repo/scripts/mailbox-watch.mjs',
+    watchStateDirPosix: '/tmp/state',
+    workRootPosix: '/tmp/work',
+    notificationId: id,
+  });
+  assert.equal(noSeq.split('\n')[0], `[agentTeamWork 新任务推送] id=${id} seq=-`);
+
+  // 真实 scan + confirm + runWakeHook（fake runner，不执行真实 codex）
+  const fx = sbnWakeFixture(t);
+  const taskFile = sbnWriteFile(path.join(fx.mailboxRoot, 'task', 'task-beta-boss@codex.md'), '# beta\n');
+  const t0 = Date.now();
+  const delivery = await fx.scan({ now: t0 });
+  assert.ok(delivery, '首次扫描应产生投递');
+  const event = delivery.event;
+  await delivery.confirm({ requireAck: true });
+  const calls = [];
+  const runner = async (binary, argv, options) => {
+    calls.push({ binary, argv, options });
+    return { rc: 0, timedOut: false, durationMs: 9 };
+  };
+  const result = await sbWake.runWakeHook(fx.hookOptions({ event, now: t0, runner }));
+  assert.equal(result.result, 'pushed');
+  assert.equal(result.action, 'spawn');
+  assert.equal(calls.length, 1);
+  const argv = calls[0].argv;
+  assert.deepEqual(argv.slice(0, 4), ['queue', '--thread', sbnThread, '--message']);
+  assert.equal(argv.length, 5, '未配 extraArgs 时 argv 长度保持 5');
+  const pointer = argv[4];
+  const pointerLines = pointer.split('\n');
+  assert.equal(pointerLines.length, 3);
+  const pendingState = sbS.readPendingStateSync(path.join(fx.watchStateDir, 'task-codex.json')).pendingNotification;
+  assert.equal(pendingState.id, event.notificationId);
+  assert.equal(typeof pendingState.sequence, 'number');
+  assert.equal(event.sequence, pendingState.sequence, '事件批次序号与 state 中 pending 的 sequence 同源');
+  assert.equal(pointerLines[0], `[agentTeamWork 新任务推送] id=${event.notificationId} seq=${pendingState.sequence}`);
+  assert.ok(pointer.includes(' pending --mode task --agent codex '));
+  assert.ok(pointer.includes('--state-dir'));
+  assert.ok(pointer.includes('--work-root'));
+  assert.ok(pointer.includes('mailbox-watch.mjs'));
+  assert.equal(pointer.includes('lib/wake.mjs'), false);
+  assert.equal(pointer.includes(taskFile), false, '指针不再列任务书路径列表');
+  assert.equal(pointer.includes('task-beta-boss@codex.md'), false);
+  assert.equal(pointer.includes('WATCH_WAIT_NOT_EXPECTED'), false);
+  assert.equal(pointer.includes('等 2 秒'), false);
+
+  const fallbackPointer = sbWake.buildPointerText({
+    agentId: 'codex', watchScriptAbsPosix: '/r/scripts/mailbox-watch.mjs',
+    watchStateDirPosix: '/r/state', workRootPosix: '/r',
+  });
+  assert.ok(fallbackPointer.startsWith('[agentTeamWork 新任务推送] id=- seq=-\n'), fallbackPointer);
+});
+
+// ---------------------------------------------------------------------------
+// 7. 紧凑默认文本行为
+// ---------------------------------------------------------------------------
+test('阶段 B 紧凑默认文本：chain-status 折叠/--active/--json、doctor 默认==--compact、formatMailboxEvent 紧凑格式', (t) => {
+  const fix = sbnCliRepo(t, { prefix: 'atw-sb-compact-' });
+  fix.writeTask('task-live1-boss@neko.md', '# live1\n');
+  fix.writeTask('task-live2-boss@neko.md', '# live2\n');
+  for (const name of ['old1', 'old2', 'old3']) {
+    fix.writeArchiveTask(`task-${name}-boss@neko.md`, `# ${name}\n`);
+    fix.writeArchiveReport(`report-${name}-neko@boss.md`, `# ${name} report\n`);
+  }
+  // 纯归档历史不一致（无对应任务书的归档报告）→ CHAIN_ARCHIVE_INCONSISTENT
+  fix.writeArchiveReport('report-orph1-neko@boss.md', '# orphan report\n');
+  // 归档区无法解析文件 → CHAIN_ARCHIVE_UNPARSED_FILE
+  fix.writeArchiveReport('report-garbage.md', '# garbage\n');
+
+  const csDefault = fix.run('chain-status.mjs', ['--config', fix.configPath, '--mailbox-root', fix.mailbox]);
+  assert.equal(csDefault.status, 0, csDefault.stderr);
+  const csText = csDefault.stdout;
+  assert.ok(csText.includes('live1（R0v0）'));
+  assert.ok(csText.includes('live2（R0v0）'));
+  assert.ok(csText.includes('（纯归档链 4 条已折叠；全量列表用 --json）'), csText);
+  assert.ok(csText.includes('~ CHAIN_ARCHIVE_SUMMARY: 共 2 条归档审计提示（明细用 --json 查看全量）'), csText);
+  assert.equal(csText.includes('CHAIN_ARCHIVE_INCONSISTENT'), false, '默认文本不得逐条打印归档审计明细');
+  assert.equal(csText.includes('CHAIN_ARCHIVE_UNPARSED_FILE'), false);
+  for (const pure of ['old1', 'old2', 'old3', 'orph1']) {
+    assert.equal(csText.includes(`${pure}（`), false, `默认文本应折叠纯归档链：${pure}`);
+  }
+
+  const csJsonRes = fix.run('chain-status.mjs', ['--json', '--config', fix.configPath, '--mailbox-root', fix.mailbox]);
+  const csJson = JSON.parse(csJsonRes.stdout);
+  const scope = csJson.scopes[0];
+  assert.deepEqual(scope.chains.map((chain) => chain.base), ['live1', 'live2', 'old1', 'old2', 'old3', 'orph1']);
+  assert.deepEqual(
+    scope.archiveWarnings.map((warning) => warning.code).sort(),
+    ['CHAIN_ARCHIVE_INCONSISTENT', 'CHAIN_ARCHIVE_UNPARSED_FILE'],
+    '--json 默认仍全量输出 archiveWarnings 数组',
+  );
+
+  const csActive = fix.run('chain-status.mjs', ['--active', '--config', fix.configPath, '--mailbox-root', fix.mailbox]);
+  assert.equal(csActive.status, 0, csActive.stderr);
+  const activeText = csActive.stdout;
+  assert.ok(activeText.includes('live1（R0v0）'));
+  assert.ok(activeText.includes('~ CHAIN_ARCHIVE_INCONSISTENT:'), '--active 保留逐条归档审计明细');
+  assert.ok(activeText.includes('~ CHAIN_ARCHIVE_UNPARSED_FILE:'));
+  assert.equal(activeText.includes('已折叠'), false);
+  assert.equal(activeText.includes('CHAIN_ARCHIVE_SUMMARY'), false);
+  assert.equal(activeText.includes('old1（'), false);
+
+  const csChain = fix.run('chain-status.mjs', ['--chain', 'orph1', '--config', fix.configPath, '--mailbox-root', fix.mailbox]);
+  assert.equal(csChain.status, 0, csChain.stderr);
+  assert.ok(csChain.stdout.includes('orph1（无任务书）'), '显式 --chain 选中的纯归档链在文本仍打印');
+  assert.equal(csChain.stdout.includes('已折叠'), false);
+
+  const docDefault = fix.run('doctor.mjs', ['--dir', fix.root], { cwd: fix.root, timeout: 180_000 });
+  const docCompact = fix.run('doctor.mjs', ['--dir', fix.root, '--compact'], { cwd: fix.root, timeout: 180_000 });
+  assert.ok(docDefault.stdout.length > 0);
+  assert.equal(docDefault.stdout, docCompact.stdout, 'doctor 默认文本与 --compact 必须逐字节一致');
+  const docText = docDefault.stdout;
+  assert.ok(
+    docText.includes('auditNotes: 2 条（仅审计，不计入默认退出码；明细请去掉 --compact 或用 --json 查看全量）'),
+    docText,
+  );
+  assert.equal(docText.includes('auditNotes（仅审计，不计入默认退出码）'), false, '默认文本不再展开 auditNotes 明细');
+  assert.equal(docText.includes('  info CHAIN_ARCHIVE_INCONSISTENT'), false);
+  assert.ok(docText.includes('  live1: 待实施 → neko'));
+  assert.equal(docText.includes('old1:'), false, 'doctor 默认文本折叠纯归档链');
+  assert.equal(docText.includes('orph1:'), false);
+
+  const docJsonRes = fix.run('doctor.mjs', ['--dir', fix.root, '--json'], { cwd: fix.root, timeout: 180_000 });
+  const docJson = JSON.parse(docJsonRes.stdout);
+  const docChains = docJson.chain.scopes.flatMap((item) => item.chains);
+  assert.deepEqual(docChains.map((chain) => chain.base).sort(), ['live1', 'live2', 'old1', 'old2', 'old3', 'orph1']);
+  assert.equal(docChains.find((chain) => chain.base === 'live1').hasActive, true);
+  for (const pure of ['old1', 'old2', 'old3', 'orph1']) {
+    assert.equal(docChains.find((chain) => chain.base === pure).hasActive, false);
+  }
+  assert.deepEqual(
+    docJson.auditNotes.map((note) => note.code).sort(),
+    ['CHAIN_ARCHIVE_INCONSISTENT', 'CHAIN_ARCHIVE_UNPARSED_FILE'],
+    'doctor --json 默认仍含全量 auditNotes',
+  );
+
+  // formatMailboxEvent 紧凑格式（S2 汇报真实格式）
+  const notificationId = sbnNf('d');
+  const mailboxEvent = {
+    notificationId,
+    sequence: 4,
+    mode: 'task',
+    agent: 'neko',
+    isRetry: false,
+    total: 3,
+    fresh: [],
+    events: [
+      {
+        action: 'task_updated', kind: 'task', chain: 'chain-b', version: 'R1v0', name: 'task-b-boss@neko.md',
+        taskname: 'task-b-boss@neko.md', file: '/mb/task/task-b-boss@neko.md', hash: 'b'.repeat(64),
+      },
+      {
+        action: 'new_task', kind: 'task', chain: 'chain-a', version: 'R0v0', name: 'task-a-boss@neko.md',
+        taskname: 'task-a-boss@neko.md', file: '/mb/task/task-a-boss@neko.md', hash: 'a'.repeat(64),
+      },
+      {
+        action: 'cancel_requested', kind: 'task', chain: 'chain-c', version: 'R0v0-cancel', lifecycle: 'cancel_requested',
+        name: 'task-c-cancel-boss@neko.md', taskname: 'task-c-boss@neko.md',
+        file: '/mb/task/task-c-cancel-boss@neko.md', hash: 'c'.repeat(64),
+      },
+      {
+        action: 'mailbox_problem', kind: 'task', chain: '<mailbox>', name: 'mailbox', taskname: 'mailbox',
+        file: '/mb/task', abnormal: true, problem: { code: 'WATCH_NAME_INVALID', detail: 'bad' },
+      },
+      {
+        action: 'notice_added', kind: 'notice', chain: 'chain-d', version: 'R0v0',
+        name: 'task-d-boss@neko-notice.md', taskname: 'task-d-boss@neko-notice.md',
+        file: '/mb/task/task-d-boss@neko-notice.md', hash: 'e'.repeat(64),
+        sequence: 2, expired: false, excerpt: 'hello', truncated: true,
+      },
+    ],
+    currentAssignments: [
+      { chain: 'chain-a', version: 'R0v0', baseline: null, state: 'active', file: '/mb/task/task-a-boss@neko.md' },
+      { chain: 'chain-b', version: 'R1v0', baseline: null, state: 'active', file: '/mb/task/task-b-boss@neko.md' },
+    ],
+    actionableTasks: ['task-a-boss@neko.md'],
+    problems: [{ code: 'WATCH_NAME_INVALID', detail: 'bad' }],
+    actionHint: '按顺序施工',
+    ackRequired: true,
+  };
+  const eventText = sbWatch.formatMailboxEvent(mailboxEvent);
+  const eventLines = eventText.split('\n');
+  assert.equal(
+    eventLines[0],
+    `notification=${notificationId} sequence=4 agent=neko mode=task retry=false`,
+  );
+  assert.ok(eventLines[1].includes('active_count=2'), eventLines[1]);
+  assert.ok(eventLines[1].includes('actionable_tasks=task-a-boss@neko.md'));
+  assert.ok(eventText.includes('warning=WATCH_NAME_INVALID:bad'));
+  assert.ok(eventText.includes('task_file=/mb/task/task-b-boss@neko.md taskname=task-b-boss@neko.md'));
+  assert.ok(eventText.includes('notice_file=/mb/task/task-d-boss@neko-notice.md taskname=task-d-boss@neko-notice.md'));
+  assert.ok(eventText.includes('notice_excerpt="hello" truncated=true'));
+  assert.ok(eventText.includes('notice_sequence=2 expired=false'));
+  assert.ok(eventText.includes('action_hint=按顺序施工'));
+  assert.equal(eventLines[eventLines.length - 1], `next: ack=${notificationId} wait_after=4`);
+  // 排序：异常 → 取消 → 更新/返工 → 新增/追加 → 其余（notice）
+  const at = (needle) => eventText.indexOf(needle);
+  assert.ok(at('warning=WATCH_NAME_INVALID:bad') < at('action=mailbox_problem'));
+  assert.ok(at('action=mailbox_problem') < at('action=cancel_requested'), '异常事件排在取消前');
+  assert.ok(at('action=cancel_requested') < at('action=task_updated'), '取消排在更新前');
+  assert.ok(at('action=task_updated') < at('action=new_task'), '更新排在新增前');
+  assert.ok(at('action=new_task') < at('action=notice_added'));
+  // 不打印 hash / notice_hash / 逐行 current=
+  assert.equal(/[0-9a-f]{64}/.test(eventText), false, '紧凑文本不得打印 64 位 hash');
+  assert.equal(eventText.includes('notice_hash'), false);
+  assert.equal(eventText.includes('hash='), false);
+  assert.equal(eventText.includes('current='), false, '不再逐行打印 current=');
+  // ackRequired:false → next: ack=none
+  const noAckText = sbWatch.formatMailboxEvent({ ...mailboxEvent, ackRequired: false });
+  assert.equal(
+    noAckText.split('\n').at(-1),
+    'next: ack=none wait_after=4',
+    'ackRequired:false 时 next 行为 ack=none',
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 8. 协议与文档同步断言
+// ---------------------------------------------------------------------------
+test('阶段 B 协议迁移、init 分层受管段与 CHANGELOG 同步断言', () => {
+  const protocol = fs.readFileSync(path.join(sbnRepoRoot, 'docs', 'protocol.md'), 'utf8');
+  for (const snippet of [
+    'pending --brief',
+    '{"status":"empty"}',
+    'status=empty',
+    '等 2 秒重试一次',
+    '或 `pending --brief` 返回 `status=empty`',
+    'supersededBy',
+    'already_acknowledged',
+    '前序未交报告不要并发多链',
+    'WATCH_WAIT_NOT_EXPECTED',
+    '不挂',
+    'nextAction',
+    'lastAck',
+    'rearm_wait',
+    'passive_poll',
+  ]) {
+    assert.ok(protocol.includes(snippet), `protocol.md 缺少阶段 B 迁移/新增规则：${snippet}`);
+  }
+  assert.equal(protocol.includes('chain-status' + ' --audit'), false, 'protocol 不得拼出 chain-status --audit 连续字样');
+  assert.ok(protocol.includes('`chain-status` 不接受 `--audit` 参数'));
+
+  const roadmap = { designDir: 'docs/design', file: 'docs/design/roadmap.md', milestonesDir: 'docs/design/ms' };
+  const longId = `mac-${'1'.repeat(32)}`;
+  const longHost = `Mac-${'1'.repeat(32)}.local`;
+  for (const [machineId, host] of [[null, 'host-a'], ['m-alpha-xyz', 'host-a'], [longId, longHost]]) {
+    const section = sbInit.agentsSection(
+      { coordinator: 'boss', host },
+      'scripts/agentTeamWork',
+      machineId ? `agentTeamWork/${machineId}` : 'agentTeamWork',
+      machineId,
+      roadmap,
+      { hasPush: true, hasManual: true },
+    );
+    const start = section.indexOf('<!-- agentTeamWork:START -->');
+    const end = section.indexOf('<!-- agentTeamWork:END -->', start);
+    assert.ok(start >= 0 && end > start, 'AGENTS 受管段标记不完整');
+    const managed = section.slice(start, end + '<!-- agentTeamWork:END -->'.length);
+    const bytes = Buffer.byteLength(managed, 'utf8');
+    const lines = managed.split(/\r?\n/).length;
+    assert.ok(bytes <= 4500, `分层最坏组合受管段应 ≤4500B：实测 ${bytes}B`);
+    assert.ok(lines <= 38, `分层最坏组合受管段应 ≤38 行：实测 ${lines} 行`);
+    for (const heading of ['### 角色与信箱', '### 监控布防', '### 任务与交付', '### 工作树、路线与门禁']) {
+      assert.ok(managed.includes(heading), `AGENTS 缺少清晰分节：${heading}`);
+    }
+    const pushLine = managed.split(/\r?\n/).find((line) => line.includes('[agentTeamWork 新任务推送]'));
+    assert.ok(pushLine, '分层受管段缺少 push 句');
+    for (const fragment of [
+      '[agentTeamWork 新任务推送]',
+      '`pending --brief`(或 pending)',
+      '读任务书',
+      '存计划',
+      '`ack --notification <完整id>`',
+      '施工',
+      '原子报告',
+      '结束回合',
+      'WATCH_WAIT_NOT_EXPECTED',
+    ]) {
+      assert.ok(pushLine.includes(fragment), `push 句缺少片段：${fragment}`);
+    }
+    const pos = (needle) => pushLine.indexOf(needle);
+    assert.ok(pos('push 收') < pos('`pending --brief`(或 pending)'), 'push 句顺序：收推送 → pending --brief');
+    assert.ok(pos('`pending --brief`(或 pending)') < pos('读任务书'), 'push 句顺序：pending → 读任务书');
+    assert.ok(pos('读任务书') < pos('存计划'), 'push 句顺序：读任务书 → 存计划');
+    assert.ok(pos('存计划') < pos('`ack --notification <完整id>`'), 'push 句顺序：存计划 → ack');
+    assert.ok(pos('`ack --notification <完整id>`') < pos('施工'), 'push 句顺序：ack → 施工');
+    assert.ok(pos('施工') < pos('原子报告'), 'push 句顺序：施工 → 原子报告');
+    assert.ok(pos('原子报告') < pos('结束回合'), 'push 句顺序：原子报告 → 结束回合');
+  }
+
+  const changelog = fs.readFileSync(path.join(sbnRepoRoot, 'CHANGELOG.md'), 'utf8');
+  assert.equal(changelog.includes('尚未在本版实现'), false, 'CHANGELOG 不得残留「尚未在本版实现」字样');
+  assert.ok(changelog.includes('## [0.7.0]'));
+});
+
+// ---------------------------------------------------------------------------
+// 9. §6.2 字符预算与 deriveChain 与纯归档链 N 解耦
+// ---------------------------------------------------------------------------
+test('阶段 B §6.2 验收：deriveChain 与纯归档链 N 解耦、指针+pending --brief ≤2500、主脑紧凑巡检 ≤3000', async (t) => {
+  const fix = sbnCliRepo(t, { prefix: 'atw-sb-budget-' });
+  // 安装副本布局（模拟已安装框架的仓内副本），使 doctor 默认文本成为真实主脑紧凑巡检视图
+  const installed = path.join(fix.root, 'scripts', 'agentTeamWork');
+  fs.mkdirSync(installed, { recursive: true });
+  for (const rel of ['scripts', 'assets', 'templates', 'cockpit.cmd', 'cockpit.sh']) {
+    fs.cpSync(path.join(sbnRepoRoot, rel), path.join(installed, rel), {
+      recursive: true,
+      filter: (src) => !src.includes(`${path.sep}test`) && !src.includes(`${path.sep}.run`),
+    });
+  }
+  sbnWriteFile(path.join(installed, '.agentTeamWork-version'), `${sbInit.FRAMEWORK_VERSION}\n`);
+
+  for (let i = 0; i < 20; i += 1) {
+    const base = `act${String(i).padStart(3, '0')}`;
+    fix.writeTask(`task-${base}-boss@neko.md`, `# ${base}\n`);
+  }
+  const addArchive = (from, count) => {
+    for (let i = from; i < from + count; i += 1) {
+      const base = `hist${String(i).padStart(3, '0')}`;
+      fix.writeArchiveTask(`task-${base}-boss@neko.md`, `# hist ${base}\n`);
+      fix.writeArchiveReport(`report-${base}-neko@boss.md`, `# hist report ${base}\n`);
+    }
+  };
+  addArchive(0, 500);
+  // 若干历史纯归档 notice（挂在 hist000 归档任务上）
+  fix.writeArchiveTask('task-hist000-boss@neko-notice.md', '# notice 1\n');
+  fix.writeArchiveTask('task-hist000-boss@neko-notice2.md', '# notice 2\n');
+  fix.writeArchiveTask('task-hist000-boss@neko-notice3.md', '# notice 3\n');
+
+  // 默认全量 vs deriveOnly：deriveChain 只发生在含活跃条目的链上
+  const full500 = sbChain.collectChains(fix.mailbox, fix.config, null);
+  assert.equal(full500.chains.length, 520, '默认 collectChains 含全部链（20 活跃 + 500 纯归档）');
+  assert.equal(full500.archiveWarnings.length, 0);
+  const active500 = sbChain.collectChains(fix.mailbox, fix.config, null, { deriveOnly: 'active-entries' });
+  assert.equal(active500.chains.length, 20, 'deriveOnly 只推导含活跃条目的链');
+  assert.equal(active500.chains.every((chain) => chain.entries.some((entry) => entry.area === 'active')), true);
+
+  // 再加 1 条纯归档链：默认 +1，deriveOnly 不变
+  addArchive(500, 1);
+  const full501 = sbChain.collectChains(fix.mailbox, fix.config, null);
+  assert.equal(full501.chains.length, 521);
+  const active501 = sbChain.collectChains(fix.mailbox, fix.config, null, { deriveOnly: 'active-entries' });
+  assert.equal(active501.chains.length, 20, '纯归档链 +1 后 deriveOnly 推导链数不变');
+
+  // N 从 500 加到 1000 纯归档链：总链数随 N 线性增长，deriveOnly 推导链数恒为活跃链数
+  addArchive(501, 499);
+  const full1000 = sbChain.collectChains(fix.mailbox, fix.config, null);
+  assert.equal(full1000.chains.length, 1020, 'N=1000 纯归档链时默认全量 1020 条');
+  const active1000 = sbChain.collectChains(fix.mailbox, fix.config, null, { deriveOnly: 'active-entries' });
+  assert.equal(active1000.chains.length, 20, 'N 从 500 加到 1000 时 deriveOnly 推导链数不变（与纯归档 N 解耦）');
+  assert.equal(active1000.chains.length, active500.chains.length);
+
+  // 真实 pending：先投递 20 条并 ack 消费，再投 2 条新链得到稳态「若干事件」pending
+  const scan = (now) => sbWatch.scanMailboxOnce({
+    mode: 'task', agent: 'neko', mailboxRoot: fix.mailbox, stateDir: fix.stateDir, config: fix.config,
+    now, ackRetryMs: 60_000,
+  });
+  const d1 = await scan(1000);
+  assert.ok(d1);
+  assert.equal(d1.event.events.length, 20);
+  await d1.confirm({ requireAck: true });
+  const ack = fix.run('mailbox-watch.mjs', ['ack', '--notification', d1.event.notificationId, '--agent', 'neko', '--state-dir', fix.stateDir]);
+  assert.equal(ack.status, 0, ack.stderr);
+  await scan(2000);
+  fix.writeTask('task-newa-boss@neko.md', '# new a\n');
+  fix.writeTask('task-newb-boss@neko.md', '# new b\n');
+  const d2 = await scan(3000);
+  assert.ok(d2);
+  assert.equal(d2.event.events.length, 2);
+  await d2.confirm({ requireAck: true });
+
+  const briefRes = fix.run('mailbox-watch.mjs', ['pending', '--brief', '--agent', 'neko', '--state-dir', fix.stateDir]);
+  assert.equal(briefRes.status, 0, briefRes.stderr);
+  const briefText = briefRes.stdout.trimEnd();
+  assert.ok(briefText.includes(`ack=${d2.event.notificationId}`));
+  assert.equal(briefText.includes('status=empty'), false);
+  const statePath = path.join(fix.stateDir, 'task-neko.json');
+  const state = await sbS.readDeliveryState(statePath);
+  const pointer = sbWake.buildPointerText({
+    agentId: 'neko',
+    watchScriptAbsPosix: sbWake.toPosixPath(path.join(sbnScriptsDir, 'mailbox-watch.mjs')),
+    watchStateDirPosix: sbWake.toPosixPath(fix.stateDir),
+    workRootPosix: sbWake.toPosixPath(fix.root),
+    notificationId: state.pendingNotification.id,
+    sequence: state.pendingNotification.sequence,
+  });
+  const briefChars = briefText.length;
+  const pointerChars = pointer.length;
+  console.log(`[sbn-budget] 指针=${pointerChars} + pending --brief=${briefChars} = ${pointerChars + briefChars} 字符（阈值 ≤2500）`);
+  assert.ok(
+    pointerChars + briefChars <= 2500,
+    `执行者单轮框架文本输入（紧凑指针 + pending --brief 文本）应 ≤2500 字符：实测 ${pointerChars + briefChars}`,
+  );
+
+  // 主脑紧凑巡检文本：chain-status 默认文本
+  const csDefault = fix.run('chain-status.mjs', ['--config', fix.configPath, '--mailbox-root', fix.mailbox]);
+  assert.equal(csDefault.status, 0, csDefault.stderr);
+  const csText = csDefault.stdout.trimEnd();
+  assert.ok(csText.includes('（纯归档链 1000 条已折叠；全量列表用 --json）'), csText.slice(-800));
+  const csChars = csText.length;
+  console.log(`[sbn-budget] chain-status 默认文本=${csChars} 字符（阈值 ≤3000）`);
+  assert.ok(csChars <= 3000, `chain-status 默认紧凑巡检文本应 ≤3000 字符：实测 ${csChars}`);
+
+  // 主脑紧凑巡检文本：doctor 默认文本（安装副本布局；20 活跃链 + 1000 纯归档链）
+  const docDefault = fix.run('doctor.mjs', ['--dir', fix.root], { cwd: fix.root, timeout: 240_000 });
+  const docCompact = fix.run('doctor.mjs', ['--dir', fix.root, '--compact'], { cwd: fix.root, timeout: 240_000 });
+  assert.ok(docDefault.stdout.length > 0, docDefault.stderr);
+  assert.equal(docDefault.stdout, docCompact.stdout, 'doctor 默认文本与 --compact 逐字节一致');
+  const docChars = docDefault.stdout.trimEnd().length;
+  console.log(`[sbn-budget] doctor 默认文本=${docChars} 字符（设计目标 ≤3000）`);
+  assert.ok(docChars <= 3000, `doctor 默认紧凑巡检文本应 ≤3000 字符：实测 ${docChars}`);
+});

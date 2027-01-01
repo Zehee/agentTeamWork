@@ -714,7 +714,7 @@ export function agentsSection(answers, scriptRel, scopeRel, machineId, roadmap, 
   const monitoringSection = layeredWake
     ? `### 监控布防
 - **分层布防**：\`${run('mailbox-watch.mjs')} ensure\` 幂等起 worker(不唤醒)。\`session-wait\`(默认)闭环=worker+受跟踪 wait：通知 ensure → 读批存计划 → ack → 按 nextAfterSequence 重挂 wait(刚 ack 用返回值)；交报告/结束回合前查 alive wait；wait 单租约。
-- **push/manual 不挂 wait**：会话内 wait 被拒 WATCH_WAIT_NOT_EXPECTED。push 收 \`[agentTeamWork 新任务推送]\` → 读任务书 → pending(actionableTasks/完整 id) → 存计划 → \`ack --notification <完整id>\` → 施工 → 原子报告 report/ → 结束回合；manual 手动 pending → 计划 → ack 轮询。
+- **push/manual 不挂 wait**：会话内 wait 被拒 WATCH_WAIT_NOT_EXPECTED。push 收 \`[agentTeamWork 新任务推送]\` → \`pending --brief\`(或 pending) → 读任务书 → 存计划 → \`ack --notification <完整id>\` → 施工 → 原子报告 report/ → 结束回合；manual 手动 pending → 计划 → ack 轮询。
 - **ack**：already_acknowledged 已确认；superseded 读 supersededBy 显式 ack 新 id；伪造/未知 id 报 WATCH_ACK_MISMATCH。
 - **身份与命令**：执行树 \`${run('identity.mjs')} init --agent <花名>\`；跨树用主仓脚本与 --state-dir；执行者 --agent 优先、主脑禁传，主仓 cwd 传 --agent/--work-root。
 - **成员 watcher 异常（主脑兜底）**：先 doctor/status/pending 查因，按成员 armed 闭环：缺 wait 仅 session-wait 恢复、push/manual 不催挂；无 blocker 缺 worker 先 ensure；push wake-blocked 修配置、push-failed 用 \`wake --agent <花名>\` 补推(只认 status==='pushed')；manual 提醒轮询。配置/身份/锁/状态损坏停恢复留现场上报、不盲重试。CU 桌面操作须用户单独授权(默认不含)：核花名/焦点/工作树后仅输入目标对话区，禁非目标 shell/编辑器；约 2 分钟或 3 次无进展退恢复卡；已提醒≠已恢复。`
@@ -3111,7 +3111,7 @@ function buildPlanInternal(base, answers, options = {}) {
   const wakePlan = computeWakePlan(finalConfig);
   if (wakePlan.hasPush || wakePlan.hasManual) {
     const wakeNotes = [];
-    if (wakePlan.hasPush) wakeNotes.push('push（codex-queue）成员 ensure 后无需挂 wait，走队列推送唤醒：收到推送读任务书 → pending → 保存计划 → ack → 施工 → 原子报告 → 结束回合');
+    if (wakePlan.hasPush) wakeNotes.push('push（codex-queue）成员 ensure 后无需挂 wait，走队列推送唤醒：收到推送先跑 pending（或 pending --brief）取完整 id/任务书 → 读任务书全文 → 保存计划 → ack → 施工 → 原子报告 → 结束回合');
     if (wakePlan.hasManual) wakeNotes.push('manual-pending 成员 ensure 后不挂 wait，手动 pending → 保存计划 → ack 轮询');
     wakeNotes.push('session-wait 成员仍需在会话里挂受跟踪的 wait 才算布防完成');
     nextActions.push(`主脑布防：node ${scriptsRel}/mailbox-watch.mjs ensure（幂等；事件退出自动继任）——${wakeNotes.join('；')}`);
@@ -3122,7 +3122,7 @@ function buildPlanInternal(base, answers, options = {}) {
     nextActions.push(`各机入场：在每个执行树根运行 node ${scriptsRel}/identity.mjs init --agent <花名>`);
   }
   nextActions.push(`他机加入：在另一台机器的本仓克隆上运行 init --coordinator <他机主脑花名>（自动登记新机器段），提交推送名册`);
-  nextActions.push(`端到端自检：node ${scriptsRel}/doctor.mjs（只读体检：配置/运行文件/链/工作树/路线图/监控布防；--json 机读）；日常紧凑巡检：node ${scriptsRel}/chain-status.mjs --active --compact-warnings 或 node ${scriptsRel}/doctor.mjs --compact（默认全量输出与 --json 契约不变）`);
+  nextActions.push(`端到端自检：node ${scriptsRel}/doctor.mjs（只读体检：配置/运行文件/链/工作树/路线图/监控布防；--json 机读）；日常紧凑巡检：node ${scriptsRel}/chain-status.mjs --active --compact-warnings 或 node ${scriptsRel}/doctor.mjs --compact（--json 默认全量输出不变，默认文本已为紧凑视图）`);
 
   const afterSegment = segmentSummary(targetSection);
   const publicPlan = {

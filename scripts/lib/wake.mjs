@@ -1152,32 +1152,19 @@ export function createDefaultRunner(options = {}) {
 export function buildPointerText({
   agentId, watchScriptAbsPosix, watchStateDirPosix, workRootPosix,
   passthroughText = '', targetFiles = [], directory = '', notificationId = '',
-  totalTargetCount = null,
+  totalTargetCount = null, sequence = null,
 } = {}) {
-  const files = Array.isArray(targetFiles) ? targetFiles.filter((item) => typeof item === 'string' && item !== '') : [];
-  const total = Number.isFinite(totalTargetCount) ? totalTargetCount : files.length;
-  const batch = String(notificationId ?? '').slice(0, 8);
-  const lines = [];
-  lines.push(`[agentTeamWork 新任务推送] 本批相关任务 ${total} 个（批次 ${batch} 仅展示用，不能传给 ack）`);
-  lines.push('相关任务书（先用读文件工具读全文；完整任务与顺序以 pending 输出为准）：');
-  if (files.length > 0) {
-    for (const file of files.slice(0, 3)) lines.push(`- ${toPosixPath(file)}`);
-  } else {
-    lines.push(`- 读取目录 ${toPosixPath(directory)} 中 @本人的活跃任务书`);
-  }
   const passthrough = typeof passthroughText === 'string' && passthroughText !== ''
     ? ` ${passthroughText}`
     : '';
   const script = toPosixPath(watchScriptAbsPosix);
   const stateDirPosix = toPosixPath(watchStateDirPosix);
   const workRoot = toPosixPath(workRootPosix);
-  lines.push(`第 1 步（查询本批）：node "${script}" pending --mode task --agent ${agentId} --work-root "${workRoot}" --state-dir "${stateDirPosix}"${passthrough}`);
-  lines.push('  若返回 {"status":"empty"}，等 2 秒重试一次；仍 empty 说明批次已被确认，核对后直接结束回合即可。');
-  lines.push('第 2 步（保存计划后确认已读）：从第 1 步输出 JSON 顶层 "id" 字段复制完整值（nf- 加 20 位十六进制），执行：');
-  lines.push(`  node "${script}" ack --mode task --agent ${agentId} --work-root "${workRoot}" --state-dir "${stateDirPosix}" --notification <完整id>${passthrough}`);
-  lines.push('  （若返回 superseded，按返回的 supersededBy 读取新批次再 ack；already_acknowledged 表示已确认。）');
-  lines.push('执行规则：以 pending 的 actionableTasks 与 currentAssignments 为准；actionHint 非空时参考其顺序，无 actionHint 时按任务书优先级执行；前序未交报告不要并发多链。');
-  lines.push('严格按任务书基线与边界施工，报告原子写入主仓 report/ 后正常结束回合。本会话由队列推送唤醒，无需也不应在会话内运行 mailbox-watch.mjs wait（该命令在本模式会被拒并返回 WATCH_WAIT_NOT_EXPECTED，属预期）。');
+  const seq = Number.isInteger(sequence) ? sequence : '-';
+  const lines = [];
+  lines.push(`[agentTeamWork 新任务推送] id=${notificationId || '-'} seq=${seq}`);
+  lines.push(`node "${script}" pending --mode task --agent ${agentId} --state-dir "${stateDirPosix}" --work-root "${workRoot}"${passthrough}`);
+  lines.push('以 pending 输出为准，按 AGENTS 流程 ack 后施工交报告。');
   return lines.join('\n');
 }
 
@@ -1565,6 +1552,7 @@ async function runWakeHookInner(options) {
     directory,
     notificationId,
     totalTargetCount: targetFiles.length,
+    sequence: Number.isFinite(event.sequence) ? event.sequence : null,
   });
   const messagePreview = pointerText.slice(0, 300);
   const argv = ['queue', '--thread', threadId, '--message', pointerText, ...extraArgs];
@@ -2049,6 +2037,7 @@ async function executeManualWakeInner(options) {
     directory,
     notificationId,
     totalTargetCount: targetFiles.length,
+    sequence: Number.isInteger(pendingSnapshot?.sequence) ? pendingSnapshot.sequence : null,
   });
   const messagePreview = pointerText.slice(0, 300);
   const argv = ['queue', '--thread', threadId, '--message', pointerText, ...extraArgs];
