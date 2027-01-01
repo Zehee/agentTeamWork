@@ -70,6 +70,7 @@ export function sameMailboxScope(existingScope, expectedScope) {
 const DEFAULT_ACK_RETRY_MS = 60_000;
 const NOTIFICATION_HISTORY_LIMIT = 100;
 const NOTICE_EXCERPT_LIMIT = 4000;
+export const BLOCKING_TASKS_DISPLAY_LIMIT = 10;
 
 async function listFiles(directory, optional = false) {
   try {
@@ -734,6 +735,7 @@ async function readNoticeRecord(directory, area, entry) {
 
 export async function buildMailboxSnapshot({
   mode, agent, mailboxRoot, config, machine = null, previousSnapshot = emptySnapshot(), legacySeen = null,
+  stats = null,
 }) {
   const directory = path.join(mailboxRoot, mode);
   const activeNames = await listFiles(directory);
@@ -854,25 +856,34 @@ export async function buildMailboxSnapshot({
     }
   }
 
-  const chainReport = mode === 'task' ? collectChains(mailboxRoot, config, machine) : null;
+  const chainReport = mode === 'task'
+    ? collectChains(mailboxRoot, config, machine, {
+      listed: { taskActive: activeNames, taskArchived: archivedNames },
+      deriveOnly: 'active-entries',
+      includeTerminalBases: true,
+    })
+    : null;
   const chainStatuses = Object.fromEntries(
     (chainReport?.chains ?? []).map((chain) => [chain.base, chain.status]),
   );
-  const terminalBases = new Set((chainReport?.chains ?? [])
-    .filter((chain) => ['归档完成', '已取消'].includes(chain.status)
-      && !chain.entries.some((entry) => entry.area === 'active'))
-    .map((chain) => chain.base));
+  const terminalBases = new Set(chainReport?.terminalBases ?? []);
   const activeNotices = new Map();
   const archivedNotices = new Map();
   for (const notice of validation.valid.values()) {
     if (notice.to !== agent) continue;
+    if (notice.area === 'archived'
+        && !Object.prototype.hasOwnProperty.call(previousNotices, notice.name)) continue;
     const target = notice.area === 'active' ? activeNotices : archivedNotices;
     const record = await readNoticeRecord(directory, notice.area, notice);
+    if (stats) {
+      stats.noticeFullReads = (stats.noticeFullReads ?? 0) + 1;
+      if (notice.area === 'archived') stats.archivedNoticeFullReads = (stats.archivedNoticeFullReads ?? 0) + 1;
+    }
     record.expired = terminalBases.has(record.base) || previousNotices[record.name]?.active?.expired === true;
     target.set(notice.name, record);
   }
   const relevantNotices = new Set([
-    ...Object.keys(previousNotices), ...activeNotices.keys(), ...archivedNotices.keys(),
+    ...Object.keys(previousNotices), ...activeNotices.keys(),
   ]);
   for (const name of [...relevantNotices].sort()) {
     const active = activeNotices.get(name) ?? null;
@@ -918,24 +929,28 @@ export function taskSchedulingSummary({ current, events = [], chainStatuses = {}
   const actionableTasks = workRows.map((row) => row.name);
 
   const annotatedEvents = events.map((item) => {
+    const {
+      schedulable: _s, blockingChains: _bc, blockingTasks: _bt,
+      triageHint: _th, blockingTasksTotal: _btt, ...baseItem
+    } = item;
     const annotateAppend = item.action === 'task_appended'
       && workRows.some((row) => row.chain === item.chain);
-    if (!annotateAppend) {
-      if (!('schedulable' in item) && !('triageHint' in item)) return item;
-      const { schedulable, blockingChains, blockingTasks, triageHint, ...rest } = item;
-      return rest;
-    }
+    if (!annotateAppend) return baseItem;
     const blockers = workRows.filter((row) => row.chain !== item.chain);
     const schedulable = blockers.length === 0;
+    const allBlockingTasks = blockers.map((row) => row.name);
+    const blockingTasks = allBlockingTasks.slice(0, BLOCKING_TASKS_DISPLAY_LIMIT);
+    const truncated = blockers.length > BLOCKING_TASKS_DISPLAY_LIMIT;
     const triageHint = schedulable
       ? '当前追加任务前无其他未交报告的实现/返工链；结合优先级与 currentAssignments 调度。'
-      : `追加排队：前序链尚未交报告（${blockers.map((row) => row.name).join(', ')}）；`
+      : `追加排队：前序链尚未交报告（${truncated ? `${blockingTasks.join(', ')} 等 ${blockers.length} 个任务` : allBlockingTasks.join(', ')}）；`
         + '不要并发执行多条任务链，前序交报告后提醒主脑复审归档。';
     return {
-      ...item,
+      ...baseItem,
       schedulable,
       blockingChains: blockers.map((row) => row.chain),
-      blockingTasks: blockers.map((row) => row.name),
+      blockingTasks,
+      ...(blockers.length >= BLOCKING_TASKS_DISPLAY_LIMIT ? { blockingTasksTotal: blockers.length } : {}),
       triageHint,
     };
   });
@@ -951,7 +966,9 @@ export function taskSchedulingSummary({ current, events = [], chainStatuses = {}
       : '前序链已归档；当前无待实施或返工中的任务（其余活跃链若已交报告则在等主脑复审）。'
         + '完成 ack 后按 next 重挂 wait，不要重复实现已交报告的任务。';
   } else if (blockedAppended.length > 0) {
-    actionHint = blockedAppended.map((item) => `${item.name} 排在 ${item.blockingTasks.join(', ')} 之后`).join('；')
+    actionHint = blockedAppended.map((item) => (item.blockingTasksTotal > BLOCKING_TASKS_DISPLAY_LIMIT
+      ? `${item.name} 排在 ${item.blockingTasks.join(', ')} 等 ${item.blockingTasksTotal} 个任务之后`
+      : `${item.name} 排在 ${item.blockingTasks.join(', ')} 之后`)).join('；')
       + '。前序链尚未交报告时不要并发开工；若前序已交报告请提醒主脑复审归档，归档通知会给出剩余任务。';
   } else if (readyAppended.length > 0) {
     actionHint = `追加任务无未交报告的前序实现链：${readyAppended.map((item) => item.name).join(', ')}；`

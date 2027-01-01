@@ -63,7 +63,7 @@ import {
 import { resolveRoadmapPaths } from './lib/roadmap.mjs';
 
 export const FRAMEWORK_NAME = 'agentTeamWork';
-export const FRAMEWORK_VERSION = '0.6.0';
+export const FRAMEWORK_VERSION = '0.7.0';
 
 const scriptsSrc = path.dirname(fileURLToPath(import.meta.url));
 const frameworkRoot = path.resolve(scriptsSrc, '..');
@@ -3122,7 +3122,7 @@ function buildPlanInternal(base, answers, options = {}) {
     nextActions.push(`各机入场：在每个执行树根运行 node ${scriptsRel}/identity.mjs init --agent <花名>`);
   }
   nextActions.push(`他机加入：在另一台机器的本仓克隆上运行 init --coordinator <他机主脑花名>（自动登记新机器段），提交推送名册`);
-  nextActions.push(`端到端自检：node ${scriptsRel}/doctor.mjs（只读体检：配置/运行文件/链/工作树/路线图/监控布防；--json 机读）`);
+  nextActions.push(`端到端自检：node ${scriptsRel}/doctor.mjs（只读体检：配置/运行文件/链/工作树/路线图/监控布防；--json 机读）；日常紧凑巡检：node ${scriptsRel}/chain-status.mjs --active --compact-warnings 或 node ${scriptsRel}/doctor.mjs --compact（默认全量输出与 --json 契约不变）`);
 
   const afterSegment = segmentSummary(targetSection);
   const publicPlan = {

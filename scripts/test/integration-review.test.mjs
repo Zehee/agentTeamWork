@@ -17,6 +17,13 @@ import * as cfgI from '../lib/teamwork-config.mjs';
 import * as snapI from '../lib/mailbox-snapshot.mjs';
 import * as watchI from '../mailbox-watch.mjs';
 
+import * as wakeI2 from '../lib/wake.mjs';
+import * as csI2 from '../chain-status.mjs';
+import * as cfgI2 from '../lib/teamwork-config.mjs';
+import * as snapI2 from '../lib/mailbox-snapshot.mjs';
+import * as watchI2 from '../mailbox-watch.mjs';
+import * as initI2 from '../init.mjs';
+
 const scriptsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const repoRoot = path.resolve(scriptsDir, '..');
 const HERE = os.hostname();
@@ -1645,7 +1652,7 @@ test('init --inspect：fresh/existing/自定义机器段/损坏配置结构化�
   assert.equal(freshJson.local.machineId, sanitizeMachineId(HERE));
   assert.equal(freshJson.local.registered, false);
   assert.equal(freshJson.installedFramework.exists, false);
-  assert.equal(freshJson.sourceFramework.version, '0.6.0');
+  assert.equal(freshJson.sourceFramework.version, '0.7.0');
   assert.ok(freshJson.sourceFramework.commit === null || /^[0-9a-f]{40}$/.test(freshJson.sourceFramework.commit));
   assert.deepEqual(snapshotTree(fresh), freshBefore, 'inspect 不得写盘或改 git index');
 
@@ -6138,4 +6145,869 @@ test('init CLI：重跑保留 wake、修改 wake 更新分层 AGENTS 与 nextSte
   const agentsText3 = fs.readFileSync(agentsPath, 'utf8');
   assert.ok(!agentsText3.includes('push/manual 不挂 wait'), '移除全部 push/manual 后受管段应回到默认 session-wait 文案');
   assert.ok(assertConciseAgentsSection(agentsText3));
+});
+
+const waiRepoRoot = repoRoot;
+const waiScriptsDir = path.join(waiRepoRoot, 'scripts');
+const waiGcKeys = [
+  'apply', 'candidates', 'command', 'failed', 'recordsPresent', 'removed',
+  'removedFiles', 'removedWakeRecords', 'skippedCount', 'skippedReasons', 'wouldRemove',
+];
+
+function waiSleep(ms) {
+  return new Promise((resolve) => { setTimeout(resolve, ms); });
+}
+
+function waiSetup(t) {
+  const raw = fs.mkdtempSync(path.join(os.tmpdir(), 'atw-phasea-i-'));
+  let root = raw;
+  try { root = fs.realpathSync.native(raw); } catch { root = raw; }
+  const children = new Set();
+  t.after(async () => {
+    for (const child of [...children]) {
+      if (!child || child.exitCode !== null || child.signalCode !== null) continue;
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      await Promise.race([
+        new Promise((resolve) => child.once('exit', resolve)),
+        waiSleep(3000),
+      ]);
+    }
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+  });
+  const track = (child) => {
+    if (!child) return child;
+    children.add(child);
+    child.once('exit', () => { children.delete(child); });
+    return child;
+  };
+  return { root, track };
+}
+
+function waiGit(cwd, args) {
+  const result = spawnSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 60_000,
+    env: {
+      ...process.env,
+      GIT_CONFIG_COUNT: '3',
+      GIT_CONFIG_KEY_0: 'user.email',
+      GIT_CONFIG_VALUE_0: 'phase-a@test',
+      GIT_CONFIG_KEY_1: 'user.name',
+      GIT_CONFIG_VALUE_1: 'phase-a',
+      GIT_CONFIG_KEY_2: 'maintenance.auto',
+      GIT_CONFIG_VALUE_2: 'false',
+    },
+  });
+  assert.equal(result.status, 0, `git ${args.join(' ')}: ${result.stderr ?? result.error?.message}`);
+  return (result.stdout ?? '').trim();
+}
+
+function waiInitGitRepo(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  waiGit(dir, ['init', '-q', '-b', 'master']);
+  return dir;
+}
+
+function waiWriteJson(file, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+}
+
+function waiReadJson(file) {
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
+function waiEnv(extra = {}) {
+  return {
+    ...process.env,
+    TEAMWORK_CONFIG: '',
+    TEAMWORK_AGENT: '',
+    TEAMWORK_HOST: '',
+    TEAMWORK_WATCH_NO_REARM: '1',
+    ...extra,
+  };
+}
+
+function waiCli(script, args, options = {}) {
+  const scriptPath = path.isAbsolute(script) ? script : path.join(waiScriptsDir, script);
+  return spawnSync(process.execPath, [scriptPath, ...args], {
+    cwd: options.cwd ?? waiRepoRoot,
+    env: waiEnv(options.env ?? {}),
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: options.timeout ?? 120_000,
+    maxBuffer: 32 * 1024 * 1024,
+  });
+}
+
+function waiParse(result) {
+  try {
+    return JSON.parse(result.stdout);
+  } catch {
+    return null;
+  }
+}
+
+function waiSnapshotTree(root) {
+  const entries = {};
+  const walk = (current) => {
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      const full = path.join(current, entry.name);
+      const rel = path.relative(root, full).split(path.sep).join('/');
+      if (entry.name === '.git') continue;
+      if (entry.isDirectory()) {
+        entries[`${rel}/`] = 'dir';
+        walk(full);
+      } else if (entry.isFile()) {
+        entries[rel] = createHash('sha256').update(fs.readFileSync(full)).digest('hex');
+      } else {
+        entries[rel] = 'other';
+      }
+    }
+  };
+  walk(root);
+  return entries;
+}
+
+function waiDirState(dir) {
+  if (!fs.existsSync(dir)) return { exists: false, entries: [] };
+  const entries = [];
+  const walk = (current) => {
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      const full = path.join(current, entry.name);
+      const rel = path.relative(dir, full).split(path.sep).join('/');
+      if (entry.isDirectory()) {
+        entries.push(`${rel}/`);
+        walk(full);
+      } else {
+        const stat = fs.statSync(full);
+        entries.push(`${rel}|${stat.size}|${stat.mtimeMs}`);
+      }
+    }
+  };
+  walk(dir);
+  entries.sort();
+  return { exists: true, entries };
+}
+
+function waiSetMtime(file, ageMs) {
+  const when = new Date(Date.now() - ageMs);
+  fs.utimesSync(file, when, when);
+}
+
+function waiTouch(file) {
+  const now = new Date();
+  fs.utimesSync(file, now, now);
+}
+
+function waiDeadPid() {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const probe = spawnSync(process.execPath, ['-e', 'process.exit(0)'], {
+      encoding: 'utf8', windowsHide: true, timeout: 30_000,
+    });
+    const pid = probe.pid;
+    assert.ok(Number.isSafeInteger(pid) && pid > 0, `无法获得已退出子进程 pid：${probe.error?.message ?? ''}`);
+    let alive = true;
+    try { process.kill(pid, 0); } catch (error) { alive = error.code !== 'ESRCH'; }
+    if (!alive) return pid;
+  }
+  throw new Error('无法获取确认 ESRCH 的死 pid');
+}
+
+function waiNf(ch) {
+  return `nf-${ch.repeat(20)}`;
+}
+
+function waiUuid(seed) {
+  return `11111111-2222-4333-8444-${String(seed).padStart(12, '0')}`;
+}
+
+function waiLockRecord(pid, token, mode = 'task', agent = 'neko') {
+  return {
+    pid,
+    startedAt: Date.now() - 3_600_000,
+    mode,
+    agent,
+    token,
+    hostname: 'phase-a-host',
+  };
+}
+
+function waiDeliveryState(pendingId, sequence = 1) {
+  return {
+    version: 2,
+    scope: 'task:neko',
+    notifiedSnapshot: { chains: {}, notices: {} },
+    pendingNotification: {
+      id: pendingId,
+      sequence,
+      events: [],
+      nextRetryAt: Date.now() + 600_000,
+      firstNotifiedAt: new Date().toISOString(),
+      attempts: 0,
+    },
+    sequence,
+    notificationHistory: [],
+    acknowledgedNotifications: [],
+    acknowledgementHistory: [],
+  };
+}
+
+function waiMakeRepo(setup, name, rawConfig = null) {
+  const repo = path.join(setup.root, name);
+  waiInitGitRepo(repo);
+  fs.writeFileSync(path.join(repo, 'README.md'), `# ${name}\n`, 'utf8');
+  if (rawConfig !== null) waiWriteJson(path.join(repo, 'teamwork.config.json'), rawConfig);
+  waiGit(repo, ['add', '-A']);
+  waiGit(repo, ['commit', '-q', '-m', 'init']);
+  return repo;
+}
+
+function waiManagedSlice(text) {
+  const startMarker = '<!-- agentTeamWork:START -->';
+  const endMarker = '<!-- agentTeamWork:END -->';
+  const start = text.indexOf(startMarker);
+  const end = text.indexOf(endMarker, start);
+  assert.ok(start >= 0 && end > start, 'AGENTS 受管段标记不完整');
+  return text.slice(start, end + endMarker.length);
+}
+
+function waiAssertConciseAgentsSection(text) {
+  const managed = waiManagedSlice(text);
+  const lines = managed.split(/\r?\n/).length;
+  const bytes = Buffer.byteLength(managed, 'utf8');
+  assert.ok(lines <= 50, `AGENTS 受管段应保持简洁：${lines} 行`);
+  assert.ok(bytes <= 4500, `AGENTS 受管段应保持简洁：${bytes} 字节`);
+  for (const heading of ['### 角色与信箱', '### 监控布防', '### 任务与交付', '### 工作树、路线与门禁']) {
+    assert.ok(managed.includes(heading), `AGENTS 缺少清晰分节：${heading}`);
+  }
+  return managed;
+}
+
+async function waiSeedPending({ repo, stateDir, rawConfig, agent = 'neko' }) {
+  const taskDir = path.join(repo, 'agentTeamWork', 'task');
+  fs.mkdirSync(taskDir, { recursive: true });
+  fs.writeFileSync(path.join(taskDir, `task-live-boss@${agent}.md`), '# live task\n', 'utf8');
+  const config = cfgI2.validateTeamworkConfig(rawConfig);
+  const machine = cfgI2.machineForHost(config, {});
+  const mailboxRoot = path.join(repo, cfgI2.mailboxScopeDir(config, machine));
+  const delivery = await watchI2.scanMailboxOnce({
+    mode: 'task',
+    agent,
+    mailboxRoot,
+    stateDir,
+    config,
+    machine,
+    ackRetryMs: 60_000,
+  });
+  assert.ok(delivery, 'waiSeedPending：scanMailboxOnce 未返回投递事件');
+  await delivery.confirm({ requireAck: true });
+  const statePath = path.join(stateDir, `task-${agent}.json`);
+  const state = await snapI2.readDeliveryState(statePath);
+  assert.ok(state.pendingNotification?.id, 'waiSeedPending：状态缺少 pendingNotification');
+  return { state, statePath, pending: state.pendingNotification, pendingId: state.pendingNotification.id };
+}
+
+test('gc 完整闭环：参数守卫零写盘、精简上下文、B 类锁隔离矩阵与 C 类 records 防误配', (t) => {
+  const setup = waiSetup(t);
+  const config = { agents: [{ id: 'boss', role: 'coordinator' }, { id: 'neko', role: 'executor' }] };
+  const repo = waiMakeRepo(setup, 'gc-repo', config);
+  const stateDir = path.join(setup.root, 'state-c');
+  const recordsDir = path.join(stateDir, 'wake', 'records');
+  fs.mkdirSync(recordsDir, { recursive: true });
+
+  const livePid = process.pid;
+  const deadPid = waiDeadPid();
+  const oldAt = Date.now() - 8 * 24 * 3600 * 1000;
+  const pendingId = waiNf('1');
+  const oldIds = [waiNf('2'), waiNf('3')];
+  const recentId = waiNf('4');
+
+  const writeFileAt = (rel, content) => {
+    const file = path.join(stateDir, rel);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, typeof content === 'string' ? content : `${JSON.stringify(content)}\n`, 'utf8');
+    return file;
+  };
+
+  // 合法 delivery state（pending 保护）＋ schema 不同的 wait-lease / wait-presence 诱饵
+  writeFileAt('task-neko.json', waiDeliveryState(pendingId));
+  const leaseDecoy = writeFileAt('task-neko.wait-lease.json', {
+    pid: livePid, token: 'lease-decoy', mode: 'task', agent: 'neko', afterSequence: 0, updatedAt: Date.now(),
+  });
+  const presenceDecoy = writeFileAt(`task-neko.wait-presence.${livePid}.json`, {
+    pid: livePid, agent: 'neko', mode: 'task', startedAt: Date.now() - 1000, afterSequence: 0, updatedAt: Date.now(),
+  });
+  // A 类补充：死 pid 的正式 presence 文件（无年龄门槛即候选）
+  const presenceRel = `report-boss.wait-presence.${deadPid}.json`;
+  writeFileAt(presenceRel, {
+    pid: deadPid, agent: 'boss', mode: 'report', startedAt: Date.now() - 120_000, afterSequence: 0, updatedAt: Date.now() - 120_000,
+  });
+
+  // wake/records：2 条超 7 天未保护 + 1 条受 pending 保护（超 7 天）+ 1 条新近未保护
+  const writeRecord = (id, at, status = 'skip') => {
+    fs.writeFileSync(
+      wakeI2.wakeRecordPathFor(stateDir, id),
+      `${JSON.stringify({ v: 1, notificationId: id, agent: 'neko', mode: 'task', status, at }, null, 2)}\n`,
+      'utf8',
+    );
+  };
+  writeRecord(oldIds[0], oldAt, 'skip');
+  writeRecord(oldIds[1], oldAt, 'failed');
+  writeRecord(pendingId, oldAt, 'skip');
+  writeRecord(recentId, Date.now(), 'skip');
+
+  // B 类矩阵（stateDir 根 worker 隔离副本 + wake/ push 隔离副本）；root_lock_present 用独立身份
+  // report-boss 的根锁，避免与 task-neko 候选的根锁（不存在）互相干扰。
+  const staleOkRel = `task-neko.lock.stale.${waiUuid(4)}.tokok`;
+  const staleAliveRel = `task-neko.lock.stale.${waiUuid(1)}.tokalive`;
+  const staleRootRel = `report-boss.lock.stale.${waiUuid(2)}.tokroot`;
+  const staleRecentRel = `task-neko.lock.stale.${waiUuid(3)}.tokrecent`;
+  const releaseBadJsonRel = 'task-neko.lock.release.tokinvalid';
+  const releaseBadPidRel = 'task-neko.lock.release.tokbadpid';
+  const rootLockRel = 'report-boss.lock';
+  const pushOkRel = `wake/task-neko.push.lock.stale.${waiUuid(5)}`;
+  const reclaimLeaseRel = `task-neko.wait-lease.json.reclaim.${livePid}.${waiUuid(6)}`;
+  const reclaimLockRel = 'task-neko.lock.reclaim.tokreclaim';
+
+  waiSetMtime(writeFileAt(staleAliveRel, waiLockRecord(livePid, 'tokalive')), 30 * 60_000);
+  waiSetMtime(writeFileAt(staleRootRel, waiLockRecord(deadPid, 'tokroot', 'report', 'boss')), 30 * 60_000);
+  waiSetMtime(writeFileAt(rootLockRel, waiLockRecord(livePid, 'rootlock', 'report', 'boss')), 30 * 60_000);
+  writeFileAt(staleRecentRel, waiLockRecord(deadPid, 'tokrecent'));
+  writeFileAt(releaseBadJsonRel, '{bad');
+  writeFileAt(releaseBadPidRel, { token: 'tokbadpid', pid: -3 });
+  waiSetMtime(writeFileAt(staleOkRel, waiLockRecord(deadPid, 'tokok')), 20 * 60_000);
+  waiSetMtime(writeFileAt(pushOkRel, waiLockRecord(deadPid, 'tokpush')), 20 * 60_000);
+  waiSetMtime(writeFileAt(reclaimLeaseRel, waiLockRecord(deadPid, 'tokreclaim')), 30 * 60_000);
+  waiSetMtime(writeFileAt(reclaimLockRel, waiLockRecord(deadPid, 'tokreclaim')), 30 * 60_000);
+
+  const waiGc = (args) => waiCli('mailbox-watch.mjs', ['gc', ...args], { cwd: repo });
+  const beforeState = waiDirState(stateDir);
+  const beforeRepo = waiSnapshotTree(repo);
+  const beforeRoot = waiDirState(setup.root);
+
+  // 1) 参数守卫：空 state-dir / config / 半对 mode-agent / 非法 agent / --apply 赋值 / 非 gc 子命令
+  for (const [label, args] of [
+    ['gc --state-dir=', ['--state-dir=']],
+    ['gc --state-dir ""', ['--state-dir', '']],
+    ['gc --config=', ['--config=']],
+    ['gc --mode task（缺 --agent）', ['--mode', 'task', '--state-dir', stateDir]],
+    ['gc --mode task --agent 非法', ['--mode', 'task', '--agent', 'Neko_Bad', '--state-dir', stateDir]],
+    ['gc --apply=true', ['--apply=true', '--state-dir', stateDir]],
+  ]) {
+    const result = waiGc(args);
+    assert.equal(result.status, 1, `${label} 应 exit 1：${result.stdout}${result.stderr}`);
+    assert.ok(result.stderr.includes('WATCH_BAD_ARGS'), `${label} 缺 WATCH_BAD_ARGS：${result.stderr}`);
+  }
+  const statusApply = waiCli('mailbox-watch.mjs', ['status', '--apply'], { cwd: repo });
+  assert.equal(statusApply.status, 1, statusApply.stdout + statusApply.stderr);
+  assert.ok(statusApply.stderr.includes('WATCH_BAD_ARGS'), statusApply.stderr);
+  assert.deepEqual(waiDirState(setup.root), beforeRoot, '参数守卫阶段临时目录必须零写盘（含 mtime）');
+  assert.deepEqual(waiDirState(stateDir), beforeState, '参数守卫阶段必须零写盘、零删除');
+  assert.deepEqual(waiSnapshotTree(repo), beforeRepo, '参数守卫阶段不得改动仓库');
+
+  // 2) dry-run：主树 cwd、不传 --agent、无身份文件
+  const dry = waiGc(['--state-dir', stateDir]);
+  assert.equal(dry.status, 0, dry.stdout + dry.stderr);
+  const dryJson = waiParse(dry);
+  assert.ok(dryJson, dry.stdout);
+  assert.deepEqual(Object.keys(dryJson).sort(), waiGcKeys, 'gc 输出字段集合必须与 §3.4.2 完全一致');
+  assert.equal(dryJson.command, 'gc');
+  assert.equal(dryJson.apply, false);
+  assert.equal(dryJson.removed, 0);
+  assert.deepEqual(dryJson.removedFiles, []);
+  assert.equal(dryJson.removedWakeRecords, 0);
+  const expectedCandidates = [presenceRel, staleOkRel, pushOkRel].sort((a, b) => a.localeCompare(b));
+  assert.deepEqual(dryJson.candidates, expectedCandidates, JSON.stringify(dryJson));
+  assert.equal(dryJson.wouldRemove, dryJson.candidates.length);
+  assert.equal(dryJson.recordsPresent, 4);
+  assert.deepEqual(dryJson.skippedReasons, {
+    pid_alive_or_unknown: 1, root_lock_present: 1, too_recent: 1, invalid_record: 2,
+  });
+  assert.equal(dryJson.skippedCount, Object.values(dryJson.skippedReasons).reduce((a, b) => a + b, 0));
+  assert.equal(dryJson.skippedCount, 5);
+  assert.equal('state_unreadable' in dryJson.skippedReasons, false);
+  assert.deepEqual(dryJson.failed, []);
+  assert.deepEqual(waiDirState(stateDir), beforeState, 'dry-run 必须零写盘（字节与 mtime 完全一致）');
+  assert.deepEqual(waiSnapshotTree(repo), beforeRepo, 'dry-run 不得改动仓库');
+  for (const rel of expectedCandidates) {
+    assert.equal(fs.existsSync(path.join(stateDir, rel)), true, `dry-run 不得删除候选：${rel}`);
+  }
+
+  // 3) --apply：A+B 删除，C 类按保护清理 records，诱饵/跳过项/被保护记录保留
+  const applied = waiGc(['--state-dir', stateDir, '--apply']);
+  assert.equal(applied.status, 0, applied.stdout + applied.stderr);
+  const appliedJson = waiParse(applied);
+  assert.ok(appliedJson, applied.stdout);
+  assert.deepEqual(Object.keys(appliedJson).sort(), waiGcKeys);
+  assert.equal(appliedJson.apply, true);
+  assert.deepEqual(appliedJson.candidates, dryJson.candidates, '--apply 的 candidates 为执行前评估候选');
+  assert.equal(appliedJson.wouldRemove, appliedJson.candidates.length);
+  assert.equal(appliedJson.removed, 3);
+  assert.equal(appliedJson.removed, appliedJson.removedFiles.length);
+  assert.deepEqual(appliedJson.removedFiles, expectedCandidates);
+  assert.equal(appliedJson.removedWakeRecords, 2, 'C 类只能删超 7 天未保护的 2 条 records');
+  assert.equal('state_unreadable' in appliedJson.skippedReasons, false, 'schema 不同的诱饵不得触发 state_unreadable');
+  assert.deepEqual(appliedJson.skippedReasons, dryJson.skippedReasons);
+  assert.equal(appliedJson.skippedCount, 5);
+  assert.deepEqual(appliedJson.failed, []);
+  assert.equal(appliedJson.recordsPresent, 4);
+  for (const rel of expectedCandidates) {
+    assert.equal(fs.existsSync(path.join(stateDir, rel)), false, `--apply 应删除候选：${rel}`);
+  }
+  for (const rel of [
+    staleAliveRel, staleRootRel, staleRecentRel, releaseBadJsonRel, releaseBadPidRel, rootLockRel,
+    reclaimLeaseRel, reclaimLockRel, 'task-neko.json', 'task-neko.wait-lease.json',
+    `task-neko.wait-presence.${livePid}.json`,
+  ]) {
+    assert.equal(fs.existsSync(path.join(stateDir, rel)), true, `不得触碰：${rel}`);
+  }
+  assert.equal(fs.existsSync(leaseDecoy), true);
+  assert.equal(fs.existsSync(presenceDecoy), true);
+  assert.deepEqual(
+    fs.readdirSync(recordsDir).sort(),
+    [`${pendingId}.json`, `${recentId}.json`].sort(),
+    '受 pending 保护的旧记录与新记录必须保留',
+  );
+
+  // 4) 真正 delivery state 损坏：整体跳过 C 类（state_unreadable），records 零删除，A/B 照常
+  const stateDir2 = path.join(setup.root, 'state-corrupt');
+  fs.mkdirSync(path.join(stateDir2, 'wake', 'records'), { recursive: true });
+  fs.writeFileSync(path.join(stateDir2, 'task-neko.json'), '{bad', 'utf8');
+  const corruptRecordId = waiNf('9');
+  fs.writeFileSync(
+    wakeI2.wakeRecordPathFor(stateDir2, corruptRecordId),
+    `${JSON.stringify({ v: 1, notificationId: corruptRecordId, agent: 'neko', mode: 'task', status: 'skip', at: oldAt }, null, 2)}\n`,
+    'utf8',
+  );
+  const pushOk2Rel = `wake/task-neko.push.lock.stale.${waiUuid(7)}`;
+  const pushOk2File = path.join(stateDir2, ...pushOk2Rel.split('/'));
+  fs.writeFileSync(pushOk2File, JSON.stringify(waiLockRecord(deadPid, 'tokpush2')), 'utf8');
+  waiSetMtime(pushOk2File, 20 * 60_000);
+  const applied2 = waiGc(['--state-dir', stateDir2, '--apply']);
+  assert.equal(applied2.status, 0, applied2.stdout + applied2.stderr);
+  const applied2Json = waiParse(applied2);
+  assert.ok(applied2Json, applied2.stdout);
+  assert.deepEqual(Object.keys(applied2Json).sort(), waiGcKeys);
+  assert.equal(applied2Json.skippedReasons.state_unreadable, 1);
+  assert.deepEqual(Object.keys(applied2Json.skippedReasons), ['state_unreadable']);
+  assert.equal(applied2Json.skippedCount, 1);
+  assert.equal(applied2Json.removedWakeRecords, 0, 'state 不可读时必须整体跳过 C 类');
+  assert.equal(applied2Json.recordsPresent, 1);
+  assert.deepEqual(applied2Json.removedFiles, [pushOk2Rel]);
+  assert.equal(applied2Json.removed, 1);
+  assert.equal(fs.existsSync(wakeI2.wakeRecordPathFor(stateDir2, corruptRecordId)), true, 'records 必须零删除');
+  assert.equal(fs.existsSync(path.join(stateDir2, 'task-neko.json')), true);
+});
+
+test('doctor --compact 与 WATCH_LOCK_ISOLATE_ORPHAN 端到端：只读、折叠文案、gc 清理闭环', (t) => {
+  const setup = waiSetup(t);
+  const repo = path.join(setup.root, 'doctor-repo');
+  fs.mkdirSync(repo, { recursive: true });
+  waiGit(repo, ['init', '-q', '-b', 'master']);
+  fs.writeFileSync(path.join(repo, 'README.md'), '# doctor phase-a\n', 'utf8');
+  waiGit(repo, ['add', '-A']);
+  waiGit(repo, ['commit', '-q', '-m', 'init']);
+  const init = waiCli('init.mjs', ['--yes', '--dir', repo, '--coordinator', 'boss', '--executor', 'neko'], { cwd: repo });
+  assert.equal(init.status, 0, init.stdout + init.stderr);
+  waiWriteJson(path.join(repo, 'teamwork.config.json'), {
+    agents: [{ id: 'boss', role: 'coordinator' }, { id: 'neko', role: 'executor' }],
+    stateDir: 'scripts/.run',
+  });
+
+  const mailbox = path.join(repo, 'agentTeamWork');
+  fs.mkdirSync(path.join(mailbox, 'task', 'archive'), { recursive: true });
+  fs.mkdirSync(path.join(mailbox, 'report', 'archive'), { recursive: true });
+  fs.writeFileSync(path.join(mailbox, 'task', 'task-live-boss@neko.md'), '# live task\n', 'utf8');
+  fs.writeFileSync(path.join(mailbox, 'task', 'archive', 'task-archive-only-boss@neko.md'), '# archived task\n', 'utf8');
+  fs.writeFileSync(path.join(mailbox, 'report', 'archive', 'report-archive-only-neko@boss.md'), '# archived report\n', 'utf8');
+  fs.writeFileSync(path.join(mailbox, 'task', 'archive', 'not-a-mailbox-file.md'), '# noise\n', 'utf8');
+
+  const doctorPath = path.join(repo, 'scripts', 'agentTeamWork', 'scripts', 'doctor.mjs');
+  const stateDir = path.join(repo, 'scripts', '.run', 'mailbox-watch');
+  fs.mkdirSync(stateDir, { recursive: true });
+  const deadPid = waiDeadPid();
+  const staleRel = `task-neko.lock.stale.${waiUuid(8)}.tokenstale`;
+  const releaseRel = 'report-boss.lock.release.tokenrelease';
+  const staleFile = path.join(stateDir, staleRel);
+  const releaseFile = path.join(stateDir, releaseRel);
+  fs.writeFileSync(staleFile, `${JSON.stringify(waiLockRecord(deadPid, 'tokenstale', 'task', 'neko'))}\n`, 'utf8');
+  fs.writeFileSync(releaseFile, `${JSON.stringify(waiLockRecord(deadPid, 'tokenrelease', 'report', 'boss'))}\n`, 'utf8');
+  waiSetMtime(staleFile, 120_000);
+
+  // doctor 只读；每次调用前刷新新近 .release. 的 mtime，避免慢机超过 30s 龄门槛造成误报
+  const waiRunDoctor = (args = []) => {
+    try { waiTouch(releaseFile); } catch { /* ignore */ }
+    const beforeDirState = waiDirState(stateDir);
+    const out = waiCli(doctorPath, ['--dir', repo, ...args], { cwd: repo });
+    assert.deepEqual(waiDirState(stateDir), beforeDirState, `doctor 对 stateDir 必须只读（字节与 mtime 零改动）：${args.join(' ')}`);
+    return out;
+  };
+  const waiHeadLine = (out) => out.split(/\r?\n/).find((line) => line.startsWith('chain: ')) ?? '';
+  const waiIsolateIssues = (json) => (json?.issues ?? []).filter((item) => item.code === 'WATCH_LOCK_ISOLATE_ORPHAN');
+
+  const beforeTree = waiSnapshotTree(repo);
+  const jsonRun = waiRunDoctor(['--json']);
+  assert.equal(jsonRun.status, 1, jsonRun.stdout + jsonRun.stderr);
+  const json = waiParse(jsonRun);
+  assert.ok(json, jsonRun.stdout);
+  assert.equal(json.mode, 'doctor');
+  assert.equal(json.readOnly, true);
+  assert.equal(json.summary.ok, false);
+  assert.equal(json.summary.exitCode, 1);
+
+  const isolates = waiIsolateIssues(json);
+  assert.equal(isolates.length, 1, JSON.stringify((json.issues ?? []).map((item) => item.code)));
+  assert.equal(isolates[0].severity, 'warning');
+  assert.equal(isolates[0].source, 'watchers');
+  assert.ok(isolates[0].detail.includes('1 个超龄 worker 锁隔离残留'), isolates[0].detail);
+  assert.ok(isolates[0].detail.includes(staleRel), isolates[0].detail);
+  assert.equal(isolates[0].detail.includes(releaseRel), false, '新近 .release. 不得计入告警');
+  assert.ok(isolates[0].detail.includes('mailbox-watch.mjs gc'), isolates[0].detail);
+  assert.equal((json.actionIssues ?? []).filter((item) => item.code === 'WATCH_LOCK_ISOLATE_ORPHAN').length, 1);
+
+  assert.equal(json.chain.state, 'ok');
+  const allChains = json.chain.scopes.flatMap((scope) => scope.chains);
+  for (const chain of allChains) {
+    assert.equal(typeof chain.hasActive, 'boolean', `${chain.base} 缺少布尔 hasActive`);
+  }
+  const liveChain = allChains.find((chain) => chain.base === 'live');
+  const archiveChain = allChains.find((chain) => chain.base === 'archive-only');
+  assert.ok(liveChain && archiveChain, JSON.stringify(allChains.map((chain) => chain.base)));
+  assert.equal(liveChain.hasActive, true);
+  assert.equal(archiveChain.hasActive, false);
+  assert.deepEqual(
+    Object.keys(liveChain).sort(),
+    ['assignee', 'base', 'blocking', 'errors', 'hasActive', 'status', 'version'],
+    'doctor --json 链对象只应新增 hasActive',
+  );
+  assert.equal(liveChain.status, '待实施');
+  assert.equal(liveChain.assignee, 'neko');
+  assert.equal(liveChain.version, 'R0v0');
+  assert.equal(liveChain.blocking, false);
+  assert.deepEqual(liveChain.errors, []);
+  assert.equal(archiveChain.status, '归档完成');
+  assert.equal(archiveChain.assignee, null);
+  assert.equal(archiveChain.blocking, false);
+
+  const archiveNotes = (json.auditNotes ?? []).filter((item) => item.code === 'CHAIN_ARCHIVE_UNPARSED_FILE');
+  assert.equal(archiveNotes.length, 1, JSON.stringify(json.auditNotes));
+  assert.ok(archiveNotes[0].detail.includes('not-a-mailbox-file.md'));
+  assert.equal(
+    (json.actionIssues ?? []).some((item) => item.code === 'CHAIN_ARCHIVE_UNPARSED_FILE'),
+    false,
+    '默认模式归档审计只进 auditNotes，不进 actionIssues',
+  );
+  const auditCount = json.auditNotes.length;
+
+  // 默认文本：逐链全量 + 逐条 auditNotes + 恰好 1 条隔离告警
+  const textRun = waiRunDoctor();
+  assert.equal(textRun.status, 1, textRun.stdout + textRun.stderr);
+  const textOut = textRun.stdout;
+  assert.ok(textOut.includes('live: 待实施 → neko'), textOut);
+  assert.ok(textOut.includes('archive-only: 归档完成'), textOut);
+  assert.ok(textOut.includes('auditNotes（仅审计，不计入默认退出码）'), textOut);
+  assert.ok(textOut.includes('info CHAIN_ARCHIVE_UNPARSED_FILE:'), textOut);
+  assert.equal(textOut.split('WATCH_LOCK_ISOLATE_ORPHAN').length - 1, 1, textOut);
+
+  // --compact：折叠纯归档链与 auditNotes 明细，summary/issues 与默认一致，文案不误导 --audit
+  const compactRun = waiRunDoctor(['--compact']);
+  assert.equal(compactRun.status, 1, compactRun.stdout + compactRun.stderr);
+  const compactOut = compactRun.stdout;
+  assert.ok(compactOut.includes('live: 待实施 → neko'), compactOut);
+  assert.equal(compactOut.includes('archive-only'), false, '--compact 必须折叠纯归档链行');
+  assert.equal(/^auditNotes（/m.test(compactOut), false, '--compact 不得逐条展开 auditNotes');
+  assert.ok(
+    compactOut.includes(`auditNotes: ${auditCount} 条（仅审计，不计入默认退出码；明细请去掉 --compact 或用 --json 查看全量）`),
+    compactOut,
+  );
+  assert.equal(compactOut.includes('not-a-mailbox-file.md'), false, '--compact 不得输出 auditNotes 明细原文');
+  assert.equal(compactOut.includes('info CHAIN_ARCHIVE_UNPARSED_FILE:'), false);
+  const auditFoldLine = compactOut.split(/\r?\n/).find((line) => line.startsWith('auditNotes:'));
+  assert.ok(auditFoldLine, compactOut);
+  assert.equal(auditFoldLine.includes('--audit'), false, '折叠文案不得把 --audit 说成查看 auditNotes 明细的方式');
+  assert.equal(compactOut.includes('用 --audit'), false);
+  assert.equal(compactOut.split('WATCH_LOCK_ISOLATE_ORPHAN').length - 1, 1, compactOut);
+  assert.equal(waiHeadLine(compactOut), waiHeadLine(textOut), '--compact 不改链路汇总行');
+  const summaryMatch = /^summary: (\w+)（errors=(\d+), warnings=(\d+), auditNotes=(\d+), exit=(\d+)）$/m.exec(compactOut);
+  assert.ok(summaryMatch, compactOut);
+  assert.equal(summaryMatch[1], json.summary.status);
+  assert.equal(Number(summaryMatch[2]), json.summary.errors);
+  assert.equal(Number(summaryMatch[3]), json.summary.warnings);
+  assert.equal(Number(summaryMatch[4]), json.summary.auditNotesCount);
+  assert.equal(Number(summaryMatch[5]), json.summary.exitCode);
+
+  // --compact --json 互斥报 DOCTOR_BAD_ARGS
+  const badCombo = waiRunDoctor(['--compact', '--json']);
+  assert.notEqual(badCombo.status, 0, badCombo.stdout + badCombo.stderr);
+  assert.ok(badCombo.stderr.includes('DOCTOR_BAD_ARGS'), badCombo.stderr);
+  assert.equal(badCombo.stdout.trim(), '');
+
+  // --audit 把归档审计升级为 warning 计入 issues/summary/退出码；--compact --audit 在 issues 区显示
+  const auditJsonRun = waiRunDoctor(['--json', '--audit']);
+  assert.equal(auditJsonRun.status, 1, auditJsonRun.stdout + auditJsonRun.stderr);
+  const auditJson = waiParse(auditJsonRun);
+  assert.ok(auditJson, auditJsonRun.stdout);
+  const upgraded = (auditJson.actionIssues ?? []).filter((item) => item.code === 'CHAIN_ARCHIVE_UNPARSED_FILE');
+  assert.equal(upgraded.length, 1, JSON.stringify((auditJson.actionIssues ?? []).map((item) => item.code)));
+  assert.equal(upgraded[0].severity, 'warning');
+  assert.equal(
+    (auditJson.auditNotes ?? []).some((item) => item.code === 'CHAIN_ARCHIVE_UNPARSED_FILE'),
+    false,
+    '--audit 下归档审计移出 auditNotes',
+  );
+  assert.equal(auditJson.summary.warnings, json.summary.warnings + 1);
+  assert.equal(auditJson.summary.auditNotesCount, json.summary.auditNotesCount - 1);
+  assert.equal(auditJson.summary.exitCode, json.summary.exitCode);
+
+  const compactAuditRun = waiRunDoctor(['--compact', '--audit']);
+  assert.equal(compactAuditRun.status, auditJson.summary.exitCode, compactAuditRun.stdout + compactAuditRun.stderr);
+  const compactAuditOut = compactAuditRun.stdout;
+  assert.ok(compactAuditOut.includes('warning CHAIN_ARCHIVE_UNPARSED_FILE:'), compactAuditOut);
+  assert.equal(compactAuditOut.includes('archive-only'), false);
+  if (auditJson.summary.auditNotesCount > 0) {
+    assert.ok(compactAuditOut.includes(`auditNotes: ${auditJson.summary.auditNotesCount} 条（`), compactAuditOut);
+  } else {
+    assert.equal(/^auditNotes[:（]/m.test(compactAuditOut), false, '无 info 审计时不输出 auditNotes 行');
+  }
+
+  assert.deepEqual(waiSnapshotTree(repo), beforeTree, 'doctor 各模式必须只读（含 --json/--compact/--audit）');
+
+  // 纯归档链全部折叠时的占位行（不破坏汇总行）
+  const archOnlyRepo = waiMakeRepo(setup, 'arch-only-compact', { agents: [{ id: 'boss', role: 'coordinator' }, { id: 'neko', role: 'executor' }] });
+  fs.mkdirSync(path.join(archOnlyRepo, 'agentTeamWork', 'task', 'archive'), { recursive: true });
+  fs.mkdirSync(path.join(archOnlyRepo, 'agentTeamWork', 'report', 'archive'), { recursive: true });
+  fs.writeFileSync(path.join(archOnlyRepo, 'agentTeamWork', 'task', 'archive', 'task-old-boss@neko.md'), '# old\n', 'utf8');
+  const archDoctor = waiCli(doctorPath, ['--dir', archOnlyRepo, '--compact'], { cwd: archOnlyRepo });
+  assert.ok(archDoctor.stdout.includes('（纯归档链已折叠；全量列表用 --json 或去掉 --compact）'), archDoctor.stdout);
+
+  // gc dry-run 确认候选 → --apply 安全清理 → doctor 告警消失
+  waiSetMtime(staleFile, 20 * 60_000);
+  const gcDry = waiCli('mailbox-watch.mjs', ['gc', '--state-dir', stateDir], { cwd: repo });
+  assert.equal(gcDry.status, 0, gcDry.stdout + gcDry.stderr);
+  const gcDryJson = waiParse(gcDry);
+  assert.ok(gcDryJson, gcDry.stdout);
+  assert.equal(gcDryJson.apply, false);
+  assert.deepEqual(gcDryJson.candidates, [staleRel], JSON.stringify(gcDryJson));
+  assert.equal(gcDryJson.wouldRemove, 1);
+  assert.equal(gcDryJson.removed, 0);
+  assert.deepEqual(gcDryJson.removedFiles, []);
+  assert.equal(gcDryJson.skippedReasons.too_recent, 1, JSON.stringify(gcDryJson.skippedReasons));
+  assert.equal(fs.existsSync(staleFile), true, 'gc dry-run 不得删除候选');
+
+  waiTouch(releaseFile);
+  const gcApply = waiCli('mailbox-watch.mjs', ['gc', '--state-dir', stateDir, '--apply'], { cwd: repo });
+  assert.equal(gcApply.status, 0, gcApply.stdout + gcApply.stderr);
+  const gcApplyJson = waiParse(gcApply);
+  assert.ok(gcApplyJson, gcApply.stdout);
+  assert.deepEqual(gcApplyJson.removedFiles, [staleRel]);
+  assert.equal(gcApplyJson.removed, 1);
+  assert.equal(fs.existsSync(staleFile), false);
+  assert.equal(fs.existsSync(releaseFile), true, '新近 .release. 隔离副本不得被 gc 删除');
+
+  const afterRun = waiRunDoctor(['--json']);
+  const afterJson = waiParse(afterRun);
+  assert.ok(afterJson, afterRun.stdout);
+  assert.equal(
+    waiIsolateIssues(afterJson).length,
+    0,
+    JSON.stringify((afterJson.issues ?? []).map((item) => item.code)),
+  );
+  const afterText = waiRunDoctor();
+  assert.equal(afterText.stdout.includes('WATCH_LOCK_ISOLATE_ORPHAN'), false, afterText.stdout);
+});
+
+test('引导与协议一致性：nextSteps 紧凑巡检、AGENTS 模板、protocol 参数范围与 init 受管段不变', (t) => {
+  const setup = waiSetup(t);
+  const repo = path.join(setup.root, 'guide-repo');
+  fs.mkdirSync(repo, { recursive: true });
+  waiGit(repo, ['init', '-q', '-b', 'master']);
+  fs.writeFileSync(path.join(repo, 'README.md'), '# guide\n', 'utf8');
+  waiGit(repo, ['add', '-A']);
+  waiGit(repo, ['commit', '-q', '-m', 'init']);
+  const init = waiCli('init.mjs', [
+    '--yes', '--dir', repo, '--coordinator', 'boss', '--executor', 'neko', '--machine', 'm1', '--host', 'h1',
+  ], { cwd: repo });
+  assert.equal(init.status, 0, init.stdout + init.stderr);
+  const out = waiParse(init);
+  assert.ok(out, init.stdout);
+  const nextSteps = out.nextSteps;
+  assert.ok(Array.isArray(nextSteps), JSON.stringify(Object.keys(out)));
+  assert.ok(
+    nextSteps.some((step) => step.includes('chain-status.mjs --active --compact-warnings')),
+    JSON.stringify(nextSteps),
+  );
+  assert.ok(nextSteps.some((step) => step.includes('doctor.mjs --compact')), JSON.stringify(nextSteps));
+  assert.ok(nextSteps.some((step) => step.includes('doctor.mjs')), JSON.stringify(nextSteps));
+
+  const agentsTemplate = fs.readFileSync(path.join(waiRepoRoot, 'templates', 'AGENTS.teamwork.md'), 'utf8');
+  assert.ok(agentsTemplate.includes('--active --compact-warnings'));
+  assert.ok(agentsTemplate.includes('--compact'));
+  assert.ok(agentsTemplate.includes('scripts/agentTeamWork/docs/protocol.md'));
+  assert.ok(agentsTemplate.includes('日常紧凑巡检'));
+
+  const protocol = fs.readFileSync(path.join(waiRepoRoot, 'docs', 'protocol.md'), 'utf8').replace(/\r\n/g, '\n');
+  const scopeSentence = '`chain-status` 不接受 `--audit` 参数（该参数仅属于 `doctor`）';
+  assert.ok(protocol.includes(scopeSentence), 'protocol 缺少参数范围原句');
+  assert.equal(protocol.includes('chain-status' + ' --audit'), false, 'protocol 不得拼出 chain-status --audit 连续串');
+  assert.equal(protocol.includes('chain-status --audit'), false);
+  for (const snippet of [
+    '--active', '--compact-warnings', '--compact', 'WATCH_LOCK_ISOLATE_ORPHAN', 'blockingTasksTotal',
+    'blocking_tasks_total=', 'CHAIN_ARCHIVE_SUMMARY',
+    '把归档审计升级为 warning 计入 `issues`/`summary`/退出码',
+    'auditNotes: N 条（仅审计，不计入默认退出码；明细请去掉 --compact 或用 --json 查看全量）',
+  ]) {
+    assert.ok(protocol.includes(snippet), `protocol 缺少阶段 A 语义说明：${snippet}`);
+  }
+
+  const initSource = fs.readFileSync(path.join(waiRepoRoot, 'scripts', 'init.mjs'), 'utf8');
+  assert.match(initSource, /export const FRAMEWORK_VERSION = '0\.7\.0';/);
+  assert.equal(initI2.FRAMEWORK_VERSION, '0.7.0');
+
+  const answers = { coordinator: 'boss', host: 'host-a' };
+  const scriptRel = 'scripts/agentTeamWork';
+  const roadmap = { designDir: 'design', file: 'design/roadmap.md', milestonesDir: 'design/milestones' };
+  assert.deepEqual(
+    initI2.computeWakePlan({ agents: [{ id: 'boss', role: 'coordinator' }, { id: 'neko', role: 'executor' }] }),
+    { hasPush: false, hasManual: false },
+  );
+  const defaultSection = initI2.agentsSection(answers, scriptRel, 'agentTeamWork/m1', 'm1', roadmap);
+  assert.equal(
+    defaultSection,
+    initI2.agentsSection(answers, scriptRel, 'agentTeamWork/m1', 'm1', roadmap, { hasPush: false, hasManual: false }),
+    'wakePlan 全 false 必须与默认第 6 参逐字节一致',
+  );
+  assert.equal(waiManagedSlice(defaultSection), waiManagedSlice(waiAssertConciseAgentsSection(defaultSection)));
+
+  const longId = `mac-${'1'.repeat(32)}`;
+  const longHost = `Mac-${'1'.repeat(32)}.local`;
+  for (const [machineId, host] of [[null, 'host-a'], ['m-alpha-xyz', 'host-a'], [longId, longHost]]) {
+    const layered = initI2.agentsSection(
+      { coordinator: 'boss', host },
+      scriptRel,
+      machineId ? `agentTeamWork/${machineId}` : 'agentTeamWork',
+      machineId,
+      roadmap,
+      { hasPush: true, hasManual: true },
+    );
+    const managed = waiAssertConciseAgentsSection(layered);
+    assert.ok(managed.includes('push/manual 不挂 wait'), machineId ?? 'flat');
+    assert.ok(managed.includes('WATCH_WAIT_NOT_EXPECTED'));
+    assert.ok(managed.includes('already_acknowledged'));
+  }
+});
+
+test('阶段 A 默认输出契约：chain-status 默认输出与 v0.6.0 黄金基线逐字节一致、pending/status 默认 JSON 无 blockingTasksTotal', async (t) => {
+  const setup = waiSetup(t);
+  const rawConfig = { agents: [{ id: 'boss', role: 'coordinator' }, { id: 'neko', role: 'executor' }] };
+  const repo = waiMakeRepo(setup, 'baseline-repo', rawConfig);
+  const mailbox = path.join(repo, 'agentTeamWork');
+  fs.mkdirSync(path.join(mailbox, 'task', 'archive'), { recursive: true });
+  fs.mkdirSync(path.join(mailbox, 'report', 'archive'), { recursive: true });
+  fs.writeFileSync(path.join(mailbox, 'task', 'task-live-boss@neko.md'), '# live task\n', 'utf8');
+  fs.writeFileSync(path.join(mailbox, 'task', 'archive', 'task-archive-only-boss@neko.md'), '# archived task\n', 'utf8');
+  fs.writeFileSync(path.join(mailbox, 'report', 'archive', 'report-archive-only-neko@boss.md'), '# archived report\n', 'utf8');
+  fs.writeFileSync(path.join(mailbox, 'task', 'archive', 'task-gapR1-boss@neko.md'), '# archived R1 only\n', 'utf8');
+  fs.writeFileSync(path.join(mailbox, 'task', 'archive', 'not-a-mailbox-file.md'), '# noise\n', 'utf8');
+  const configPath = path.join(repo, 'teamwork.config.json');
+
+  // 1) 默认输出与内嵌 v0.6.0 黄金样本逐字节一致（取自 v0.6.0 提交生成，不依赖 git HEAD/tag，提交后或浅克隆/无 .git 下均有效）
+  const golden = { json: { status: 0, b64: "ewogICJzY29wZXMiOiBbCiAgICB7CiAgICAgICJtYWNoaW5lIjogbnVsbCwKICAgICAgImNoYWlucyI6IFsKICAgICAgICB7CiAgICAgICAgICAiYmFzZSI6ICJhcmNoaXZlLW9ubHkiLAogICAgICAgICAgImNvb3JkaW5hdG9yIjogImJvc3MiLAogICAgICAgICAgImN1cnJlbnRSb3VuZCI6IDAsCiAgICAgICAgICAiY3VycmVudFJldmlzaW9uIjogMCwKICAgICAgICAgICJ2ZXJzaW9uIjogIlIwdjAiLAogICAgICAgICAgInN0YXR1cyI6ICLlvZLmoaPlrozmiJAiLAogICAgICAgICAgImJsb2NraW5nIjogZmFsc2UsCiAgICAgICAgICAiZW50cmllcyI6IFsKICAgICAgICAgICAgewogICAgICAgICAgICAgICJraW5kIjogInRhc2siLAogICAgICAgICAgICAgICJuYW1lIjogInRhc2stYXJjaGl2ZS1vbmx5LWJvc3NAbmVrby5tZCIsCiAgICAgICAgICAgICAgImZyb20iOiAiYm9zcyIsCiAgICAgICAgICAgICAgInRvIjogIm5la28iLAogICAgICAgICAgICAgICJiYXNlIjogImFyY2hpdmUtb25seSIsCiAgICAgICAgICAgICAgInRhc2tuYW1lIjogImFyY2hpdmUtb25seSIsCiAgICAgICAgICAgICAgInJvdW5kIjogMCwKICAgICAgICAgICAgICAicmV2aXNpb24iOiAwLAogICAgICAgICAgICAgICJsaWZlY3ljbGUiOiAiYWN0aXZlIiwKICAgICAgICAgICAgICAiYXJlYSI6ICJhcmNoaXZlZCIsCiAgICAgICAgICAgICAgInJvbGVQcm9ibGVtcyI6IFtdCiAgICAgICAgICAgIH0sCiAgICAgICAgICAgIHsKICAgICAgICAgICAgICAia2luZCI6ICJyZXBvcnQiLAogICAgICAgICAgICAgICJuYW1lIjogInJlcG9ydC1hcmNoaXZlLW9ubHktbmVrb0Bib3NzLm1kIiwKICAgICAgICAgICAgICAiZnJvbSI6ICJuZWtvIiwKICAgICAgICAgICAgICAidG8iOiAiYm9zcyIsCiAgICAgICAgICAgICAgImJhc2UiOiAiYXJjaGl2ZS1vbmx5IiwKICAgICAgICAgICAgICAidGFza25hbWUiOiAiYXJjaGl2ZS1vbmx5IiwKICAgICAgICAgICAgICAicm91bmQiOiAwLAogICAgICAgICAgICAgICJyZXZpc2lvbiI6IDAsCiAgICAgICAgICAgICAgImxpZmVjeWNsZSI6ICJhY3RpdmUiLAogICAgICAgICAgICAgICJhcmVhIjogImFyY2hpdmVkIiwKICAgICAgICAgICAgICAicm9sZVByb2JsZW1zIjogW10KICAgICAgICAgICAgfQogICAgICAgICAgXQogICAgICAgIH0sCiAgICAgICAgewogICAgICAgICAgImJhc2UiOiAiZ2FwIiwKICAgICAgICAgICJjb29yZGluYXRvciI6ICJib3NzIiwKICAgICAgICAgICJjdXJyZW50Um91bmQiOiAxLAogICAgICAgICAgImN1cnJlbnRSZXZpc2lvbiI6IDAsCiAgICAgICAgICAidmVyc2lvbiI6ICJSMXYwIiwKICAgICAgICAgICJzdGF0dXMiOiAi5b2S5qGj5a6M5oiQIiwKICAgICAgICAgICJibG9ja2luZyI6IGZhbHNlLAogICAgICAgICAgImFyY2hpdmVOb3RlcyI6IFsKICAgICAgICAgICAgIuS7u+WKoeS5pui9ruasoee8uuWPt++8mue8uuesrCAwIOi9ru+8iOacgOmrmOesrCAxIOi9ru+8iSIKICAgICAgICAgIF0sCiAgICAgICAgICAiZW50cmllcyI6IFsKICAgICAgICAgICAgewogICAgICAgICAgICAgICJraW5kIjogInRhc2siLAogICAgICAgICAgICAgICJuYW1lIjogInRhc2stZ2FwUjEtYm9zc0BuZWtvLm1kIiwKICAgICAgICAgICAgICAiZnJvbSI6ICJib3NzIiwKICAgICAgICAgICAgICAidG8iOiAibmVrbyIsCiAgICAgICAgICAgICAgImJhc2UiOiAiZ2FwIiwKICAgICAgICAgICAgICAidGFza25hbWUiOiAiZ2FwUjEiLAogICAgICAgICAgICAgICJyb3VuZCI6IDEsCiAgICAgICAgICAgICAgInJldmlzaW9uIjogMCwKICAgICAgICAgICAgICAibGlmZWN5Y2xlIjogImFjdGl2ZSIsCiAgICAgICAgICAgICAgImFyZWEiOiAiYXJjaGl2ZWQiLAogICAgICAgICAgICAgICJyb2xlUHJvYmxlbXMiOiBbXQogICAgICAgICAgICB9CiAgICAgICAgICBdCiAgICAgICAgfSwKICAgICAgICB7CiAgICAgICAgICAiYmFzZSI6ICJsaXZlIiwKICAgICAgICAgICJjb29yZGluYXRvciI6ICJib3NzIiwKICAgICAgICAgICJjdXJyZW50Um91bmQiOiAwLAogICAgICAgICAgImN1cnJlbnRSZXZpc2lvbiI6IDAsCiAgICAgICAgICAidmVyc2lvbiI6ICJSMHYwIiwKICAgICAgICAgICJzdGF0dXMiOiAi5b6F5a6e5pa9IiwKICAgICAgICAgICJhc3NpZ25lZSI6ICJuZWtvIiwKICAgICAgICAgICJibG9ja2luZyI6IGZhbHNlLAogICAgICAgICAgImVudHJpZXMiOiBbCiAgICAgICAgICAgIHsKICAgICAgICAgICAgICAia2luZCI6ICJ0YXNrIiwKICAgICAgICAgICAgICAibmFtZSI6ICJ0YXNrLWxpdmUtYm9zc0BuZWtvLm1kIiwKICAgICAgICAgICAgICAiZnJvbSI6ICJib3NzIiwKICAgICAgICAgICAgICAidG8iOiAibmVrbyIsCiAgICAgICAgICAgICAgImJhc2UiOiAibGl2ZSIsCiAgICAgICAgICAgICAgInRhc2tuYW1lIjogImxpdmUiLAogICAgICAgICAgICAgICJyb3VuZCI6IDAsCiAgICAgICAgICAgICAgInJldmlzaW9uIjogMCwKICAgICAgICAgICAgICAibGlmZWN5Y2xlIjogImFjdGl2ZSIsCiAgICAgICAgICAgICAgImFyZWEiOiAiYWN0aXZlIiwKICAgICAgICAgICAgICAicm9sZVByb2JsZW1zIjogW10KICAgICAgICAgICAgfQogICAgICAgICAgXQogICAgICAgIH0KICAgICAgXSwKICAgICAgImJsb2NraW5nQ291bnQiOiAwLAogICAgICAiaGFzQmxvY2tpbmdBYm5vcm1hbCI6IGZhbHNlLAogICAgICAicHJvYmxlbXMiOiBbXSwKICAgICAgIndhcm5pbmdzIjogW10sCiAgICAgICJhcmNoaXZlV2FybmluZ3MiOiBbCiAgICAgICAgewogICAgICAgICAgImNvZGUiOiAiQ0hBSU5fQVJDSElWRV9VTlBBUlNFRF9GSUxFIiwKICAgICAgICAgICJiYXNlIjogbnVsbCwKICAgICAgICAgICJkZXRhaWwiOiAidGFzay9ub3QtYS1tYWlsYm94LWZpbGUubWQg5LiN56ym5ZCI5L+h566x5ZG95ZCN77yM5pyq6KKr5Lu75L2V6ZO+5pS25b2V77yI5b2S5qGj5Yy677yM5LuF5a6h6K6h77yJIgogICAgICAgIH0sCiAgICAgICAgewogICAgICAgICAgImNvZGUiOiAiQ0hBSU5fQVJDSElWRV9JTkNPTlNJU1RFTlQiLAogICAgICAgICAgImJhc2UiOiAiZ2FwIiwKICAgICAgICAgICJkZXRhaWwiOiAiZ2Fw77yI57qv5b2S5qGj6ZO+77yJ5a2Y5Zyo5Y6G5Y+y5LiN5LiA6Ie077yM5LiN5b2x5ZON5b2T5YmN6LCD5bqm5LiO6Zeo56aB77ya5Lu75Yqh5Lmm6L2u5qyh57y65Y+377ya57y656ysIDAg6L2u77yI5pyA6auY56ysIDEg6L2u77yJIgogICAgICAgIH0KICAgICAgXQogICAgfQogIF0KfQo=" }, text: { status: 0, b64: "5b2S5qGj5a6M5oiQIGFyY2hpdmUtb25see+8iFIwdjDvvIkK5b2S5qGj5a6M5oiQIGdhcO+8iFIxdjDvvIkK5b6F5a6e5pa944CAIGxpdmXvvIhSMHYw77yJIOKGkiBuZWtvCn4gQ0hBSU5fQVJDSElWRV9VTlBBUlNFRF9GSUxFOiB0YXNrL25vdC1hLW1haWxib3gtZmlsZS5tZCDkuI3nrKblkIjkv6HnrrHlkb3lkI3vvIzmnKrooqvku7vkvZXpk77mlLblvZXvvIjlvZLmoaPljLrvvIzku4XlrqHorqHvvIkKfiBDSEFJTl9BUkNISVZFX0lOQ09OU0lTVEVOVDogZ2Fw77yI57qv5b2S5qGj6ZO+77yJ5a2Y5Zyo5Y6G5Y+y5LiN5LiA6Ie077yM5LiN5b2x5ZON5b2T5YmN6LCD5bqm5LiO6Zeo56aB77ya5Lu75Yqh5Lmm6L2u5qyh57y65Y+377ya57y656ysIDAg6L2u77yI5pyA6auY56ysIDEg6L2u77yJCg==" }, chainEmpty: { status: 0, b64: "ewogICJzY29wZXMiOiBbCiAgICB7CiAgICAgICJtYWNoaW5lIjogbnVsbCwKICAgICAgImNoYWlucyI6IFsKICAgICAgICB7CiAgICAgICAgICAiYmFzZSI6ICJhcmNoaXZlLW9ubHkiLAogICAgICAgICAgImNvb3JkaW5hdG9yIjogImJvc3MiLAogICAgICAgICAgImN1cnJlbnRSb3VuZCI6IDAsCiAgICAgICAgICAiY3VycmVudFJldmlzaW9uIjogMCwKICAgICAgICAgICJ2ZXJzaW9uIjogIlIwdjAiLAogICAgICAgICAgInN0YXR1cyI6ICLlvZLmoaPlrozmiJAiLAogICAgICAgICAgImJsb2NraW5nIjogZmFsc2UsCiAgICAgICAgICAiZW50cmllcyI6IFsKICAgICAgICAgICAgewogICAgICAgICAgICAgICJraW5kIjogInRhc2siLAogICAgICAgICAgICAgICJuYW1lIjogInRhc2stYXJjaGl2ZS1vbmx5LWJvc3NAbmVrby5tZCIsCiAgICAgICAgICAgICAgImZyb20iOiAiYm9zcyIsCiAgICAgICAgICAgICAgInRvIjogIm5la28iLAogICAgICAgICAgICAgICJiYXNlIjogImFyY2hpdmUtb25seSIsCiAgICAgICAgICAgICAgInRhc2tuYW1lIjogImFyY2hpdmUtb25seSIsCiAgICAgICAgICAgICAgInJvdW5kIjogMCwKICAgICAgICAgICAgICAicmV2aXNpb24iOiAwLAogICAgICAgICAgICAgICJsaWZlY3ljbGUiOiAiYWN0aXZlIiwKICAgICAgICAgICAgICAiYXJlYSI6ICJhcmNoaXZlZCIsCiAgICAgICAgICAgICAgInJvbGVQcm9ibGVtcyI6IFtdCiAgICAgICAgICAgIH0sCiAgICAgICAgICAgIHsKICAgICAgICAgICAgICAia2luZCI6ICJyZXBvcnQiLAogICAgICAgICAgICAgICJuYW1lIjogInJlcG9ydC1hcmNoaXZlLW9ubHktbmVrb0Bib3NzLm1kIiwKICAgICAgICAgICAgICAiZnJvbSI6ICJuZWtvIiwKICAgICAgICAgICAgICAidG8iOiAiYm9zcyIsCiAgICAgICAgICAgICAgImJhc2UiOiAiYXJjaGl2ZS1vbmx5IiwKICAgICAgICAgICAgICAidGFza25hbWUiOiAiYXJjaGl2ZS1vbmx5IiwKICAgICAgICAgICAgICAicm91bmQiOiAwLAogICAgICAgICAgICAgICJyZXZpc2lvbiI6IDAsCiAgICAgICAgICAgICAgImxpZmVjeWNsZSI6ICJhY3RpdmUiLAogICAgICAgICAgICAgICJhcmVhIjogImFyY2hpdmVkIiwKICAgICAgICAgICAgICAicm9sZVByb2JsZW1zIjogW10KICAgICAgICAgICAgfQogICAgICAgICAgXQogICAgICAgIH0sCiAgICAgICAgewogICAgICAgICAgImJhc2UiOiAiZ2FwIiwKICAgICAgICAgICJjb29yZGluYXRvciI6ICJib3NzIiwKICAgICAgICAgICJjdXJyZW50Um91bmQiOiAxLAogICAgICAgICAgImN1cnJlbnRSZXZpc2lvbiI6IDAsCiAgICAgICAgICAidmVyc2lvbiI6ICJSMXYwIiwKICAgICAgICAgICJzdGF0dXMiOiAi5b2S5qGj5a6M5oiQIiwKICAgICAgICAgICJibG9ja2luZyI6IGZhbHNlLAogICAgICAgICAgImFyY2hpdmVOb3RlcyI6IFsKICAgICAgICAgICAgIuS7u+WKoeS5pui9ruasoee8uuWPt++8mue8uuesrCAwIOi9ru+8iOacgOmrmOesrCAxIOi9ru+8iSIKICAgICAgICAgIF0sCiAgICAgICAgICAiZW50cmllcyI6IFsKICAgICAgICAgICAgewogICAgICAgICAgICAgICJraW5kIjogInRhc2siLAogICAgICAgICAgICAgICJuYW1lIjogInRhc2stZ2FwUjEtYm9zc0BuZWtvLm1kIiwKICAgICAgICAgICAgICAiZnJvbSI6ICJib3NzIiwKICAgICAgICAgICAgICAidG8iOiAibmVrbyIsCiAgICAgICAgICAgICAgImJhc2UiOiAiZ2FwIiwKICAgICAgICAgICAgICAidGFza25hbWUiOiAiZ2FwUjEiLAogICAgICAgICAgICAgICJyb3VuZCI6IDEsCiAgICAgICAgICAgICAgInJldmlzaW9uIjogMCwKICAgICAgICAgICAgICAibGlmZWN5Y2xlIjogImFjdGl2ZSIsCiAgICAgICAgICAgICAgImFyZWEiOiAiYXJjaGl2ZWQiLAogICAgICAgICAgICAgICJyb2xlUHJvYmxlbXMiOiBbXQogICAgICAgICAgICB9CiAgICAgICAgICBdCiAgICAgICAgfSwKICAgICAgICB7CiAgICAgICAgICAiYmFzZSI6ICJsaXZlIiwKICAgICAgICAgICJjb29yZGluYXRvciI6ICJib3NzIiwKICAgICAgICAgICJjdXJyZW50Um91bmQiOiAwLAogICAgICAgICAgImN1cnJlbnRSZXZpc2lvbiI6IDAsCiAgICAgICAgICAidmVyc2lvbiI6ICJSMHYwIiwKICAgICAgICAgICJzdGF0dXMiOiAi5b6F5a6e5pa9IiwKICAgICAgICAgICJhc3NpZ25lZSI6ICJuZWtvIiwKICAgICAgICAgICJibG9ja2luZyI6IGZhbHNlLAogICAgICAgICAgImVudHJpZXMiOiBbCiAgICAgICAgICAgIHsKICAgICAgICAgICAgICAia2luZCI6ICJ0YXNrIiwKICAgICAgICAgICAgICAibmFtZSI6ICJ0YXNrLWxpdmUtYm9zc0BuZWtvLm1kIiwKICAgICAgICAgICAgICAiZnJvbSI6ICJib3NzIiwKICAgICAgICAgICAgICAidG8iOiAibmVrbyIsCiAgICAgICAgICAgICAgImJhc2UiOiAibGl2ZSIsCiAgICAgICAgICAgICAgInRhc2tuYW1lIjogImxpdmUiLAogICAgICAgICAgICAgICJyb3VuZCI6IDAsCiAgICAgICAgICAgICAgInJldmlzaW9uIjogMCwKICAgICAgICAgICAgICAibGlmZWN5Y2xlIjogImFjdGl2ZSIsCiAgICAgICAgICAgICAgImFyZWEiOiAiYWN0aXZlIiwKICAgICAgICAgICAgICAicm9sZVByb2JsZW1zIjogW10KICAgICAgICAgICAgfQogICAgICAgICAgXQogICAgICAgIH0KICAgICAgXSwKICAgICAgImJsb2NraW5nQ291bnQiOiAwLAogICAgICAiaGFzQmxvY2tpbmdBYm5vcm1hbCI6IGZhbHNlLAogICAgICAicHJvYmxlbXMiOiBbXSwKICAgICAgIndhcm5pbmdzIjogW10sCiAgICAgICJhcmNoaXZlV2FybmluZ3MiOiBbCiAgICAgICAgewogICAgICAgICAgImNvZGUiOiAiQ0hBSU5fQVJDSElWRV9VTlBBUlNFRF9GSUxFIiwKICAgICAgICAgICJiYXNlIjogbnVsbCwKICAgICAgICAgICJkZXRhaWwiOiAidGFzay9ub3QtYS1tYWlsYm94LWZpbGUubWQg5LiN56ym5ZCI5L+h566x5ZG95ZCN77yM5pyq6KKr5Lu75L2V6ZO+5pS25b2V77yI5b2S5qGj5Yy677yM5LuF5a6h6K6h77yJIgogICAgICAgIH0sCiAgICAgICAgewogICAgICAgICAgImNvZGUiOiAiQ0hBSU5fQVJDSElWRV9JTkNPTlNJU1RFTlQiLAogICAgICAgICAgImJhc2UiOiAiZ2FwIiwKICAgICAgICAgICJkZXRhaWwiOiAiZ2Fw77yI57qv5b2S5qGj6ZO+77yJ5a2Y5Zyo5Y6G5Y+y5LiN5LiA6Ie077yM5LiN5b2x5ZON5b2T5YmN6LCD5bqm5LiO6Zeo56aB77ya5Lu75Yqh5Lmm6L2u5qyh57y65Y+377ya57y656ysIDAg6L2u77yI5pyA6auY56ysIDEg6L2u77yJIgogICAgICAgIH0KICAgICAgXQogICAgfQogIF0KfQo=" } };
+  const fromB64 = (b64) => Buffer.from(b64, 'base64').toString('utf8');
+  const currentScript = path.join(waiScriptsDir, 'chain-status.mjs');
+  for (const [label, args, gr] of [
+    ['默认 --json', ['--json', '--config', configPath], golden.json],
+    ['默认文本', ['--config', configPath], golden.text],
+    ['--chain= 空串归一', ['--json', '--chain=', '--config', configPath], golden.chainEmpty],
+  ]) {
+    const current = waiCli(currentScript, args, { cwd: repo });
+    assert.equal(current.status, gr.status, `${label}：退出码与 v0.6.0 黄金基线不一致`);
+    assert.equal(current.stdout, fromB64(gr.b64), `${label}：默认输出必须与 v0.6.0 黄金基线逐字节一致`);
+  }
+  // 2) collectChains 默认参数不新增键（无 terminalBases）
+  const validConfig = cfgI2.loadTeamworkConfig({ mainRoot: repo, explicitPath: configPath });
+  const machine = cfgI2.machineForHost(validConfig);
+  const collected = csI2.collectChains(mailbox, validConfig, machine, {});
+  assert.deepEqual(
+    Object.keys(collected).sort(),
+    ['archiveWarnings', 'blockingCount', 'chains', 'hasBlockingAbnormal', 'problems', 'warnings'],
+    'collectChains 默认返回对象不得新增键',
+  );
+  assert.equal(Object.prototype.hasOwnProperty.call(collected, 'terminalBases'), false);
+  assert.equal(collected.chains.some((chain) => chain.base === 'live' && chain.status === '待实施'), true);
+  assert.equal(collected.chains.some((chain) => chain.base === 'archive-only' && chain.status === '归档完成'), true);
+  assert.ok(collected.archiveWarnings.some((warning) => warning.code === 'CHAIN_ARCHIVE_UNPARSED_FILE'));
+
+  // 3) pending/status 默认 JSON：<10 阻塞（1 个前序链）无 blockingTasksTotal，status 含 wake 键
+  const stateDir = path.join(setup.root, 'pending-state');
+  const commonArgs = ['--mode', 'task', '--agent', 'neko', '--state-dir', stateDir, '--config', configPath];
+  const seeded = await waiSeedPending({ repo, stateDir, rawConfig });
+  const ackRun = waiCli('mailbox-watch.mjs', [
+    'ack', '--notification', seeded.pendingId, ...commonArgs,
+  ], { cwd: repo });
+  assert.equal(ackRun.status, 0, ackRun.stdout + ackRun.stderr);
+
+  // 第二条任务追加 → task_appended（前序链 live 1 个 < 10，不得出现 blockingTasksTotal）
+  fs.writeFileSync(path.join(mailbox, 'task', 'task-later-boss@neko.md'), '# later task\n', 'utf8');
+  const seedConfig = cfgI2.validateTeamworkConfig(rawConfig);
+  const seedMachine = cfgI2.machineForHost(seedConfig, {});
+  const second = await watchI2.scanMailboxOnce({
+    mode: 'task',
+    agent: 'neko',
+    mailboxRoot: path.join(repo, cfgI2.mailboxScopeDir(seedConfig, seedMachine)),
+    stateDir,
+    config: seedConfig,
+    machine: seedMachine,
+    ackRetryMs: 60_000,
+  });
+  assert.ok(second, '第二次扫描应产生 task_appended 投递');
+  await second.confirm({ requireAck: true });
+  const secondState = await snapI2.readDeliveryState(seeded.statePath);
+  const pendingId = secondState.pendingNotification?.id;
+  assert.ok(pendingId, '第二次投递缺少 pendingNotification');
+
+  const pendingRun = waiCli('mailbox-watch.mjs', ['pending', ...commonArgs], { cwd: repo });
+  assert.equal(pendingRun.status, 0, pendingRun.stdout + pendingRun.stderr);
+  const pendingJson = waiParse(pendingRun);
+  assert.ok(pendingJson, pendingRun.stdout);
+  assert.equal(pendingJson.id, pendingId);
+  assert.ok(Array.isArray(pendingJson.events) && pendingJson.events.length > 0, pendingRun.stdout);
+  const appended = pendingJson.events.find((event) => event.action === 'task_appended' && event.chain === 'later');
+  assert.ok(appended, JSON.stringify(pendingJson.events, null, 2));
+  assert.equal(appended.name, 'task-later-boss@neko.md');
+  assert.equal(appended.schedulable, false);
+  assert.deepEqual(appended.blockingChains, ['live']);
+  assert.deepEqual(appended.blockingTasks, ['task-live-boss@neko.md']);
+  for (const event of pendingJson.events) {
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(event, 'blockingTasksTotal'),
+      false,
+      `<10 阻塞不得出现 blockingTasksTotal：${event.action}/${event.chain}`,
+    );
+  }
+  assert.ok(
+    typeof pendingJson.actionHint === 'string'
+      && pendingJson.actionHint.includes('task-later-boss@neko.md 排在 task-live-boss@neko.md 之后'),
+    pendingJson.actionHint,
+  );
+  assert.equal(pendingJson.actionHint.includes('等 1 个任务'), false, pendingJson.actionHint);
+
+  const statusRun = waiCli('mailbox-watch.mjs', ['status', ...commonArgs], { cwd: repo });
+  assert.equal(statusRun.status, 0, statusRun.stdout + statusRun.stderr);
+  const statusJson = waiParse(statusRun);
+  assert.ok(statusJson, statusRun.stdout);
+  assert.equal(statusJson.mode, 'task');
+  assert.equal(statusJson.agent, 'neko');
+  assert.ok(statusJson.wake && typeof statusJson.wake === 'object', statusRun.stdout);
+  assert.equal(statusJson.wake.kind, 'session-wait');
+  assert.equal(statusJson.wake.waitExpected, true);
+  assert.equal(statusJson.pending?.id, pendingId);
+  const statusAppended = (statusJson.pending?.events ?? [])
+    .find((event) => event.action === 'task_appended' && event.chain === 'later');
+  assert.ok(statusAppended, JSON.stringify(statusJson.pending ?? null, null, 2));
+  assert.equal(statusAppended.schedulable, false);
+  assert.deepEqual(statusAppended.blockingChains, ['live']);
+  assert.equal(Object.prototype.hasOwnProperty.call(statusAppended, 'blockingTasksTotal'), false);
 });

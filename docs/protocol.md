@@ -361,6 +361,10 @@
   刚交报告时，查询结果立即反映 `schedulable:true` 与最新 `actionHint`，无需等到下次重投。该重算只统计 `entry.to === agent` 的本执行者活跃
   任务链（与 `buildMailboxSnapshot` 的 `acceptsEntry` 同口径，排除角色非法条目），同链多个活跃文件按 `compareTaskVersions` 加文件名平局序取最高版本，不会把他机/他执行者
   任务算入本执行者的 `remainingActiveTasks` 或 `blockingTasks`。
+  大批阻塞展示截断（v0.7.0 阶段 A，默认输出唯一例外）：`blockers.length < 10` 时本项所有输出与旧版逐字节一致、无 `blockingTasksTotal` 键；
+  `blockers.length === 10` 时 `blockingTasks` 保留完整 10 项、`triageHint` 文案不变，注解事件仅新增整数键 `blockingTasksTotal: 10`；
+  `blockers.length > 10` 时 `blockingTasks` 截前 10 项、`blockingTasksTotal` 为完整阻塞数，`triageHint`/`actionHint` 附「等 N 个任务」（N=`blockingTasksTotal`）。
+  **`blockingChains` 任何情况下始终全量不截断**（功能输入，不得截断）；`wait` 文本在带 `blockingTasksTotal` 的事件上紧邻 `blocking_tasks=` 之后追加 `blocking_tasks_total=<N>`（无该键不输出，文本逐字节同旧）。
 - **撤回后的新普通报告不误判版本倒退**：`compareTaskVersions` 让同 R/v 的 `cancel_requested` 排序高于普通版，这适用于挑当前任务文件，
   但若直接拿来比报告版本，会把前一条取消回执之后的新普通报告误判为 `version_regressed`（`abnormal:true`、`new_report=0`）。
   两层防护：① report 快照构建时若活跃 `report/` 中普通 `active` 报告与 cancel 回执并存，优先取最高普通 `active` 报告作为当前投递记录（不再被 cancel 的高排序遮蔽成 `null`）；
@@ -398,6 +402,7 @@
   仅 manual 在 `pending.firstNotifiedAt` 有效且超 10 分钟发 `WAKE_PENDING_UNACKED` info；`wake/records` 不可读发 `WAKE_LEDGER_UNREADABLE` info；
   push 身份只读检查 `wake/<mode>-<agent>.push.lock` 卡死/不可解析发 `WAKE_LOCK_STALE_OR_CORRUPT` warning，卷级标记 `wake/wake-lock-error.json` 发 `WAKE_LOCK_UNSUPPORTED` warning，
   超龄 `.stale.`/`.release.` 隔离副本发 `WAKE_LOCK_ORPHAN` info；info 只进 `auditNotes` 不影响 exitCode。`doctor` 严格只读（不建目录、不改锁/记录）。
+  `stateDir` 根目录超龄（>30s）的 worker 锁隔离副本（`task/report-*.lock.stale.*|release.*`）按 `stateDir` 聚合发 `WATCH_LOCK_ISOLATE_ORPHAN` warning（计入 `issues`/`summary`/退出码；detail 含数量与 `maskHome` 后最多前 5 个路径，超出写 `等 N 个`，提示先 `mailbox-watch.mjs gc` dry-run 核对再用 `gc --apply` 清理或人工核处；`wake/` 下隔离副本仍只由 `WAKE_LOCK_ORPHAN` info 报告，不重复计入）。
   `doctor` 身份对象统一新增 `waitExpected` 与 `wake` 摘要（`session-wait` 为 `null`；`manual-pending`/`codex-queue` 含 `kind/waitExpected/threadIdPrefix/binaryReady/threadReady/binaryResolved/lastWakeAt/lastWakeRc/lastWakeStatus`），
   文本输出新增 `wake-blocked`（推送通道未就绪）、`push-failed`（最近推送失败）后缀与 `waitExpected=`；`mailbox-watch.mjs status` JSON 增量加只读 `wake: { kind, waitExpected }`（所有身份返回，`pending` 结构不变）。
   未声明 `wake` 的旧配置与默认 `session-wait` 的既有字段取值、`status` 字符串、warning 文案与 `summary.ok`/exitCode 规则保持不变。
@@ -431,6 +436,7 @@
   promise reject），退出时自身取消（`cancelled`）不计。
 - watcher 单实例锁是轻量 PID 活性锁，与 gate-lock 的活性通道语义不同：持有者死亡可自动
   回收；PID 被复用时 fail-closed 并给出人工核处指引，不按年龄强抢。
+- **运行态安全 GC（`mailbox-watch.mjs gc`，v0.7.0 阶段 A）**：显式清理运行态残留，不取 `gate-lock`、不发 `stop`/`ensure`、不动信箱。参数：`--state-dir`（默认 `<主仓>/<config.stateDir>/mailbox-watch`）、`--config`、可选成对 `--mode`/`--agent`（前缀过滤；只给其一或值非法报 `WATCH_BAD_ARGS`）、`--apply`（仅 `gc` 子命令允许，且不接受赋值形式，否则报 `WATCH_BAD_ARGS`）；空 `--state-dir`/`--config` 报 `WATCH_BAD_ARGS`（不回落 cwd）。默认 dry-run 零写盘零删文件；stdout 单行 JSON：`{ command:'gc', apply, removed, removedFiles, removedWakeRecords, wouldRemove, candidates, skippedCount, skippedReasons, failed, recordsPresent }`，`candidates` 为执行前评估候选（相对 `stateDir` 的 POSIX 路径），`wouldRemove === candidates.length` 两种模式恒成立，`failed` 非空 exit 1 否则 0。候选分三类：A 类受限 `.tmp` 白名单（死 pid 且超龄 >5 分钟的 `*.pid.uuid.tmp` / `*.tmp.pid.uuid` 与超龄 >30 分钟的 `*.json.tmp`，存活 presence pid 跳过）及死 pid 的 `*.wait-presence.<pid>.json`；B 类 worker/push 锁隔离副本（`*.lock.stale.*`/`*.lock.release.*` 与 `wake/*.push.lock.*`），仅记录合法（`token` 非空、`pid` 为正整数）、pid 确证已死、超龄 ≥600s 且根锁不存在时才删除，`--apply` 删除前重读内容与 mtime 一致才 `unlinkSync`；C 类仅在 `--apply` 时对 `wake/records` 做目录级整体清理（保护全部身份当前 pending，不受 `--mode`/`--agent` 前缀收窄影响；A/B 类受前缀限制；dry-run 只报整数 `recordsPresent`，任一投递 state 文件不可读则整体跳过并计 `skippedReasons.state_unreadable`，`removedWakeRecords` 为实际删除数）。不匹配 B 类正则的隔离文件（含 `.reclaim.`/`.mutex`/`.active.`）不自动删除、不进候选。`gc` 只使用 `--state-dir`/`--config`/`--mode`/`--agent`/`--apply`，其余无关参数忽略。
 
 ## 6. 工作树模型
 
@@ -557,6 +563,11 @@
   `ROADMAP_ARCHIVED_BUT_OPEN` 属于活路线图上仍需主脑收尾清理的非归档 warning（在普通 check-roadmap 中非 strict 不红，但确属待办），
   默认**保留为 warning** 不塞入审计桶。需要把归档审计也升级为告警时显式加 `doctor --audit`（审计项按 warning 计入 summary 与退出码）。
   对只读的旧版仓内 `chain-status` 缺 `blocking` 字段时，`doctor` 回退按 `status === '异常'` 兼容解释。
+- **紧凑查询 flag（v0.7.0 阶段 A，纯增量；默认输出逐字节不变）**：
+  - `chain-status --active`：只保留含活跃条目（`entries` 中有 `area === 'active'`）的链，每个 scope 过滤后重算 `blockingCount`/`hasBlockingAbnormal`；`--json` 下 `chains` 为子集而 `archiveWarnings` 数组不变（`scope.problems`/`warnings` 也不动），`hasError` 与退出码与不加 `--active` 一致；先执行 `--chain` 过滤，`--active --chain <纯归档链>` 报 `CHAIN_NOT_FOUND`。`--active=...` 赋值形式报 `CHAIN_BAD_ARGS`。
+  - `chain-status --compact-warnings`：仅文本输出有效，跳过逐条归档审计提示，若该 scope 的 `archiveWarnings` 非空则输出一行 `` ~ CHAIN_ARCHIVE_SUMMARY: 共 N 条归档审计提示（去掉 --compact-warnings 查看明细） ``；N 为当前 scope 输出 `archiveWarnings` 数组条数（`--active` 不缩小它，与 `--chain` 组合时按 `--chain` 过滤后计）。与 `--json` 同用报 `CHAIN_BAD_ARGS`；`--compact-warnings=...` 同样报 `CHAIN_BAD_ARGS`。默认不带新 flag 时文本与 `--json` 输出逐字节不变。
+  - 参数范围：`chain-status` 不接受 `--audit` 参数（该参数仅属于 `doctor`）。
+- **`doctor --compact`（文本专用，与 `--json` 互斥报 `DOCTOR_BAD_ARGS`；允许 `--compact --audit`）**：在 `report.chain.state === 'ok'` 时只打印 `hasActive === true` 的链行（某 scope 过滤后 0 行不留占位；全部 scope 合计 0 行且链总数 >0 时输出一行 `  （纯归档链已折叠；全量列表用 --json 或去掉 --compact）`）；`auditNotes` 非空时折叠为一行 `auditNotes: N 条（仅审计，不计入默认退出码；明细请去掉 --compact 或用 --json 查看全量）`，不展开前 20 条，空时不输出；头部 `chain:` 汇总行、`issues`/`watchers`/`note:` 段、`summary` 与 `exitCode` 均不变。`doctor --json` 每条链只增布尔键 `hasActive`（旧版 `chain-status` 输出缺 `entries` 时回落 `true` fail-visible）。`--audit` 是把归档审计升级为 warning 计入 `issues`/`summary`/退出码（文本 `issues` 块显示），与 `--compact` 组合时剩余 info 审计仍折叠；`--audit` 不用于展开 `auditNotes` 明细——查看明细请去掉 `--compact` 或用 `doctor --json`。
 - 事项完成只以出口验收并撤出活路线图为准。路线治理的三层模型、活路线图约定与
   归档撤出见可选模块 `docs/roadmap.md`（配置 `roadmap` 块启用）；不启用该模块的
   项目路线图治理自择，任务书/报告的路线坐标三行仍为必录。

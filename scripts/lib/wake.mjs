@@ -234,18 +234,26 @@ function writeJsonAtomicSync(fsImpl, filePath, data) {
   }
 }
 
-function cleanupRecordsBestEffort({ watchStateDir, now, currentNotificationId = null, stateFilePath = null, fsImpl = fsSync }) {
+export function cleanupRecordsBestEffort({
+  watchStateDir, now, currentNotificationId = null, stateFilePath = null, extraKeepIds = [], fsImpl = fsSync,
+} = {}) {
+  let removedCount = 0;
   try {
     const directory = wakeRecordsDirFor(watchStateDir);
     let names;
     try {
       names = fsImpl.readdirSync(directory);
     } catch {
-      return;
+      return 0;
     }
     const keep = new Set();
     if (typeof currentNotificationId === 'string') keep.add(currentNotificationId);
-    if (stateFilePath) {
+    if (Array.isArray(extraKeepIds)) {
+      for (const id of extraKeepIds) {
+        if (typeof id === 'string' && id !== '') keep.add(id);
+      }
+    }
+    if (typeof stateFilePath === 'string' && stateFilePath !== '') {
       try {
         const state = readPendingStateSync(stateFilePath);
         if (state?.pendingNotification?.id) keep.add(state.pendingNotification.id);
@@ -268,7 +276,10 @@ function cleanupRecordsBestEffort({ watchStateDir, now, currentNotificationId = 
     const retained = [];
     for (const entry of entries) {
       if (!keep.has(entry.id) && entry.at < now - WAKE_RECORD_RETENTION_MS) {
-        try { fsImpl.unlinkSync(entry.file); } catch { /* ignore */ }
+        try {
+          fsImpl.unlinkSync(entry.file);
+          removedCount += 1;
+        } catch { /* ignore */ }
         continue;
       }
       retained.push(entry);
@@ -279,10 +290,46 @@ function cleanupRecordsBestEffort({ watchStateDir, now, currentNotificationId = 
         .sort((left, right) => left.at - right.at || left.name.localeCompare(right.name));
       const excess = Math.min(retained.length - WAKE_RECORD_MAX_COUNT, removable.length);
       for (let index = 0; index < excess; index += 1) {
-        try { fsImpl.unlinkSync(removable[index].file); } catch { /* ignore */ }
+        try {
+          fsImpl.unlinkSync(removable[index].file);
+          removedCount += 1;
+        } catch { /* ignore */ }
       }
     }
   } catch { /* best-effort */ }
+  return removedCount;
+}
+
+// skip 分支清理的外部节流（key = watchStateDir）：本函数仅做触发判定，清理本体不节流。
+const skipCleanupLastRunAt = new Map();
+const SKIP_CLEANUP_INTERVAL_MS = 60_000;
+
+function shouldRunSkipRecordCleanup(watchStateDir, clockNow = () => Date.now(), fsImpl = fsSync) {
+  const current = clockNow();
+  const last = skipCleanupLastRunAt.get(watchStateDir);
+  if (last === undefined || current - last >= SKIP_CLEANUP_INTERVAL_MS) {
+    skipCleanupLastRunAt.set(watchStateDir, current);
+    return true;
+  }
+  let recordCount = 0;
+  try {
+    const names = fsImpl.readdirSync(wakeRecordsDirFor(watchStateDir));
+    for (const name of Array.isArray(names) ? names : []) {
+      if (typeof name === 'string' && name.endsWith('.json')) recordCount += 1;
+    }
+  } catch {
+    recordCount = 0;
+  }
+  if (recordCount > WAKE_RECORD_MAX_COUNT) {
+    skipCleanupLastRunAt.set(watchStateDir, current);
+    return true;
+  }
+  return false;
+}
+
+/** 仅测试用：重置 skip 清理节流表。 */
+export function __resetSkipCleanupThrottleForTest() {
+  skipCleanupLastRunAt.clear();
 }
 
 /** 扫描 records/ 计算本 (agent, mode) 的最近真实 spawn 时间（含不可归属文件的 mtime 保守候选）。 */
@@ -549,7 +596,8 @@ export function saveReplace(watchStateDir, mode, agent, nextList, { fsImpl = fsS
 export function mergeSuppressionEntries(oldList, nextList) {
   const result = [];
   const seen = new Set();
-  for (const list of [oldList, nextList]) {
+  // 新值优先：nextList 先入（同数组重复 chain 取首个），oldList 独有项按原顺序追加。
+  for (const list of [nextList, oldList]) {
     for (const entry of Array.isArray(list) ? list : []) {
       if (!entry || typeof entry.chain !== 'string' || seen.has(entry.chain)) continue;
       seen.add(entry.chain);
@@ -1319,6 +1367,11 @@ async function runWakeHookInner(options) {
         }
         return { okSup, errorCode };
       })();
+      if (outcome.okSup && shouldRunSkipRecordCleanup(watchStateDir, typeof options.clockNow === 'function' ? options.clockNow : undefined, fsImpl)) {
+        cleanupRecordsBestEffort({
+          watchStateDir, now, currentNotificationId: notificationId, stateFilePath, fsImpl,
+        });
+      }
     } finally {
       try { lockRes.release(); } catch { /* best-effort */ }
     }

@@ -161,7 +161,7 @@
   3. 其余照常 `readNoticeRecord`、算 `record.expired` 原式、放入 `activeNotices`/`archivedNotices`。
   4. `relevantNotices = new Set([...Object.keys(previousNotices), ...activeNotices.keys()])`（`active ∪ previous`）；`current.notices[name]` 对象形状与 `:881-884` 原式一致；`retained.notices` 只 `if (active)` 不变。同名同时在 active/archive 的 notice 已被 `validateNoticeSet` 以 `NOTICE_DUPLICATE` 从 `valid` 排除，不会进入本循环。
 - 契约注明：`current.notices` 不再含未被 `previousNotices` 引用的纯归档 notice 键（仅供本轮 diff/事件用；`retained`/`notificationIdFor` 不依赖它）；良性差异：历史纯归档 notice 在扫描中被外部移动删除不再触发 `WATCH_SNAPSHOT_RETRY`。
-- **`stats` 统计参数（确定写法）**：`buildMailboxSnapshot` 是单对象解构参数，在解构中追加 `stats = null`；在每次调用 `readNoticeRecord` 之前写：
+- **`stats` 统计参数（确定写法）**：`buildMailboxSnapshot` 是单对象解构参数，在解构中追加 `stats = null`；在每次 `readNoticeRecord` 成功返回之后写（失败重读不计入成功读取数）：
   ```js
   if (stats) {
     stats.noticeFullReads = (stats.noticeFullReads ?? 0) + 1;
@@ -218,7 +218,7 @@
 - 在 `wake.mjs` 把 `:237` 改为 **`export function cleanupRecordsBestEffort({ watchStateDir, now, currentNotificationId = null, stateFilePath = null, extraKeepIds = [], fsImpl = fsSync } = {})`**。
   - 参数只加 `extraKeepIds = []`，**不加 `pendingIdHint`/`forceCleanup`/`clockNow`，函数内不做节流**。
   - `keep` 组装：`currentNotificationId` 非 null 加入；`extraKeepIds` 中非空字符串全加入；`stateFilePath` 为非空字符串时按原 `readPendingStateSync(stateFilePath)` 取当前 pending id 加入（原 try/catch 容错）。`stateFilePath` 为 `null`/`undefined` 时不调 `readPendingStateSync`。
-  - 原 7 天/500 条按 `parsed.at`（回退 `mtimeMs`）裁剪逻辑不变；内部维护 `let removedCount = 0;`，**7 天裁剪循环与 500 条上限循环**中每成功 `unlinkSync` 一个文件都执行 `removedCount += 1`；**所有提前返回与兜底路径均返回整数**：`readdirSync` 失败/records 目录不存在的内层 `catch` 改为 `return 0;`、最外层 `catch` 也改为 `return 0;`，正常路径末尾 `return removedCount;`。既有 5 处调用点忽略返回值、位置与传参完全不变（清理频率不变）。
+  - 原 7 天/500 条按 `parsed.at`（回退 `mtimeMs`）裁剪逻辑不变；内部维护 `let removedCount = 0;`，**7 天裁剪循环与 500 条上限循环**中每成功 `unlinkSync` 一个文件都执行 `removedCount += 1`；**所有提前返回与兜底路径均返回整数**：`readdirSync` 失败/records 目录不存在的内层 `catch` 改为 `return 0;`、最外层 `catch` 后统一返回已累计整数 `removedCount`（初始化为 0，故所有路径均返回整数），正常路径末尾 `return removedCount;`。既有 5 处调用点忽略返回值、位置与传参完全不变（清理频率不变）。
 - 新增模块级 `const skipCleanupLastRunAt = new Map();`（key = `watchStateDir`）与内部函数 `shouldRunSkipRecordCleanup(watchStateDir, clockNow = () => Date.now())`：
   - 无记录或 `clockNow() - last >= 60_000` → `set(watchStateDir, clockNow())` 返回 `true`；
   - 否则 `readdirSync(wakeRecordsDirFor(watchStateDir))`（try/catch 返回 `[]`）计 `.json` 文件数 `> WAKE_RECORD_MAX_COUNT`（500）时同样更新时间并返回 `true`；其余返回 `false`。

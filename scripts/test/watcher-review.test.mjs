@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
@@ -20,6 +21,12 @@ import * as wakeW from '../lib/wake.mjs';
 import * as cfgW from '../lib/teamwork-config.mjs';
 import * as snapW from '../lib/mailbox-snapshot.mjs';
 import * as watchW from '../mailbox-watch.mjs';
+
+import * as wakeA from '../lib/wake.mjs';
+import * as cfgA from '../lib/teamwork-config.mjs';
+import * as snapA from '../lib/mailbox-snapshot.mjs';
+import * as watchA from '../mailbox-watch.mjs';
+import * as csA from '../chain-status.mjs';
 
 const scriptsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const watchScript = path.join(scriptsDir, 'mailbox-watch.mjs');
@@ -5484,3 +5491,1156 @@ test('wake 契约补测§7.3 源码时序守卫与锁读回复核：confirm < ru
   assert.equal(fs.existsSync(lockFile), true, 'lock_lost 不得误删已被替换的根锁文件');
   assert.equal(JSON.parse(fs.readFileSync(lockFile, 'utf8')).token, 'intruder-token');
 });
+
+const waaRepoRoot = path.resolve(scriptsDir, '..');
+const waaScriptsDir = path.join(waaRepoRoot, 'scripts');
+const waaWatchScript = path.join(waaScriptsDir, 'mailbox-watch.mjs');
+const waaChainScript = path.join(waaScriptsDir, 'chain-status.mjs');
+const waaThreadV7 = '01a2cb88-d06a-7960-8b8c-864dbeaf6afd';
+const waaMinute = 60_000;
+
+function waaConfig() {
+  return {
+    agents: [
+      { id: 'boss', role: 'coordinator' },
+      { id: 'neko', role: 'executor' },
+      { id: 'puma', role: 'executor' },
+    ],
+  };
+}
+
+function waaHash(text) {
+  return createHash('sha256').update(text).digest('hex');
+}
+
+function waaNf(suffix) {
+  return `nf-${String(suffix).padStart(20, '0')}`;
+}
+
+function waaTemp(t, prefix = 'atw-sa-w-') {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 50 }));
+  return root;
+}
+
+function waaWriteJson(file, data) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+}
+
+function waaReadJson(file) {
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
+function waaPushWake(extra = {}) {
+  return { kind: 'codex-queue', threadId: waaThreadV7, ...extra };
+}
+
+function waaPutRecord(watchStateDir, notificationId, record) {
+  const file = wakeA.wakeRecordPathFor(watchStateDir, notificationId);
+  waaWriteJson(file, record);
+  return file;
+}
+
+function waaWakeFixture(t, { wake = waaPushWake(), extraExecutors = [] } = {}) {
+  const root = waaTemp(t);
+  const mailboxRoot = path.join(root, 'mailbox');
+  for (const kind of ['task', 'report']) fs.mkdirSync(path.join(mailboxRoot, kind, 'archive'), { recursive: true });
+  const watchStateDir = path.join(root, 'state');
+  fs.mkdirSync(watchStateDir, { recursive: true });
+  const mainRoot = path.join(root, 'repo');
+  fs.mkdirSync(mainRoot, { recursive: true });
+  const workRoot = path.join(root, 'work');
+  fs.mkdirSync(workRoot, { recursive: true });
+  const codexHome = path.join(root, 'codex-home');
+  fs.mkdirSync(codexHome, { recursive: true });
+  const config = {
+    agents: [
+      { id: 'boss', role: 'coordinator' },
+      { id: 'codex', role: 'executor', wake },
+      ...extraExecutors,
+    ],
+  };
+  const fakeBinary = path.join(root, 'fake-codex.exe');
+  fs.writeFileSync(fakeBinary, Buffer.concat([Buffer.from('MZ'), Buffer.from([0x90, 0x00, 0x66, 0x61, 0x6b, 0x65])]));
+  const threadIds = [wake?.threadId, ...extraExecutors.map((agent) => agent.wake?.threadId)].filter(Boolean);
+  if (threadIds.length > 0) {
+    fs.writeFileSync(
+      path.join(codexHome, 'session_index.jsonl'),
+      `${threadIds.map((id) => JSON.stringify({ id })).join('\n')}\n`,
+      'utf8',
+    );
+  }
+  const env = { CODEX_HOME: codexHome, PATH: '', ProgramFiles: path.join(root, 'pf-empty'), LOCALAPPDATA: '' };
+  const scan = (options = {}) => watchA.scanMailboxOnce({
+    mode: 'task', agent: 'codex', mailboxRoot, stateDir: watchStateDir, config, ...options,
+  });
+  const hookOptions = (agent = 'codex', overrides = {}) => {
+    const record = config.agents.find((item) => item.id === agent);
+    return {
+      config,
+      agent,
+      mode: 'task',
+      mainRoot,
+      workRoot,
+      watchStateDir,
+      stopFilePath: path.join(watchStateDir, `task-${agent}.stop`),
+      stateFilePath: path.join(watchStateDir, `task-${agent}.json`),
+      watchScriptAbsPosix: wakeA.toPosixPath(waaWatchScript),
+      env,
+      homeDir: root,
+      platform: process.platform,
+      arch: process.arch,
+      runner: async () => ({ rc: 0, timedOut: false, durationMs: 5 }),
+      ...(record?.wake?.threadId ? { threadId: record.wake.threadId } : {}),
+      ...(record?.wake?.binaryPath ? { binaryPath: record.wake.binaryPath } : { binaryPath: fakeBinary }),
+      ...overrides,
+    };
+  };
+  return { root, mailboxRoot, watchStateDir, mainRoot, workRoot, codexHome, config, fakeBinary, env, scan, hookOptions };
+}
+
+function waaWriteTask(fx, name, content = '# task\n') {
+  const file = path.join(fx.mailboxRoot, 'task', name);
+  fs.writeFileSync(file, content, 'utf8');
+  return file;
+}
+
+function waaMailboxDirs(root) {
+  for (const kind of ['task', 'report']) fs.mkdirSync(path.join(root, kind, 'archive'), { recursive: true });
+}
+
+function waaWriteFile(root, rel, content = '# content\n') {
+  const file = path.join(root, rel);
+  fs.writeFileSync(file, content, 'utf8');
+  return file;
+}
+
+function waaAtomicWrite(file, content, ageMs = 0) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, content, 'utf8');
+  if (ageMs > 0) {
+    const when = new Date(Date.now() - ageMs);
+    fs.utimesSync(file, when, when);
+  }
+  return file;
+}
+
+function waaDeadPid() {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const child = spawnSync(process.execPath, ['-e', ''], { encoding: 'utf8', timeout: 20_000, windowsHide: true });
+    const pid = child.pid;
+    assert.ok(Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid, `应取得正整数子进程 pid：${pid}`);
+    let alive = true;
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      alive = error.code !== 'ESRCH';
+    }
+    if (!alive) return pid;
+  }
+  throw new Error('无法获取确认 ESRCH 的死 pid');
+}
+
+function waaCliArgsEnv() {
+  return { ...process.env, TEAMWORK_CONFIG: '', TEAMWORK_AGENT: '', TEAMWORK_HOST: '' };
+}
+
+test('阶段 A 快照稀疏 chainStatuses 查询键对拍与调度输出一致', async (t) => {
+  const root = waaTemp(t, 'atw-waa-snap-');
+  waaMailboxDirs(root);
+  waaWriteFile(root, 'task/task-alpha-boss@neko.md');
+  waaWriteFile(root, 'task/task-beta-boss@neko.md');
+  waaWriteFile(root, 'task/task-gammaR1-boss@neko.md');
+  waaWriteFile(root, 'task/task-delta-boss@neko.md');
+  waaWriteFile(root, 'task/task-delta-cancel-boss@neko.md');
+  waaWriteFile(root, 'task/task-role2-puma@neko.md');
+  waaWriteFile(root, 'task/archive/task-gamma-boss@neko.md');
+  waaWriteFile(root, 'task/archive/task-done-boss@neko.md');
+  waaWriteFile(root, 'report/report-beta-neko@boss.md');
+  waaWriteFile(root, 'report/archive/report-gamma-neko@boss.md');
+  const config = waaConfig();
+  const snapshot = await snapA.buildMailboxSnapshot({ mode: 'task', agent: 'neko', mailboxRoot: root, config });
+  const full = csA.collectChains(root, config);
+  const fullStatuses = Object.fromEntries(full.chains.map((chain) => [chain.base, chain.status]));
+
+  for (const qBase of ['alpha', 'beta', 'gamma']) assert.equal(Object.prototype.hasOwnProperty.call(snapshot.chainStatuses, qBase), true, `被查询活跃键须覆盖：${qBase}`);
+  for (const [base, status] of Object.entries(snapshot.chainStatuses)) {
+    assert.equal(status, fullStatuses[base], `稀疏 chainStatuses 必须与全量 deriveChain 一致：${base}`);
+  }
+  assert.equal(Object.prototype.hasOwnProperty.call(snapshot.chainStatuses, 'done'), false, '纯归档链不进入稀疏 map');
+  assert.equal(fullStatuses.done, '归档完成');
+  assert.equal(snapshot.problems.some((problem) => problem.code === 'WATCH_ROLE_INVALID'), true);
+
+  const queried = Object.entries(snapshot.current.chains)
+    .filter(([, chain]) => chain.active && chain.active.lifecycle !== 'cancel_requested')
+    .map(([base]) => base)
+    .sort();
+  assert.deepEqual(queried, ['alpha', 'beta', 'gamma']);
+  for (const base of queried) {
+    assert.equal(snapshot.chainStatuses[base], fullStatuses[base], `查询键 ${base} 的 status 对拍`);
+  }
+
+  const sparseSummary = snapA.taskSchedulingSummary({
+    current: snapshot.current, events: [], chainStatuses: snapshot.chainStatuses, mode: 'task',
+  });
+  const fullSummary = snapA.taskSchedulingSummary({
+    current: snapshot.current, events: [], chainStatuses: fullStatuses, mode: 'task',
+  });
+  assert.deepEqual(sparseSummary, fullSummary);
+  assert.deepEqual(sparseSummary.remainingActiveTasks, [
+    'task-alpha-boss@neko.md', 'task-beta-boss@neko.md', 'task-gammaR1-boss@neko.md',
+  ]);
+  assert.deepEqual(sparseSummary.actionableTasks, ['task-alpha-boss@neko.md', 'task-gammaR1-boss@neko.md']);
+});
+
+test('阶段 A terminalBases 全域对拍覆盖设计稿 a-g 全部反例', (t) => {
+  const root = waaTemp(t, 'atw-waa-term-');
+  waaMailboxDirs(root);
+  waaWriteFile(root, 'task/.gitkeep', '');
+  waaWriteFile(root, 'task/task-live-boss@neko.md');
+  // a: 他收件人（puma）归档 task
+  waaWriteFile(root, 'task/archive/task-arch-other-boss@puma.md');
+  // a': 本执行者（neko）归档 task + 归档 notice
+  waaWriteFile(root, 'task/archive/task-arch-notice-boss@neko.md');
+  waaWriteFile(root, 'task/archive/task-arch-notice-boss@neko-notice.md', 'notice archived');
+  // b: 活跃区角色错误可解析文件 + 同 base 归档文件
+  waaWriteFile(root, 'task/task-rolebad-neko@boss.md');
+  waaWriteFile(root, 'task/archive/task-rolebad-boss@neko.md');
+  // c: task 归档但同 base 活跃 report
+  waaWriteFile(root, 'task/archive/task-mixactive-boss@neko.md');
+  waaWriteFile(root, 'report/report-mixactive-neko@boss.md');
+  // d: 活跃 -cancel
+  waaWriteFile(root, 'task/task-cancelactive-boss@neko.md');
+  waaWriteFile(root, 'task/task-cancelactive-cancel-boss@neko.md');
+  // e: 活跃仅 notice + 归档 task
+  waaWriteFile(root, 'task/task-notice-active-boss@neko-notice.md', 'notice active');
+  waaWriteFile(root, 'task/archive/task-notice-active-boss@neko.md');
+  // g: 纯已取消
+  waaWriteFile(root, 'task/archive/task-purecancel-boss@neko.md');
+  waaWriteFile(root, 'task/archive/task-purecancel-cancel-boss@neko.md');
+  // f: .gitkeep / 非 .md 归档
+  waaWriteFile(root, 'task/archive/.gitkeep', '');
+  waaWriteFile(root, 'task/archive/notes.txt', 'not md');
+  waaWriteFile(root, 'report/archive/.gitkeep', '');
+  waaWriteFile(root, 'report/archive/readme.txt', 'not md');
+
+  const config = waaConfig();
+  const full = csA.collectChains(root, config);
+  const statuses = Object.fromEntries(full.chains.map((chain) => [chain.base, chain.status]));
+  assert.deepEqual(full.problems, []);
+  assert.deepEqual(full.archiveWarnings, []);
+  assert.deepEqual(Object.keys(statuses).sort(), [
+    'arch-notice', 'arch-other', 'cancelactive', 'live', 'mixactive', 'notice-active', 'purecancel', 'rolebad',
+  ]);
+  assert.equal(statuses['arch-other'], '归档完成');
+  assert.equal(statuses['arch-notice'], '归档完成');
+  assert.equal(statuses['notice-active'], '归档完成');
+  assert.equal(statuses['purecancel'], '已取消');
+  assert.equal(statuses['mixactive'], '异常', 'task 已归档但同 base 活跃 report 残留 → 异常');
+  assert.equal(statuses['cancelactive'], '取消待确认');
+  assert.equal(statuses['live'], '待实施');
+  assert.equal(statuses['rolebad'], '异常');
+
+  const expected = ['arch-notice', 'arch-other', 'notice-active', 'purecancel'];
+  const filtered = full.chains
+    .filter((chain) => (chain.status === '归档完成' || chain.status === '已取消')
+      && !chain.entries.some((entry) => entry.area === 'active'))
+    .map((chain) => chain.base)
+    .sort();
+  assert.deepEqual(filtered, expected);
+  assert.deepEqual(csA.computeTerminalBases(full.chains), expected);
+
+  const hot = csA.collectChains(root, config, null, { deriveOnly: 'active-entries', includeTerminalBases: true });
+  assert.deepEqual([...hot.terminalBases].sort(), expected);
+  assert.deepEqual(hot.terminalBases, expected);
+  assert.deepEqual(hot.terminalBases, filtered);
+  for (const base of ['rolebad', 'mixactive', 'cancelactive', 'live']) {
+    assert.equal(hot.terminalBases.includes(base), false, `不在 terminalBases：${base}`);
+  }
+  assert.deepEqual(hot.chains.map((chain) => chain.base).sort(), ['cancelactive', 'live', 'mixactive', 'rolebad']);
+});
+
+test('阶段 A 归档 notice 零正文读计数与迁移/变更/高水位/notificationId 语义', async (t) => {
+  const config = waaConfig();
+
+  // 1) 迁移轮 + 第 3 轮历史纯归档 notice 零读
+  const root = waaTemp(t, 'atw-waa-notice-');
+  waaMailboxDirs(root);
+  waaWriteFile(root, 'task/task-mig-boss@neko.md', '# task');
+  const noticeContent = 'notice body v1';
+  waaWriteFile(root, 'task/task-mig-boss@neko-notice.md', noticeContent);
+  const noticeName = 'task-mig-boss@neko-notice.md';
+
+  const stats1 = {};
+  const r1 = await snapA.buildMailboxSnapshot({
+    mode: 'task', agent: 'neko', mailboxRoot: root, config, stats: stats1,
+  });
+  assert.equal(stats1.noticeFullReads, 1);
+  assert.equal(stats1.archivedNoticeFullReads ?? 0, 0);
+  assert.ok(r1.retained.notices[noticeName]?.active, '活跃 notice 进入 retained');
+  assert.equal(r1.current.notices[noticeName].active.name, noticeName);
+  assert.equal(r1.current.notices[noticeName].archived, null);
+  const prev1 = r1.retained;
+
+  fs.renameSync(
+    path.join(root, 'task', 'task-mig-boss@neko.md'),
+    path.join(root, 'task', 'archive', 'task-mig-boss@neko.md'),
+  );
+  fs.renameSync(
+    path.join(root, 'task', noticeName),
+    path.join(root, 'task', 'archive', noticeName),
+  );
+  const stats2 = {};
+  const r2 = await snapA.buildMailboxSnapshot({
+    mode: 'task', agent: 'neko', mailboxRoot: root, config, previousSnapshot: prev1, stats: stats2,
+  });
+  assert.equal(stats2.noticeFullReads, 1);
+  assert.equal(stats2.archivedNoticeFullReads, 1, 'previousNotices 引用的迁移 notice 必须读正文');
+  assert.deepEqual(Object.keys(r2.current.notices), [noticeName]);
+  assert.equal(r2.current.notices[noticeName].active, null);
+  const migrated = r2.current.notices[noticeName].archived;
+  assert.ok(migrated, '迁移 notice 进入 archived 记录');
+  assert.equal(migrated.expired, true, 'task 仅存归档 → terminalBases 命中 → expired');
+  assert.equal(migrated.excerpt, noticeContent);
+  assert.equal(migrated.truncated, false);
+  assert.equal(migrated.hash, waaHash(noticeContent));
+  assert.deepEqual(Object.keys(r2.retained.notices), [], 'retained.notices 只保留活跃');
+  const events2 = snapA.diffMailboxSnapshots({ previousSnapshot: prev1, current: r2.current, mode: 'task' });
+  const noticeEvents2 = events2.filter((event) => event.kind === 'notice' && event.name === noticeName);
+  assert.equal(noticeEvents2.length, 1);
+  assert.equal(noticeEvents2[0].action, 'notice_expired');
+  assert.equal(noticeEvents2[0].expired, true);
+  assert.equal(noticeEvents2[0].excerpt, noticeContent);
+  assert.equal(noticeEvents2[0].hash, waaHash(noticeContent));
+
+  for (let index = 0; index < 4; index += 1) {
+    waaWriteFile(root, `task/archive/task-hist${index}-boss@neko.md`, `# hist ${index}`);
+    waaWriteFile(root, `task/archive/task-hist${index}-boss@neko-notice.md`, `hist notice ${index}`);
+  }
+  const stats3 = {};
+  const r3 = await snapA.buildMailboxSnapshot({
+    mode: 'task', agent: 'neko', mailboxRoot: root, config, previousSnapshot: r2.retained, stats: stats3,
+  });
+  assert.equal(stats3.archivedNoticeFullReads ?? 0, 0, '历史纯归档 notice 零正文读');
+  assert.equal(stats3.noticeFullReads ?? 0, 0);
+  assert.deepEqual(Object.keys(r3.current.notices), []);
+  assert.deepEqual(Object.keys(r3.retained.notices), []);
+  assert.deepEqual(snapA.diffMailboxSnapshots({ previousSnapshot: r2.retained, current: r3.current, mode: 'task' }), []);
+
+  // 2) 上轮引用 notice 归档后 hash 变 → notice_mutated
+  const rootMut = waaTemp(t, 'atw-waa-notice-mut-');
+  waaMailboxDirs(rootMut);
+  waaWriteFile(rootMut, 'task/task-mut-boss@neko.md', '# task');
+  waaWriteFile(rootMut, 'task/task-mut-boss@neko-notice.md', 'mutation v1');
+  const mutName = 'task-mut-boss@neko-notice.md';
+  const rMut1 = await snapA.buildMailboxSnapshot({ mode: 'task', agent: 'neko', mailboxRoot: rootMut, config });
+  fs.renameSync(path.join(rootMut, 'task', mutName), path.join(rootMut, 'task', 'archive', mutName));
+  fs.writeFileSync(path.join(rootMut, 'task', 'archive', mutName), 'mutation v2', 'utf8');
+  const statsMut = {};
+  const rMut2 = await snapA.buildMailboxSnapshot({
+    mode: 'task', agent: 'neko', mailboxRoot: rootMut, config, previousSnapshot: rMut1.retained, stats: statsMut,
+  });
+  assert.equal(statsMut.archivedNoticeFullReads, 1);
+  assert.equal(rMut2.current.notices[mutName].archived.hash, waaHash('mutation v2'));
+  assert.equal(rMut2.current.notices[mutName].archived.excerpt, 'mutation v2');
+  const mutEvents = snapA.diffMailboxSnapshots({ previousSnapshot: rMut1.retained, current: rMut2.current, mode: 'task' })
+    .filter((event) => event.kind === 'notice' && event.name === mutName);
+  assert.equal(mutEvents.length, 1);
+  assert.equal(mutEvents[0].action, 'notice_mutated');
+  assert.equal(mutEvents[0].abnormal, true);
+  assert.equal(mutEvents[0].hash, waaHash('mutation v2'));
+  assert.equal(mutEvents[0].excerpt, 'mutation v2');
+
+  // 3) 高水位回归 WATCH_NOTICE_SEQUENCE_REGRESSED 仍触发
+  const rootHw = waaTemp(t, 'atw-waa-notice-hw-');
+  waaMailboxDirs(rootHw);
+  waaWriteFile(rootHw, 'task/task-hw-boss@neko.md', '# hw');
+  waaWriteFile(rootHw, 'task/archive/task-hw-boss@neko-notice2.md', 'seq 2');
+  waaWriteFile(rootHw, 'task/task-hw-boss@neko-notice.md', 'seq 1 late');
+  const statsHw = {};
+  const rHw = await snapA.buildMailboxSnapshot({
+    mode: 'task', agent: 'neko', mailboxRoot: rootHw, config, stats: statsHw,
+  });
+  assert.ok(rHw.problems.some((problem) => problem.code === 'WATCH_NOTICE_SEQUENCE_REGRESSED'));
+  assert.equal(statsHw.archivedNoticeFullReads ?? 0, 0);
+  assert.equal(statsHw.noticeFullReads ?? 0, 0);
+  assert.deepEqual(Object.keys(rHw.current.notices), []);
+
+  // 4) notificationId 与基线一致：历史纯归档 notice 不改变 id
+  const idHost = waaTemp(t, 'atw-waa-notice-id-');
+  const idCaseRoot = path.join(idHost, 'case');
+  const runIdCase = async (withHistory) => {
+    fs.rmSync(idCaseRoot, { recursive: true, force: true, maxRetries: 15, retryDelay: 50 });
+    const caseRoot = idCaseRoot;
+    waaMailboxDirs(caseRoot);
+    const stateDir = path.join(caseRoot, 'state');
+    waaWriteFile(caseRoot, 'task/task-live-boss@neko.md', '# live');
+    const first = await watchA.scanMailboxOnce({
+      mode: 'task', agent: 'neko', mailboxRoot: caseRoot, stateDir, config,
+    });
+    assert.ok(first);
+    await first.confirm();
+    if (withHistory) {
+      waaWriteFile(caseRoot, 'task/archive/task-oldhist-boss@neko.md', '# old');
+      waaWriteFile(caseRoot, 'task/archive/task-oldhist-boss@neko-notice.md', 'old notice');
+    }
+    waaWriteFile(caseRoot, 'task/task-next-boss@neko.md', '# next');
+    const second = await watchA.scanMailboxOnce({
+      mode: 'task', agent: 'neko', mailboxRoot: caseRoot, stateDir, config,
+    });
+    assert.ok(second);
+    return second.event;
+  };
+  const baseEvent = await runIdCase(false);
+  const histEvent = await runIdCase(true);
+  assert.match(baseEvent.notificationId, /^nf-[a-f0-9]{20}$/);
+  assert.equal(histEvent.notificationId, baseEvent.notificationId, '历史纯归档 notice 不得改变 notificationId');
+  assert.equal(histEvent.events.some((event) => event.kind === 'notice'), false);
+  assert.equal(histEvent.events.some((event) => event.action === 'task_appended' && event.chain === 'next'), true);
+});
+
+test('阶段 A collectChains options 契约：默认/早退/非法 deriveOnly/listed 规范化/裁剪/deriveOnly', (t) => {
+  const root = waaTemp(t, 'atw-waa-options-');
+  waaMailboxDirs(root);
+  const config = waaConfig();
+  waaWriteFile(root, 'task/task-live-boss@neko.md');
+  waaWriteFile(root, 'task/task-can-boss@neko.md');
+  waaWriteFile(root, 'task/task-can-cancel-boss@neko.md');
+  waaWriteFile(root, 'task/archive/.gitkeep', '');
+  waaWriteFile(root, 'task/archive/readme.txt', 'txt');
+  waaWriteFile(root, 'task/archive/task-old-boss@neko.md');
+  waaWriteFile(root, 'task/archive/weird.md', 'bad name');
+  waaWriteFile(root, 'report/report-live-neko@boss.md');
+  waaWriteFile(root, 'report/archive/.gitkeep', '');
+  waaWriteFile(root, 'report/archive/report-bad-neko@boss.md');
+  waaWriteFile(root, 'report/archive/notes.txt', 'txt');
+
+  const full = csA.collectChains(root, config);
+  assert.equal(Object.prototype.hasOwnProperty.call(full, 'terminalBases'), false, '默认 3 参不新增 terminalBases 键');
+  assert.deepEqual(full, csA.collectChains(root, config, null, {}));
+  assert.deepEqual(full, csA.collectChains(root, config, null, { listed: null, deriveOnly: null, includeTerminalBases: false }));
+  assert.deepEqual(full.chains.map((chain) => chain.base).sort(), ['bad', 'can', 'live', 'old']);
+  const fullCodes = full.archiveWarnings.map((warning) => warning.code).sort();
+  assert.deepEqual(fullCodes, ['CHAIN_ARCHIVE_INCONSISTENT', 'CHAIN_ARCHIVE_UNPARSED_FILE']);
+  assert.deepEqual(full.problems, []);
+
+  const missing = path.join(root, 'does-not-exist');
+  const missingDefault = csA.collectChains(missing, config);
+  assert.equal(Object.prototype.hasOwnProperty.call(missingDefault, 'terminalBases'), false);
+  assert.equal(missingDefault.problems[0].code, 'CHAIN_MAILBOX_MISSING');
+  const missingInclude = csA.collectChains(missing, config, null, { includeTerminalBases: true });
+  assert.deepEqual(missingInclude.terminalBases, []);
+  assert.equal(missingInclude.problems[0].code, 'CHAIN_MAILBOX_MISSING');
+  const missingFalse = csA.collectChains(missing, config, null, { includeTerminalBases: false });
+  assert.equal(Object.prototype.hasOwnProperty.call(missingFalse, 'terminalBases'), false);
+
+  for (const bad of ['bad', 1, '', 'ACTIVE-ENTRIES', false, 0]) {
+    assert.throws(() => csA.collectChains(root, config, null, { deriveOnly: bad }), TypeError, `非法 deriveOnly=${String(bad)}`);
+    assert.throws(() => csA.collectChains(missing, config, null, { deriveOnly: bad }), TypeError, `早退前必须抛 TypeError：${String(bad)}`);
+  }
+  assert.doesNotThrow(() => csA.collectChains(root, config, null, { somethingElse: true }));
+
+  const listed = csA.collectChains(root, config, null, {
+    listed: {
+      taskActive: ['.gitkeep', 'task-listed-boss@neko.md', 42, null],
+      taskArchived: ['.gitkeep', 'readme.txt', 'task-old-boss@neko.md', 'notes.txt'],
+    },
+  });
+  assert.deepEqual(listed.problems, [], 'listed 中的 .gitkeep/非字符串不产生伪 CHAIN_UNPARSED_FILE');
+  assert.equal(listed.archiveWarnings.some((warning) => warning.code === 'CHAIN_ARCHIVE_UNPARSED_FILE'), false);
+  assert.deepEqual(listed.chains.map((chain) => chain.base).sort(), ['bad', 'listed', 'live', 'old']);
+  const listedLive = listed.chains.find((chain) => chain.base === 'live');
+  assert.deepEqual(listedLive.entries.map((entry) => `${entry.kind}:${entry.area}:${entry.name}`), [
+    'report:active:report-live-neko@boss.md',
+  ], '只传 taskActive/taskArchived 时 report/ 仍自动列出参与推导');
+
+  const trimmed = csA.collectChains(root, config, null, {
+    listed: {
+      taskActive: ['task-live-boss@neko.md'],
+      taskArchived: ['task-old-boss@neko.md'],
+      reportActive: [],
+      reportArchived: [],
+    },
+  });
+  assert.deepEqual(trimmed.chains.map((chain) => chain.base).sort(), ['live', 'old']);
+  assert.equal(trimmed.chains.find((chain) => chain.base === 'live').status, '待实施');
+
+  const activeOnly = csA.collectChains(root, config, null, { deriveOnly: 'active-entries' });
+  assert.equal(Object.prototype.hasOwnProperty.call(activeOnly, 'terminalBases'), false);
+  assert.deepEqual(activeOnly.chains.map((chain) => chain.base).sort(), ['can', 'live']);
+  for (const chain of activeOnly.chains) {
+    const fullChain = full.chains.find((item) => item.base === chain.base);
+    assert.equal(chain.status, fullChain.status);
+    assert.equal(chain.archiveNotes, fullChain.archiveNotes);
+  }
+  assert.deepEqual(
+    activeOnly.archiveWarnings.filter((warning) => warning.code === 'CHAIN_ARCHIVE_UNPARSED_FILE'),
+    full.archiveWarnings.filter((warning) => warning.code === 'CHAIN_ARCHIVE_UNPARSED_FILE'),
+    'CHAIN_ARCHIVE_UNPARSED_FILE 与全量一致',
+  );
+  assert.equal(activeOnly.archiveWarnings.some((warning) => warning.code === 'CHAIN_ARCHIVE_INCONSISTENT'), false);
+
+  const activeWithTerminal = csA.collectChains(root, config, null, {
+    deriveOnly: 'active-entries', includeTerminalBases: true,
+  });
+  assert.deepEqual(activeWithTerminal.terminalBases, ['bad', 'old']);
+  assert.deepEqual(activeWithTerminal.terminalBases, csA.computeTerminalBases(full.chains));
+});
+
+
+test('阶段 A mergeSuppressionEntries 新值优先、old 独有保留与原引用不改', () => {
+  const oldEntries = [
+    { chain: 'alpha', blockingChains: ['old-a'], suppressedAt: 1, decision: 'old' },
+    { chain: 'beta', blockingChains: ['old-b'], suppressedAt: 2 },
+  ];
+  const nextEntries = [
+    { chain: 'alpha', blockingChains: ['new-a'], suppressedAt: 9 },
+    { chain: 'gamma', blockingChains: [], suppressedAt: 3 },
+    { chain: 'gamma', blockingChains: ['dup'], suppressedAt: 4 },
+    { chain: 42, blockingChains: [] },
+    null,
+  ];
+  const oldSnapshot = JSON.stringify(oldEntries);
+  const nextSnapshot = JSON.stringify(nextEntries);
+  const merged = wakeA.mergeSuppressionEntries(oldEntries, nextEntries);
+  assert.deepEqual(merged.map((entry) => entry.chain), ['alpha', 'gamma', 'beta']);
+  assert.equal(merged[0], nextEntries[0], '同 chain 取 next 原引用');
+  assert.deepEqual(merged[0].blockingChains, ['new-a']);
+  assert.equal(merged[0].suppressedAt, 9);
+  assert.equal(merged[1], nextEntries[1], '同数组重复 chain 取首个');
+  assert.equal(merged[2], oldEntries[1], 'old 独有项保留原引用');
+  assert.equal(JSON.stringify(oldEntries), oldSnapshot, '不修改 oldList');
+  assert.equal(JSON.stringify(nextEntries), nextSnapshot, '不修改 nextList');
+  assert.deepEqual(wakeA.mergeSuppressionEntries([], []), []);
+  assert.deepEqual(wakeA.mergeSuppressionEntries(null, null), []);
+  assert.deepEqual(wakeA.mergeSuppressionEntries(oldEntries, null).map((entry) => entry.chain), ['alpha', 'beta']);
+});
+
+test('阶段 A skip 节流清理与 records 保护、cleanupRecordsBestEffort 直接契约', async (t) => {
+  const directRoot = waaTemp(t, 'atw-waa-cleanup-');
+  const directState = path.join(directRoot, 'state');
+  const now = Date.now();
+  const oldTime = now - 8 * 24 * 60 * 60 * 1000;
+  assert.equal(wakeA.cleanupRecordsBestEffort({ watchStateDir: directState, now }), 0, '无 records 目录返回 0');
+  const directRecords = wakeA.wakeRecordsDirFor(directState);
+  const put = (id, at) => waaWriteJson(path.join(directRecords, `${id}.json`), { at });
+  put('nf-old000000000000000001', oldTime);
+  put('nf-keep-extra', oldTime);
+  put('nf-keep-current', oldTime);
+  put('nf-keep-pending', oldTime);
+  put('nf-fresh', now - 3_600_000);
+  const stateFile = path.join(directState, 'task-codex.json');
+  waaWriteJson(stateFile, {
+    version: 2,
+    scope: 'scope-waa',
+    notifiedSnapshot: { chains: {}, notices: {} },
+    pendingNotification: { id: 'nf-keep-pending', sequence: 1, events: [{ action: 'new_task', chain: 'x' }], nextRetryAt: 1000 },
+    sequence: 1,
+  });
+  const removed1 = wakeA.cleanupRecordsBestEffort({
+    watchStateDir: directState, now, currentNotificationId: 'nf-keep-current', stateFilePath: stateFile,
+    extraKeepIds: ['nf-keep-extra', '', null, 5],
+  });
+  assert.equal(removed1, 1, '仅删除超 7 天且非保护记录');
+  assert.deepEqual(fs.readdirSync(directRecords).sort(), [
+    'nf-fresh.json', 'nf-keep-current.json', 'nf-keep-extra.json', 'nf-keep-pending.json',
+  ]);
+  put('nf-old2', oldTime);
+  const removed2 = wakeA.cleanupRecordsBestEffort({
+    watchStateDir: directState, now, currentNotificationId: 'nf-keep-current', stateFilePath: null,
+  });
+  assert.equal(removed2, 3, 'stateFilePath:null 时不读 state（pending 不再受保护）');
+  assert.deepEqual(fs.readdirSync(directRecords).sort(), ['nf-fresh.json', 'nf-keep-current.json']);
+
+  const capRoot = waaTemp(t, 'atw-waa-cap-');
+  const capState = path.join(capRoot, 'state');
+  const capRecords = wakeA.wakeRecordsDirFor(capState);
+  for (let index = 0; index < 505; index += 1) {
+    waaWriteJson(path.join(capRecords, `nf-cap-${String(index).padStart(4, '0')}.json`), { at: now - 1000 });
+  }
+  assert.equal(wakeA.cleanupRecordsBestEffort({
+    watchStateDir: capState, now, currentNotificationId: 'nf-cap-0000',
+  }), 5, '超 500 条上限裁剪');
+  const capLeft = fs.readdirSync(capRecords).filter((name) => name.endsWith('.json'));
+  assert.equal(capLeft.length, 500);
+  assert.equal(capLeft.includes('nf-cap-0000.json'), true);
+
+  const fx = waaWakeFixture(t);
+  wakeA.__resetSkipCleanupThrottleForTest();
+  t.after(() => wakeA.__resetSkipCleanupThrottleForTest());
+  const recordsDir = wakeA.wakeRecordsDirFor(fx.watchStateDir);
+  const pushLockPath = wakeA.wakePushLockPathFor(fx.watchStateDir, 'task', 'codex');
+  const fixedSkipClock = () => 1_000_000_000;
+  const runner = async () => ({ rc: 0, timedOut: false, durationMs: 1 });
+  const baseT = Date.now();
+  const oldAt = baseT - 8 * 24 * 60 * 60 * 1000;
+
+  waaWriteTask(fx, 'task-alpha-boss@codex.md');
+  const first = await fx.scan({ now: baseT, ackRetryMs: 50 });
+  assert.ok(first);
+  await first.confirm();
+
+  waaWriteTask(fx, 'task-beta-boss@codex.md');
+  const second = await fx.scan({ now: baseT + 1000, ackRetryMs: 50 });
+  assert.ok(second);
+  assert.equal(second.event.freshEvents.some((event) => event.action === 'task_appended' && event.chain === 'beta'), true);
+
+  await second.confirm();
+  const old1Id = waaNf('c1');
+  const old1File = waaPutRecord(fx.watchStateDir, old1Id, {
+    v: 1, notificationId: old1Id, agent: 'codex', mode: 'task', status: 'ok', at: oldAt, spawnAt: oldAt, lastSpawnAt: oldAt,
+  });
+  const skip1 = await wakeA.runWakeHook(fx.hookOptions('codex', { event: second.event, now: baseT + 1000, clockNow: fixedSkipClock, runner }));
+  assert.equal(skip1.action, 'skip');
+  assert.equal(skip1.result, 'skip');
+  const rec1 = wakeA.wakeRecordPathFor(fx.watchStateDir, second.event.notificationId);
+  assert.equal(fs.existsSync(old1File), false, '首次 skip 触发清理删除超 7 天旧 record');
+  assert.equal(fs.existsSync(rec1), true, '当前 skip record 保留');
+  assert.equal(fs.existsSync(pushLockPath), false, 'skip 后 push.lock 必须释放');
+
+  const old2Id = waaNf('c2');
+  const old2File = waaPutRecord(fx.watchStateDir, old2Id, {
+    v: 1, notificationId: old2Id, agent: 'codex', mode: 'task', status: 'ok', at: oldAt, spawnAt: oldAt, lastSpawnAt: oldAt,
+  });
+  waaWriteTask(fx, 'task-gamma-boss@codex.md');
+  const third = await fx.scan({ now: baseT + 2000, ackRetryMs: 50 });
+  assert.ok(third);
+  await third.confirm();
+  const skip2 = await wakeA.runWakeHook(fx.hookOptions('codex', { event: third.event, now: baseT + 2000, clockNow: fixedSkipClock, runner }));
+  assert.equal(skip2.action, 'skip');
+  assert.equal(fs.existsSync(old2File), true, '60s 窗口内第二次 skip 不重复清理');
+  assert.equal(fs.existsSync(pushLockPath), false);
+
+  wakeA.__resetSkipCleanupThrottleForTest();
+  waaWriteTask(fx, 'task-delta-boss@codex.md');
+  const fourth = await fx.scan({ now: baseT + 3000, ackRetryMs: 50 });
+  assert.ok(fourth);
+  await fourth.confirm();
+  const skip3 = await wakeA.runWakeHook(fx.hookOptions('codex', { event: fourth.event, now: baseT + 3000, clockNow: fixedSkipClock, runner }));
+  assert.equal(skip3.action, 'skip');
+  assert.equal(fs.existsSync(old2File), false, '重置节流后立即清理超龄记录');
+  assert.equal(fs.existsSync(pushLockPath), false);
+  assert.equal(fs.existsSync(wakeA.wakeRecordPathFor(fx.watchStateDir, fourth.event.notificationId)), true);
+
+  for (let index = 0; index < 505; index += 1) {
+    const id = `nf-cap${String(index).padStart(16, '0')}`;
+    waaPutRecord(fx.watchStateDir, id, {
+      v: 1, notificationId: id, agent: 'codex', mode: 'task', status: 'ok', at: baseT + 3000,
+    });
+  }
+  waaWriteTask(fx, 'task-epsilon-boss@codex.md');
+  const fifth = await fx.scan({ now: baseT + 4000, ackRetryMs: 50 });
+  assert.ok(fifth);
+  await fifth.confirm();
+  const skip4 = await wakeA.runWakeHook(fx.hookOptions('codex', { event: fifth.event, now: baseT + 4000, runner }));
+  assert.equal(skip4.action, 'skip');
+  const finalRecords = fs.readdirSync(recordsDir).filter((name) => name.endsWith('.json'));
+  assert.equal(finalRecords.length, 500, '超 500 条窗口内也触发清理并收敛');
+  assert.equal(finalRecords.includes(`${fifth.event.notificationId}.json`), true, '当前 record 保留');
+  assert.equal(fs.existsSync(pushLockPath), false);
+});
+
+function waaSchedulingFixture(chainIds) {
+  const chains = {};
+  const chainStatuses = {};
+  for (const id of chainIds) {
+    const name = `task-${id}-boss@neko.md`;
+    chains[id] = {
+      active: {
+        name, taskname: id, base: id, round: 0, revision: 0, lifecycle: 'active',
+        from: 'boss', to: 'neko', file: `/mbox/task/${name}`, hash: 'h0', metadata: {},
+      },
+      otherActiveNames: [],
+      archived: [],
+    };
+    chainStatuses[id] = '待实施';
+  }
+  return { current: { chains }, chainStatuses };
+}
+
+function waaChainIds(count) {
+  return Array.from({ length: count }, (_, index) => `chain${String(index).padStart(2, '0')}`);
+}
+
+function waaAppendEvent(chain) {
+  const name = `task-${chain}-boss@neko.md`;
+  return {
+    action: 'task_appended', kind: 'task', chain, version: 'R0v0',
+    name, taskname: chain, file: `/mbox/task/${name}`,
+  };
+}
+
+test('阶段 A taskSchedulingSummary 9/10/11/12 边界、重算剥离与 formatMailboxEvent 文本', () => {
+  const blockedSuffix = '。前序链尚未交报告时不要并发开工；若前序已交报告请提醒主脑复审归档，归档通知会给出剩余任务。';
+  const runSummary = (chainCount, chain, extra = {}) => {
+    const ids = waaChainIds(chainCount);
+    const fixture = waaSchedulingFixture(ids);
+    const baseItem = waaAppendEvent(chain);
+    const event = { ...baseItem, ...extra };
+    const result = snapA.taskSchedulingSummary({
+      current: fixture.current, events: [event], chainStatuses: fixture.chainStatuses, mode: 'task',
+    });
+    const blockerIds = ids.filter((id) => id !== chain);
+    const blockerNames = blockerIds.map((id) => `task-${id}-boss@neko.md`);
+    const targetName = `task-${chain}-boss@neko.md`;
+    return { result, baseItem, blockerIds, blockerNames, targetName };
+  };
+
+  {
+    const { result, baseItem, blockerNames, blockerIds, targetName } = runSummary(10, 'chain00');
+    const annotated = result.events[0];
+    assert.equal(annotated.schedulable, false);
+    assert.equal(Object.prototype.hasOwnProperty.call(annotated, 'blockingTasksTotal'), false);
+    assert.deepEqual(annotated.blockingChains, blockerIds);
+    assert.deepEqual(annotated.blockingTasks, blockerNames);
+    assert.deepEqual(annotated, {
+      ...baseItem,
+      schedulable: false,
+      blockingChains: blockerIds,
+      blockingTasks: blockerNames,
+      triageHint: `追加排队：前序链尚未交报告（${blockerNames.join(', ')}）；不要并发执行多条任务链，前序交报告后提醒主脑复审归档。`,
+    }, '9 个 blocker 与旧算法逐字节深等');
+    assert.equal(result.actionHint, `${targetName} 排在 ${blockerNames.join(', ')} 之后${blockedSuffix}`);
+    assert.equal(result.actionHint.includes('等 '), false);
+  }
+  {
+    const { result, baseItem, blockerNames, blockerIds, targetName } = runSummary(11, 'chain00');
+    const annotated = result.events[0];
+    assert.deepEqual(annotated.blockingTasks, blockerNames);
+    assert.equal(annotated.blockingTasksTotal, 10);
+    assert.deepEqual(annotated.blockingChains, blockerIds);
+    assert.deepEqual(annotated, {
+      ...baseItem,
+      schedulable: false,
+      blockingChains: blockerIds,
+      blockingTasks: blockerNames,
+      blockingTasksTotal: 10,
+      triageHint: `追加排队：前序链尚未交报告（${blockerNames.join(', ')}）；不要并发执行多条任务链，前序交报告后提醒主脑复审归档。`,
+    }, '===10 保留原 triageHint 且完整 10 项');
+    assert.equal(result.actionHint, `${targetName} 排在 ${blockerNames.join(', ')} 之后${blockedSuffix}`);
+  }
+  for (const count of [11, 12]) {
+    const { result, blockerNames, blockerIds, targetName } = runSummary(count + 1, 'chain00');
+    const annotated = result.events[0];
+    assert.equal(annotated.blockingTasksTotal, count);
+    assert.deepEqual(annotated.blockingTasks, blockerNames.slice(0, 10));
+    assert.deepEqual(annotated.blockingChains, blockerIds);
+    assert.equal(annotated.blockingChains.length, count, 'blockingChains 全量不截断');
+    assert.equal(
+      annotated.triageHint,
+      `追加排队：前序链尚未交报告（${blockerNames.slice(0, 10).join(', ')} 等 ${count} 个任务）；不要并发执行多条任务链，前序交报告后提醒主脑复审归档。`,
+    );
+    assert.equal(
+      result.actionHint,
+      `${targetName} 排在 ${blockerNames.slice(0, 10).join(', ')} 等 ${count} 个任务之后${blockedSuffix}`,
+    );
+  }
+  {
+    const stale = {
+      ...waaAppendEvent('chain00'), schedulable: false, blockingChains: ['stale'],
+      blockingTasks: ['task-stale-boss@neko.md'], triageHint: 'stale', blockingTasksTotal: 11,
+    };
+    const staleSnapshot = JSON.stringify(stale);
+    const fixtureSmall = waaSchedulingFixture(waaChainIds(3));
+    const small = snapA.taskSchedulingSummary({
+      current: fixtureSmall.current, events: [stale], chainStatuses: fixtureSmall.chainStatuses, mode: 'task',
+    });
+    const smallEvent = small.events[0];
+    assert.equal(Object.prototype.hasOwnProperty.call(smallEvent, 'blockingTasksTotal'), false);
+    assert.deepEqual(smallEvent.blockingTasks, ['task-chain01-boss@neko.md', 'task-chain02-boss@neko.md']);
+    assert.equal(
+      smallEvent.triageHint,
+      '追加排队：前序链尚未交报告（task-chain01-boss@neko.md, task-chain02-boss@neko.md）；不要并发执行多条任务链，前序交报告后提醒主脑复审归档。',
+    );
+    assert.equal(
+      small.actionHint,
+      `task-chain00-boss@neko.md 排在 task-chain01-boss@neko.md, task-chain02-boss@neko.md 之后${blockedSuffix}`,
+    );
+    assert.equal(small.actionHint.includes('等 '), false, '重算到 <10 时 actionHint 无「等 N 个」');
+    assert.equal(JSON.stringify(stale), staleSnapshot, '不修改入参事件');
+    const fixtureTen = waaSchedulingFixture(waaChainIds(11));
+    const ten = snapA.taskSchedulingSummary({
+      current: fixtureTen.current, events: [stale], chainStatuses: fixtureTen.chainStatuses, mode: 'task',
+    });
+    assert.equal(ten.events[0].blockingTasksTotal, 10, '降到 ===10 时总数刷新为 10');
+    assert.equal(ten.events[0].blockingTasks.length, 10);
+    assert.equal(ten.events[0].triageHint.includes('等 10 个任务'), false, '===10 不出现截断文案');
+  }
+  {
+    const fixture = waaSchedulingFixture(waaChainIds(3));
+    const nonAppend = {
+      action: 'task_archived', kind: 'task', chain: 'chain01', name: 'task-chain01-boss@neko.md',
+      schedulable: true, blockingChains: ['a'], blockingTasks: ['b'], triageHint: 'h', blockingTasksTotal: 7,
+      fresh: true, extraKey: 'keep-me',
+    };
+    const result = snapA.taskSchedulingSummary({
+      current: fixture.current, events: [nonAppend], chainStatuses: fixture.chainStatuses, mode: 'task',
+    });
+    assert.deepEqual(result.events[0], {
+      action: 'task_archived', kind: 'task', chain: 'chain01', name: 'task-chain01-boss@neko.md',
+      fresh: true, extraKey: 'keep-me',
+    }, '非 append 事件 5 个注解键全剥且其它键保留');
+    const notWork = {
+      action: 'task_appended', kind: 'task', chain: 'ghost', name: 'task-ghost-boss@neko.md',
+      schedulable: false, blockingChains: ['a'], blockingTasks: ['b'], triageHint: 'h', blockingTasksTotal: 3, fresh: true,
+    };
+    const result2 = snapA.taskSchedulingSummary({
+      current: fixture.current, events: [notWork], chainStatuses: fixture.chainStatuses, mode: 'task',
+    });
+    assert.deepEqual(result2.events[0], {
+      action: 'task_appended', kind: 'task', chain: 'ghost', name: 'task-ghost-boss@neko.md', fresh: true,
+    });
+  }
+  {
+    const makeEvent = (item) => ({
+      notificationId: waaNf('a1'), sequence: 1, agent: 'neko', mode: 'task', total: 1, isRetry: false,
+      events: [item], freshEvents: [item], fresh: [], currentAssignments: [],
+    });
+    const baseItem = {
+      action: 'task_appended', kind: 'task', chain: 'chain00', version: 'R0v0', schedulable: false,
+      blockingTasks: ['task-a-boss@neko.md', 'task-b-boss@neko.md'],
+      name: 'task-chain00-boss@neko.md', taskname: 'chain00', file: '/mbox/task/task-chain00-boss@neko.md',
+    };
+    const withTotal = watchA.formatMailboxEvent(makeEvent({ ...baseItem, blockingTasksTotal: 12 }));
+    const lineWith = withTotal.split('\n').find((line) => line.startsWith('action=task_appended'));
+    assert.equal(
+      lineWith,
+      'action=task_appended chain=chain00 version=R0v0 schedulable=false blocking_tasks=task-a-boss@neko.md,task-b-boss@neko.md blocking_tasks_total=12',
+    );
+    const withoutTotal = watchA.formatMailboxEvent(makeEvent({ ...baseItem }));
+    const lineWithout = withoutTotal.split('\n').find((line) => line.startsWith('action=task_appended'));
+    assert.equal(
+      lineWithout,
+      'action=task_appended chain=chain00 version=R0v0 schedulable=false blocking_tasks=task-a-boss@neko.md,task-b-boss@neko.md',
+    );
+    assert.equal(withoutTotal.includes('blocking_tasks_total='), false, '不带 blockingTasksTotal 文本逐字节同旧');
+  }
+});
+
+function waaChainFixture(t) {
+  const root = waaTemp(t, 'atw-waa-chain-');
+  spawnSync('git', ['init', '-q', root], { encoding: 'utf8', timeout: 20_000, windowsHide: true });
+  const config = waaConfig();
+  const configPath = path.join(root, 'teamwork.config.json');
+  fs.writeFileSync(configPath, JSON.stringify(config), 'utf8');
+  const mailboxRoot = path.join(root, 'agentTeamWork');
+  waaMailboxDirs(mailboxRoot);
+  const run = (args) => spawnSync(process.execPath, [waaChainScript, ...args], {
+    cwd: root, env: waaCliArgsEnv(), encoding: 'utf8', timeout: 30_000, windowsHide: true,
+  });
+  const base = ['--config', configPath, '--mailbox-root', mailboxRoot];
+  return { root, config, configPath, mailboxRoot, run, base };
+}
+
+test('阶段 A chain-status CLI --active/--compact-warnings/参数守卫/--chain 组合', (t) => {
+  const { mailboxRoot, run, base } = waaChainFixture(t);
+  waaWriteFile(mailboxRoot, 'task/.gitkeep', '');
+  waaWriteFile(mailboxRoot, 'task/task-live-boss@neko.md');
+  waaWriteFile(mailboxRoot, 'task/task-cancel-boss@neko.md');
+  waaWriteFile(mailboxRoot, 'task/task-cancel-cancel-boss@neko.md');
+  waaWriteFile(mailboxRoot, 'task/task-review-boss@neko.md');
+  waaWriteFile(mailboxRoot, 'report/report-review-neko@boss.md');
+  waaWriteFile(mailboxRoot, 'task/archive/task-done-boss@neko.md');
+  waaWriteFile(mailboxRoot, 'task/archive/task-gone-boss@neko.md');
+  waaWriteFile(mailboxRoot, 'task/archive/task-gone-cancel-boss@neko.md');
+  waaWriteFile(mailboxRoot, 'report/archive/report-bad-neko@boss.md');
+  waaWriteFile(mailboxRoot, 'task/archive/weird-name.md', 'unparsable');
+
+  const def = run(base);
+  assert.equal(def.status, 0, def.stderr);
+  assert.match(def.stdout, /归档完成 done/);
+  assert.match(def.stdout, /已取消.*gone/);
+  assert.match(def.stdout, /~ CHAIN_ARCHIVE_INCONSISTENT: /);
+  assert.match(def.stdout, /~ CHAIN_ARCHIVE_UNPARSED_FILE: /);
+  assert.match(def.stdout, /待实施.*live/);
+  assert.match(def.stdout, /取消待确认 cancel/);
+
+  const defJsonRes = run([...base, '--json']);
+  assert.equal(defJsonRes.status, 0, defJsonRes.stderr);
+  const defJson = JSON.parse(defJsonRes.stdout);
+  const defScope = defJson.scopes[0];
+  const defBases = defScope.chains.map((chain) => chain.base).sort();
+  assert.deepEqual(defBases, ['bad', 'cancel', 'done', 'gone', 'live', 'review']);
+  const warningCodes = defScope.archiveWarnings.map((warning) => warning.code).sort();
+  assert.deepEqual(warningCodes, ['CHAIN_ARCHIVE_INCONSISTENT', 'CHAIN_ARCHIVE_UNPARSED_FILE']);
+  const warningCount = defScope.archiveWarnings.length;
+  assert.equal(warningCount, 2);
+
+  const activeText = run([...base, '--active']);
+  assert.equal(activeText.status, 0, activeText.stderr);
+  const chainLinesOf = (text) => text.split('\n').filter((line) => !line.startsWith('~ ') && !line.startsWith('! ')).join('\n');
+  const activeChainLines = chainLinesOf(activeText.stdout);
+  assert.match(activeChainLines, /live/);
+  assert.match(activeChainLines, /cancel/);
+  assert.match(activeChainLines, /review/);
+  assert.equal(activeChainLines.includes('done'), false);
+  assert.equal(activeChainLines.includes('gone'), false);
+  assert.equal(activeChainLines.includes('bad'), false);
+  assert.match(activeText.stdout, /~ CHAIN_ARCHIVE_INCONSISTENT: /, '--active 不裁剪 archiveWarnings 明细');
+
+  const activeJsonRes = run([...base, '--active', '--json']);
+  assert.equal(activeJsonRes.status, defJsonRes.status, '--active --json 退出码与默认一致（无异常）');
+  const activeJson = JSON.parse(activeJsonRes.stdout);
+  const activeScope = activeJson.scopes[0];
+  assert.deepEqual(activeScope.chains.map((chain) => chain.base).sort(), ['cancel', 'live', 'review']);
+  for (const chain of activeScope.chains) {
+    assert.equal(Array.isArray(chain.entries) && chain.entries.some((entry) => entry.area === 'active'), true);
+  }
+  assert.deepEqual(activeScope.archiveWarnings, defScope.archiveWarnings, '--active --json archiveWarnings 与默认一致');
+
+  const compact = run([...base, '--compact-warnings']);
+  assert.equal(compact.status, 0, compact.stderr);
+  const compactSummaryLines = compact.stdout.split('\n').filter((line) => line.startsWith('~ CHAIN_ARCHIVE_'));
+  assert.deepEqual(compactSummaryLines, [
+    `~ CHAIN_ARCHIVE_SUMMARY: 共 ${warningCount} 条归档审计提示（去掉 --compact-warnings 查看明细）`,
+  ]);
+  assert.equal(compact.stdout.includes('CHAIN_ARCHIVE_INCONSISTENT'), false);
+  assert.equal(compact.stdout.includes('CHAIN_ARCHIVE_UNPARSED_FILE'), false);
+  assert.match(chainLinesOf(compact.stdout), /done/, '--compact-warnings 不隐藏链行');
+
+  const compactActive = run([...base, '--active', '--compact-warnings']);
+  assert.equal(compactActive.status, 0, compactActive.stderr);
+  const compactActiveLines = compactActive.stdout.split('\n').filter((line) => line.startsWith('~ CHAIN_ARCHIVE_'));
+  assert.deepEqual(compactActiveLines, compactSummaryLines, '计数不随 --active 缩小');
+  assert.equal(chainLinesOf(compactActive.stdout).includes('done'), false);
+
+  const badCompactJson = run([...base, '--compact-warnings', '--json']);
+  assert.notEqual(badCompactJson.status, 0);
+  assert.match(badCompactJson.stderr, /CHAIN_BAD_ARGS/);
+
+  const badActiveValue = run([...base, '--active=true']);
+  assert.notEqual(badActiveValue.status, 0);
+  assert.match(badActiveValue.stderr, /CHAIN_BAD_ARGS/);
+  const badCompactValue = run([...base, '--compact-warnings=1']);
+  assert.notEqual(badCompactValue.status, 0);
+  assert.match(badCompactValue.stderr, /CHAIN_BAD_ARGS/);
+
+  const emptyChainText = run([...base, '--chain=']);
+  assert.equal(emptyChainText.status, def.status, emptyChainText.stderr);
+  assert.equal(emptyChainText.stdout, def.stdout, '--chain= 空串按未提供处理（文本一致）');
+  const emptyChainJson = run([...base, '--chain=', '--json']);
+  assert.equal(emptyChainJson.status, defJsonRes.status);
+  assert.equal(emptyChainJson.stdout, defJsonRes.stdout, '--chain= 空串按未提供处理（JSON 一致）');
+
+  const activePureArchive = run([...base, '--active', '--chain', 'done']);
+  assert.notEqual(activePureArchive.status, 0);
+  assert.match(activePureArchive.stderr, /CHAIN_NOT_FOUND/);
+
+  waaWriteFile(mailboxRoot, 'task/task-block-neko@boss.md');
+  const abnDef = run([...base, '--json']);
+  const abnActive = run([...base, '--active', '--json']);
+  assert.equal(abnDef.status, 1);
+  assert.equal(abnActive.status, abnDef.status, '--active --json 退出码与默认一致（有异常）');
+  assert.deepEqual(
+    JSON.parse(abnActive.stdout).scopes[0].archiveWarnings,
+    JSON.parse(abnDef.stdout).scopes[0].archiveWarnings,
+  );
+});
+
+function waaGcFixture(t) {
+  const root = waaTemp(t, 'atw-waa-gc-');
+  spawnSync('git', ['init', '-q', root], { encoding: 'utf8', timeout: 20_000, windowsHide: true });
+  const config = waaConfig();
+  fs.writeFileSync(path.join(root, 'teamwork.config.json'), JSON.stringify(config), 'utf8');
+  const stateDir = path.join(root, 'state');
+  fs.mkdirSync(stateDir, { recursive: true });
+  const runGc = (args) => spawnSync(process.execPath, [waaWatchScript, 'gc', ...args], {
+    cwd: root, env: waaCliArgsEnv(), encoding: 'utf8', timeout: 30_000, windowsHide: true,
+  });
+  const runWatch = (args) => spawnSync(process.execPath, [waaWatchScript, ...args], {
+    cwd: root, env: waaCliArgsEnv(), encoding: 'utf8', timeout: 30_000, windowsHide: true,
+  });
+  return { root, config, stateDir, runGc, runWatch };
+}
+
+function waaSortRel(list) {
+  return [...list].sort((left, right) => left.localeCompare(right));
+}
+
+test('阶段 A gc A 类白名单安全矩阵：活 pid 保留/死 pid 清理/子目录与非白名单不删/参数守卫', (t) => {
+  const { stateDir, runGc, runWatch } = waaGcFixture(t);
+  const deadPid = waaDeadPid();
+  const deadPid2 = waaDeadPid();
+  const livePid = process.pid;
+  const uuid = '11111111-2222-4333-8444-555555555555';
+  const old60 = 60 * waaMinute;
+  const old10 = 10 * waaMinute;
+  const old1 = 1 * waaMinute;
+
+  // A 类：死 pid 超龄 → 清理
+  const deadTmp = waaAtomicWrite(path.join(stateDir, `task-neko.json.${deadPid}.${uuid}.tmp`), 'x', old10);
+  const handoverDead = waaAtomicWrite(path.join(stateDir, `task-neko.handover.${deadPid}.${uuid}.tmp`), 'h', old10);
+  const pumaTmp = waaAtomicWrite(path.join(stateDir, `task-puma.json.${deadPid}.${uuid}.tmp`), 'p', old10);
+  // 唤醒记录目录中的 A 类
+  const recordTmp = waaAtomicWrite(
+    path.join(stateDir, 'wake', 'records', `nf-00000000000000000002.json.${deadPid}.${uuid}.tmp`), 'r', old10,
+  );
+  // push 锁临时（B 类正则，结尾无 .tmp）
+  const pushTmp = waaAtomicWrite(path.join(stateDir, 'wake', `task-neko.push.lock.tmp.${deadPid}.${uuid}`), 'l', old10);
+  // C 类：无活 presence pid 且 >30 分钟 → 清理；<30 分钟不清理；活 presence pid 不清理
+  const presenceTmpDeadOld = waaAtomicWrite(
+    path.join(stateDir, `task-neko.wait-presence.${deadPid}.json.tmp`), 'c', old60,
+  );
+  const presenceTmpDeadFresh = waaAtomicWrite(
+    path.join(stateDir, `task-neko.wait-presence.${deadPid2}.json.tmp`), 'c', old10,
+  );
+  const presenceTmpLiveOld = waaAtomicWrite(
+    path.join(stateDir, `task-neko.wait-presence.${livePid}.json.tmp`), 'c', old60,
+  );
+  // 正式 presence：死 pid 进 gc A 类，活 pid 保留
+  const formalPresenceDead = waaAtomicWrite(
+    path.join(stateDir, `task-neko.wait-presence.${deadPid}.json`), JSON.stringify({ pid: deadPid }), old1,
+  );
+  const formalPresenceLive = waaAtomicWrite(
+    path.join(stateDir, `task-neko.wait-presence.${livePid}.json`), JSON.stringify({ pid: livePid }), old1,
+  );
+
+  // 不清理项
+  const liveTmp = waaAtomicWrite(path.join(stateDir, `task-neko.json.${livePid}.${uuid}.tmp`), 'x', old60);
+  const fooTmp = waaAtomicWrite(path.join(stateDir, 'foo.tmp'), 'f', old60);
+  const acksTmp = waaAtomicWrite(path.join(stateDir, '.acks', `task-neko.json.${deadPid}.${uuid}.tmp`), 'a', old60);
+  const notifTmp = waaAtomicWrite(path.join(stateDir, '.notifications', `task-neko.json.${deadPid}.${uuid}.tmp`), 'n', old60);
+
+  const expectedFull = waaSortRel([
+    `task-neko.json.${deadPid}.${uuid}.tmp`,
+    `task-neko.handover.${deadPid}.${uuid}.tmp`,
+    `task-puma.json.${deadPid}.${uuid}.tmp`,
+    `task-neko.wait-presence.${deadPid}.json.tmp`,
+    `task-neko.wait-presence.${deadPid}.json`,
+    `wake/task-neko.push.lock.tmp.${deadPid}.${uuid}`,
+    `wake/records/nf-00000000000000000002.json.${deadPid}.${uuid}.tmp`,
+  ]);
+
+  // --mode/--agent 前缀过滤（dry-run 零删）
+  const filtered = runGc(['--state-dir', stateDir, '--mode', 'task', '--agent', 'neko']);
+  assert.equal(filtered.status, 0, filtered.stderr);
+  const filteredOut = JSON.parse(filtered.stdout.trim());
+  assert.deepEqual(filteredOut.candidates, expectedFull.filter((rel) => path.posix.basename(rel).startsWith('task-neko.')));
+
+  // dry-run：零写盘零删
+  const dry = runGc(['--state-dir', stateDir]);
+  assert.equal(dry.status, 0, dry.stderr);
+  const dryOut = JSON.parse(dry.stdout.trim());
+  assert.equal(dryOut.command, 'gc');
+  assert.equal(dryOut.apply, false);
+  assert.equal(dryOut.removed, 0);
+  assert.deepEqual(dryOut.removedFiles, []);
+  assert.equal(dryOut.removedWakeRecords, 0);
+  assert.deepEqual(dryOut.candidates, expectedFull);
+  assert.equal(dryOut.wouldRemove, expectedFull.length);
+  assert.equal(dryOut.skippedCount, 0);
+  assert.deepEqual(dryOut.skippedReasons, {});
+  assert.deepEqual(dryOut.failed, []);
+  assert.equal(dryOut.recordsPresent, 0);
+  assert.equal(
+    dryOut.skippedCount,
+    Object.values(dryOut.skippedReasons).reduce((sum, value) => sum + value, 0),
+  );
+  for (const file of [deadTmp, handoverDead, pumaTmp, recordTmp, pushTmp, presenceTmpDeadOld, formalPresenceDead, liveTmp, fooTmp, acksTmp, notifTmp]) {
+    assert.equal(fs.existsSync(file), true, `dry-run 不删任何文件：${file}`);
+  }
+
+  // --apply
+  const applied = runGc(['--state-dir', stateDir, '--apply']);
+  assert.equal(applied.status, 0, applied.stderr);
+  const applyOut = JSON.parse(applied.stdout.trim());
+  assert.equal(applyOut.apply, true);
+  assert.equal(applyOut.removed, expectedFull.length);
+  assert.equal(applyOut.removed, applyOut.removedFiles.length);
+  assert.deepEqual(applyOut.removedFiles, expectedFull);
+  assert.deepEqual(applyOut.candidates, expectedFull);
+  assert.equal(applyOut.removedWakeRecords, 0);
+  assert.deepEqual(applyOut.failed, []);
+  for (const rel of expectedFull) {
+    assert.equal(fs.existsSync(path.join(stateDir, rel)), false, `--apply 应删除：${rel}`);
+  }
+  for (const file of [liveTmp, fooTmp, acksTmp, notifTmp, presenceTmpDeadFresh, presenceTmpLiveOld, formalPresenceLive]) {
+    assert.equal(fs.existsSync(file), true, `非候选文件必须保留：${file}`);
+  }
+
+  // 参数守卫
+  const applyValue = runGc(['--state-dir', stateDir, '--apply=true']);
+  assert.notEqual(applyValue.status, 0);
+  assert.match(applyValue.stderr, /watch_error=WATCH_BAD_ARGS/);
+  const nonGcApply = runWatch(['status', '--apply']);
+  assert.notEqual(nonGcApply.status, 0);
+  assert.match(nonGcApply.stderr, /watch_error=WATCH_BAD_ARGS/);
+  for (const args of [
+    ['--state-dir', stateDir, '--mode', 'task'],
+    ['--state-dir', stateDir, '--agent', 'neko'],
+    ['--state-dir', stateDir, '--mode', 'task', '--agent', 'Bad Name'],
+    ['--state-dir', stateDir, '--mode', 'other', '--agent', 'neko'],
+    ['--state-dir='],
+    ['--state-dir', '', '--config', path.join(path.dirname(stateDir), 'teamwork.config.json')],
+    ['--state-dir', stateDir, '--config='],
+  ]) {
+    const bad = runGc(args);
+    assert.notEqual(bad.status, 0, `应拒绝：${args.join(' ')}`);
+    assert.match(bad.stderr, /watch_error=WATCH_BAD_ARGS/, `应报 WATCH_BAD_ARGS：${args.join(' ')}`);
+  }
+  for (const file of [liveTmp, fooTmp, acksTmp, notifTmp]) {
+    assert.equal(fs.existsSync(file), true, '参数错误零删除');
+  }
+});
+
+test('阶段 A worker 自动清扫：白名单 .tmp 与死 pid presence 清理、锁隔离副本与子目录不动', (t) => {
+  const root = waaTemp(t, 'atw-waa-sweep-');
+  spawnSync('git', ['init', '-q', root], { encoding: 'utf8', timeout: 20_000, windowsHide: true });
+  const config = {
+    agents: [
+      { id: 'boss', role: 'coordinator', host: os.hostname() },
+      { id: 'neko', role: 'executor' },
+      { id: 'puma', role: 'executor' },
+    ],
+  };
+  fs.writeFileSync(path.join(root, 'teamwork.config.json'), JSON.stringify(config), 'utf8');
+  const mailboxRoot = path.join(root, 'agentTeamWork');
+  waaMailboxDirs(mailboxRoot);
+  const stateDir = path.join(root, 'scripts', '.run', 'mailbox-watch');
+  fs.mkdirSync(stateDir, { recursive: true });
+  const deadPid = waaDeadPid();
+  const livePid = process.pid;
+  const uuid = '22222222-3333-4444-8555-666666666666';
+  const old60 = 60 * waaMinute;
+  const old10 = 10 * waaMinute;
+
+  const deadTmp = waaAtomicWrite(path.join(stateDir, `task-neko.json.${deadPid}.${uuid}.tmp`), 'x', old10);
+  const liveTmp = waaAtomicWrite(path.join(stateDir, `task-neko.json.${livePid}.${uuid}.tmp`), 'x', old60);
+  const cDeadOld = waaAtomicWrite(path.join(stateDir, `task-neko.wait-presence.${deadPid}.json.tmp`), 'c', old60);
+  const pushTmpDead = waaAtomicWrite(path.join(stateDir, 'wake', `task-neko.push.lock.tmp.${deadPid}.${uuid}`), 'p', old10);
+  const formalDeadPresence = waaAtomicWrite(
+    path.join(stateDir, `task-neko.wait-presence.${deadPid}.json`), JSON.stringify({ pid: deadPid }), waaMinute,
+  );
+  const ackTmp = waaAtomicWrite(path.join(stateDir, '.acks', `task-neko.json.${deadPid}.${uuid}.tmp`), 'a', old60);
+  const notifTmp = waaAtomicWrite(path.join(stateDir, '.notifications', `task-neko.json.${deadPid}.${uuid}.tmp`), 'n', old60);
+  const pushLockIsolate = waaAtomicWrite(
+    path.join(stateDir, 'wake', `task-neko.push.lock.stale.${uuid}`), JSON.stringify({ pid: deadPid, token: 'tok' }), old60,
+  );
+  const lockIsolate = waaAtomicWrite(
+    path.join(stateDir, `task-puma.lock.stale.${uuid}.token-a`), JSON.stringify({ pid: deadPid, token: 'token-a' }), old60,
+  );
+  waaWriteFile(mailboxRoot, 'task/task-demo-boss@neko.md', '# demo\n');
+
+  const result = spawnSync(process.execPath, [
+    waaWatchScript, 'run', '--json', '--no-auto-rearm', '--agent', 'neko', '--interval-ms', '100',
+  ], {
+    cwd: root,
+    env: { ...process.env, TEAMWORK_WATCH_NO_REARM: '0', TEAMWORK_CONFIG: '', TEAMWORK_AGENT: '', TEAMWORK_HOST: '' },
+    encoding: 'utf8',
+    timeout: 60_000,
+    windowsHide: true,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(fs.existsSync(deadTmp), false, '自动清扫删除死 pid 超龄 A 类 .tmp');
+  assert.equal(fs.existsSync(cDeadOld), false, '自动清扫删除无活 pid 超 30 分钟 C 类 .json.tmp');
+  assert.equal(fs.existsSync(formalDeadPresence), false, '自动清扫经 pruneStalePresences 清理死 pid presence');
+  assert.equal(fs.existsSync(pushTmpDead), false, '自动清扫删除死 pid 超龄 push 锁临时文件');
+  assert.equal(fs.existsSync(liveTmp), true, '活 pid .tmp 绝不删除');
+  assert.equal(fs.existsSync(ackTmp), true, '.acks/ 子目录内超龄临时文件不被自动清扫');
+  assert.equal(fs.existsSync(notifTmp), true, '.notifications/ 子目录内超龄临时文件不被自动清扫');
+  assert.equal(fs.existsSync(lockIsolate), true, 'worker 锁隔离副本绝不自动删除');
+  assert.equal(fs.existsSync(pushLockIsolate), true, 'push 锁隔离副本绝不自动删除');
+  assert.equal(fs.existsSync(path.join(stateDir, 'task-neko.lock')), false, 'worker 退出后释放根锁');
+});
+

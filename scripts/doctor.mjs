@@ -17,8 +17,9 @@
 //
 // 退出码：0 = ok；1 = warnings；2 = errors（含参数错误/不在 git 仓）。
 // 用法：
-//   node doctor.mjs [--dir <repo>] [--json] [--audit]
+//   node doctor.mjs [--dir <repo>] [--json] [--audit] [--compact]
 // --audit：把默认只作 info 审计备注的归档历史提示升级为 warning（计入 summary.warnings 与退出码 1）。
+// --compact：文本输出折叠纯归档链行与 auditNotes 明细（与 --json 互斥；明细用 --json 或去掉 --compact 查看全量）。
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -372,14 +373,20 @@ function collectChain(mainRoot, configInfo, configPath, addIssue, addAuditNote) 
   // 这是成功采集到的数据，不是源失败。
   const scopes = (Array.isArray(result.json.scopes) ? result.json.scopes : []).map((scope) => ({
     machine: scope.machine ?? null,
-    chains: (Array.isArray(scope.chains) ? scope.chains : []).map((chain) => ({
-      base: chain.base,
-      status: chain.status,
-      version: chain.version ?? null,
-      assignee: chain.assignee ?? null,
-      errors: Array.isArray(chain.errors) ? chain.errors : [],
-      blocking: typeof chain.blocking === 'boolean' ? chain.blocking : chain.status === '异常',
-    })),
+    chains: (Array.isArray(scope.chains) ? scope.chains : []).map((chain) => {
+      const hasActive = Array.isArray(chain.entries)
+        ? chain.entries.some((e) => e && e.area === 'active')
+        : true;
+      return {
+        base: chain.base,
+        status: chain.status,
+        version: chain.version ?? null,
+        assignee: chain.assignee ?? null,
+        errors: Array.isArray(chain.errors) ? chain.errors : [],
+        blocking: typeof chain.blocking === 'boolean' ? chain.blocking : chain.status === '异常',
+        hasActive,
+      };
+    }),
     problems: Array.isArray(scope.problems) ? scope.problems : [],
     warnings: Array.isArray(scope.warnings) ? scope.warnings : [],
     archiveWarnings: Array.isArray(scope.archiveWarnings) ? scope.archiveWarnings : [],
@@ -624,6 +631,34 @@ function inspectWakeLockArtifacts(stateDir, addIssue) {
   }
 }
 
+function inspectWorkerLockIsolates(stateDir, addIssue) {
+  let entries = [];
+  try {
+    entries = fs.readdirSync(stateDir, { withFileTypes: true });
+  } catch { return; }
+  const now = Date.now();
+  const pattern = /^(?:task|report)-[a-z0-9][a-z0-9-]*\.lock\.(?:stale|release)\./;
+  const orphans = [];
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    if (!entry || typeof entry.isFile !== 'function' || !entry.isFile()) continue;
+    const name = typeof entry.name === 'string' ? entry.name : '';
+    if (!pattern.test(name)) continue;
+    const file = path.join(stateDir, name);
+    try {
+      const stat = fs.statSync(file);
+      if (stat.isFile() && now - stat.mtimeMs > 30_000) orphans.push(maskHome(file));
+    } catch { /* 单文件瞬态/权限错误不影响其它采集 */ }
+  }
+  if (orphans.length === 0) return;
+  const shown = orphans.slice(0, 5).join(', ');
+  const more = orphans.length > 5 ? ` 等 ${orphans.length} 个` : '';
+  addIssue('warning', 'WATCH_LOCK_ISOLATE_ORPHAN',
+    `stateDir 下存在 ${orphans.length} 个超龄 worker 锁隔离残留：${shown}${more}；`
+    + '超龄 worker 锁隔离残留会导致后续 acquireWatchLock fail-closed（WATCH_LOCK_STATE_FAILED）阻断布防；'
+    + '请先运行 mailbox-watch.mjs gc（dry-run）查看候选与 skippedReasons，确认持有者已退出且无根锁后用 mailbox-watch.mjs gc --apply 清理或人工核处（30 秒内瞬态已过滤）',
+    'watchers');
+}
+
 function inspectPushLock(stateDir, mode, agent, addIssue) {
   const lockPath = wakePushLockPathFor(stateDir, mode, agent);
   let stat;
@@ -795,6 +830,7 @@ function collectWatchers(mainRoot, configInfo, configPath, machine, addIssue) {
     };
   };
   inspectWakeLockArtifacts(stateDir, addIssue);
+  inspectWorkerLockIsolates(stateDir, addIssue);
 
   const addIdentity = (mode, agent, role, agentRecord) => {
     const source = `watcher:${mode}:${agent}`;
@@ -1106,7 +1142,8 @@ function collectReport(mainRoot, targetDir, options = {}) {
   };
 }
 
-function formatReport(report) {
+function formatReport(report, options = {}) {
+  const compact = options.compact === true;
   const lines = [];
   const allIssues = report.issues ?? [];
   const actionIssues = report.actionIssues ?? allIssues.filter((item) => item.severity !== 'info');
@@ -1145,11 +1182,17 @@ function formatReport(report) {
       (sum, scope) => sum + scope.archiveWarnings.length, 0);
     const hasFindings = abnormalChains > 0 || problemCount > 0 || warningCount > 0;
     lines.push(`chain: ${hasFindings ? 'collected' : 'ok'}（scopes=${report.chain.scopes.length}, chains=${chainCount}, 异常链=${abnormalChains}, problems=${problemCount}, warnings=${warningCount}, archiveWarnings=${archiveWarningCount}, exit=${report.chain.exit}）`);
+    let printedChains = 0;
     for (const scope of report.chain.scopes) {
       const label = scope.machine ? `[${scope.machine}] ` : '';
       for (const chain of scope.chains) {
+        if (compact && chain.hasActive !== true) continue;
         lines.push(`  ${label}${chain.base}: ${chain.status}${chain.assignee ? ` → ${chain.assignee}` : ''}`);
+        printedChains += 1;
       }
+    }
+    if (compact && printedChains === 0 && chainCount > 0) {
+      lines.push('  （纯归档链已折叠；全量列表用 --json 或去掉 --compact）');
     }
   } else {
     lines.push(`chain: ${report.chain?.state ?? 'unknown'}${report.chain?.error ? `（${report.chain.error.code}: ${report.chain.error.detail}）` : ''}`);
@@ -1209,24 +1252,30 @@ function formatReport(report) {
     }
   }
   if (auditNotes.length > 0) {
-    lines.push(`auditNotes（仅审计，不计入默认退出码）：${auditNotes.length} 条`);
-    for (const item of auditNotes.slice(0, 20)) {
-      lines.push(`  info ${item.code}: ${item.detail} [${item.source}]`);
+    if (compact) {
+      lines.push(`auditNotes: ${auditNotes.length} 条（仅审计，不计入默认退出码；明细请去掉 --compact 或用 --json 查看全量）`);
+    } else {
+      lines.push(`auditNotes（仅审计，不计入默认退出码）：${auditNotes.length} 条`);
+      for (const item of auditNotes.slice(0, 20)) {
+        lines.push(`  info ${item.code}: ${item.detail} [${item.source}]`);
+      }
+      if (auditNotes.length > 20) lines.push(`  … 其余 ${auditNotes.length - 20} 条见 --json 的 auditNotes`);
     }
-    if (auditNotes.length > 20) lines.push(`  … 其余 ${auditNotes.length - 20} 条见 --json 的 auditNotes`);
   }
   lines.push(`summary: ${report.summary.status}（errors=${report.summary.errors}, warnings=${report.summary.warnings}, auditNotes=${report.summary.auditNotesCount ?? auditNotes.length}, exit=${report.summary.exitCode}）`);
   return lines.join('\n');
 }
 
 function parseArgs(argv) {
-  const options = { dir: null, json: false, audit: false };
+  const options = { dir: null, json: false, audit: false, compact: false };
   for (let index = 0; index < argv.length; index += 1) {
     const item = argv[index];
     if (item === '--json') {
       options.json = true;
     } else if (item === '--audit') {
       options.audit = true;
+    } else if (item === '--compact') {
+      options.compact = true;
     } else if (item === '--dir') {
       const value = argv[index + 1];
       if (!value || value.startsWith('--')) fail('DOCTOR_BAD_ARGS', '--dir 需要 <repo> 路径');
@@ -1237,8 +1286,11 @@ function parseArgs(argv) {
       if (!value) fail('DOCTOR_BAD_ARGS', '--dir 需要 <repo> 路径');
       options.dir = path.resolve(value);
     } else {
-      fail('DOCTOR_BAD_ARGS', `未知参数：${item}（可用：--dir <repo> --json --audit）`);
+      fail('DOCTOR_BAD_ARGS', `未知参数：${item}（可用：--dir <repo> --json --audit --compact）`);
     }
+  }
+  if (options.compact && options.json) {
+    fail('DOCTOR_BAD_ARGS', '--compact 仅支持文本输出（--json 输出结构化全量摘要）');
   }
   return options;
 }
@@ -1250,7 +1302,7 @@ function main() {
   const report = located.ok
     ? collectReport(located.root, targetDir, { audit: options.audit })
     : notInRepoReport(targetDir, located.detail);
-  process.stdout.write(`${options.json ? JSON.stringify(report, null, 2) : formatReport(report)}\n`);
+  process.stdout.write(`${options.json ? JSON.stringify(report, null, 2) : formatReport(report, { compact: options.compact })}\n`);
   return report.summary.exitCode;
 }
 

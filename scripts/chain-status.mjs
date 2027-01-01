@@ -27,6 +27,8 @@
 //   node chain-status.mjs [--config <path>] [--mailbox-root <dir>] [--json]
 //   node chain-status.mjs --machine <机器域id>   只看一个机器域
 //   node chain-status.mjs --chain <基名>         只看一条链
+//   node chain-status.mjs --active               只看含活跃条目的链
+//   node chain-status.mjs --compact-warnings     归档审计提示折叠为一行（仅文本输出）
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -61,14 +63,47 @@ function listFiles(dir, active = false) {
     .map((entry) => entry.name);
 }
 
-/** 扫描一个机器域信箱（活跃区 + 归档区），返回按链分组的分层结构。 */
-export function collectChains(mailboxRoot, config, machine = null) {
+/** 纯函数：筛出「有归档条目且无任何活跃条目」的终态链基名（升序）。 */
+export function computeTerminalBases(chains) {
+  const out = [];
+  for (const chain of chains) {
+    if (chain && typeof chain.base === 'string'
+        && Array.isArray(chain.entries) && chain.entries.length > 0
+        && !chain.entries.some((entry) => entry.area === 'active')) {
+      out.push(chain.base);
+    }
+  }
+  return out.sort();
+}
+
+/**
+ * 扫描一个机器域信箱（活跃区 + 归档区），返回按链分组的分层结构。
+ * options（仅内部热路径使用）：listed 部分目录文件名覆盖、deriveOnly 'active-entries'、
+ * includeTerminalBases === true 时附带 terminalBases。
+ */
+export function collectChains(mailboxRoot, config, machine = null, options = {}) {
+  options = options ?? {};
+  if (options.deriveOnly !== null && options.deriveOnly !== undefined
+      && options.deriveOnly !== 'active-entries') {
+    throw new TypeError(`collectChains options.deriveOnly 非法值：${String(options.deriveOnly)}`);
+  }
   const coordinator = coordinatorOf(config, machine).id;
   const problems = [];
   const archiveWarnings = [];
   const chains = new Map();
   const notices = [];
   const tasks = [];
+  const deriveOnly = options.deriveOnly === 'active-entries' ? 'active-entries' : null;
+  const listed = options.listed && typeof options.listed === 'object' ? options.listed : null;
+  const listDir = (key, directory, active) => {
+    const provided = listed ? listed[key] : undefined;
+    if (Array.isArray(provided)) {
+      return provided.filter((name) => typeof name === 'string'
+        && name !== '.gitkeep'
+        && (active || name.endsWith('.md')));
+    }
+    return listFiles(directory, active);
+  };
   if (!fs.existsSync(mailboxRoot)) {
     return {
       machine: machine?.id ?? null,
@@ -78,6 +113,7 @@ export function collectChains(mailboxRoot, config, machine = null) {
       problems: [{ code: 'CHAIN_MAILBOX_MISSING', detail: `信箱域目录不存在：${mailboxRoot}（未初始化或目录被移动）` }],
       warnings: [],
       archiveWarnings: [],
+      ...(options.includeTerminalBases === true ? { terminalBases: [] } : {}),
     };
   }
 
@@ -118,8 +154,8 @@ export function collectChains(mailboxRoot, config, machine = null) {
   };
 
   for (const kind of ['task', 'report']) {
-    for (const name of listFiles(path.join(mailboxRoot, kind), true)) ingest(kind, 'active', name);
-    for (const name of listFiles(path.join(mailboxRoot, kind, 'archive'))) ingest(kind, 'archived', name);
+    for (const name of listDir(`${kind}Active`, path.join(mailboxRoot, kind), true)) ingest(kind, 'active', name);
+    for (const name of listDir(`${kind}Archived`, path.join(mailboxRoot, kind, 'archive'))) ingest(kind, 'archived', name);
   }
   const noticeValidation = validateNoticeSet(notices, tasks, config, machine);
   for (const problem of noticeValidation.problems) {
@@ -132,8 +168,13 @@ export function collectChains(mailboxRoot, config, machine = null) {
     }
   }
 
+  const terminalBases = options.includeTerminalBases === true
+    ? computeTerminalBases(chains.values())
+    : null;
   const results = [];
   for (const chain of chains.values()) {
+    if (deriveOnly === 'active-entries'
+        && !chain.entries.some((entry) => entry.area === 'active')) continue;
     const derived = deriveChain(chain, coordinator);
     results.push({ ...derived, entries: chain.entries });
     if (derived.archiveNotes?.length > 0) {
@@ -154,6 +195,7 @@ export function collectChains(mailboxRoot, config, machine = null) {
     problems,
     warnings: [],
     archiveWarnings,
+    ...(terminalBases !== null ? { terminalBases } : {}),
   };
 }
 
@@ -286,7 +328,7 @@ function deriveChain(chain, coordinator) {
   return withNotes({ ...result, status: '异常', errors: ['活跃区只有非当前版本残留文件'] });
 }
 
-function formatScope(result, showMachine) {
+function formatScope(result, showMachine, options = {}) {
   const lines = [];
   if (showMachine) lines.push(`[${result.machine ?? '本机'}]`);
   for (const chain of result.chains) {
@@ -301,8 +343,13 @@ function formatScope(result, showMachine) {
   for (const warning of result.warnings ?? []) {
     lines.push(`~ ${warning.code}: ${warning.detail}`);
   }
-  for (const warning of result.archiveWarnings ?? []) {
-    lines.push(`~ ${warning.code}: ${warning.detail}`);
+  const archiveWarnings = result.archiveWarnings ?? [];
+  if (options.compactWarnings === true && archiveWarnings.length > 0) {
+    lines.push(`~ CHAIN_ARCHIVE_SUMMARY: 共 ${archiveWarnings.length} 条归档审计提示（去掉 --compact-warnings 查看明细）`);
+  } else {
+    for (const warning of archiveWarnings) {
+      lines.push(`~ ${warning.code}: ${warning.detail}`);
+    }
   }
   if (result.chains.length === 0) lines.push('（信箱为空）');
   return lines.join('\n');
@@ -321,7 +368,9 @@ function arg(args, name, fallback = null) {
   return value;
 }
 
-const KNOWN_FLAGS = new Set(['--config', '--mailbox-root', '--machine', '--chain', '--json']);
+const KNOWN_FLAGS = new Set([
+  '--config', '--mailbox-root', '--machine', '--chain', '--json', '--active', '--compact-warnings',
+]);
 
 /** 未知参数 fail-closed：拼错的过滤参数曾静默退化为全量视图（R8 P1）。 */
 function assertKnownFlags(args) {
@@ -337,6 +386,14 @@ function assertKnownFlags(args) {
 async function main() {
   const args = process.argv.slice(2);
   assertKnownFlags(args);
+  if (args.some((item) => item.startsWith('--active=') || item.startsWith('--compact-warnings='))) {
+    fail('CHAIN_BAD_ARGS', '--active 与 --compact-warnings 不接受赋值参数');
+  }
+  const compactWarnings = args.includes('--compact-warnings');
+  if (compactWarnings && args.includes('--json')) {
+    fail('CHAIN_BAD_ARGS', '--compact-warnings 仅支持文本输出（--json 始终保留全量 archiveWarnings）');
+  }
+  const onlyActive = args.includes('--active');
   const explicitPath = arg(args, 'config');
   // 先定位主工作树，再以主仓为锚加载配置（仓外运行也能读到 teamwork.config.json）。
   let mainRoot = null;
@@ -372,22 +429,32 @@ async function main() {
     }
     return { machine: machine.id, ...result };
   });
-  const only = arg(args, 'chain');
-  if (only) {
-    let found = false;
+  const only = arg(args, 'chain') || null;
+  if (only !== null) {
     for (const scope of scopes) {
       scope.chains = scope.chains.filter((chain) => chain.base === only);
       scope.blockingCount = scope.chains.filter((chain) => chain.blocking).length;
       scope.hasBlockingAbnormal = scope.blockingCount > 0;
       scope.archiveWarnings = (scope.archiveWarnings ?? []).filter((warning) => warning.base === only);
-      if (scope.chains.length > 0) found = true;
     }
-    if (!found) fail('CHAIN_NOT_FOUND', `没有链：${only}`);
+  }
+  if (onlyActive) {
+    for (const scope of scopes) {
+      scope.chains = scope.chains.filter((chain) => Array.isArray(chain.entries)
+        && chain.entries.some((entry) => entry.area === 'active'));
+      scope.blockingCount = scope.chains.filter((chain) => chain.blocking).length;
+      scope.hasBlockingAbnormal = scope.blockingCount > 0;
+    }
+  }
+  if (only !== null && !scopes.some((scope) => scope.chains.length > 0)) {
+    fail('CHAIN_NOT_FOUND', `没有链：${only}`);
   }
   if (args.includes('--json')) {
     console.log(JSON.stringify({ scopes }, null, 2));
   } else {
-    console.log(scopes.map((scope) => formatScope(scope, onlyMachine === null && scopes.length > 1)).join('\n\n'));
+    console.log(scopes
+      .map((scope) => formatScope(scope, onlyMachine === null && scopes.length > 1, { compactWarnings }))
+      .join('\n\n'));
   }
   const hasError = scopes.some((scope) =>
     scope.chains.some((chain) => chain.blocking) || scope.problems.length > 0);

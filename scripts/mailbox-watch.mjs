@@ -59,7 +59,7 @@ import {
   resolveWakeKind,
   treeAgentMap,
 } from './lib/teamwork-config.mjs';
-import { createDefaultRunner, executeManualWake, runWakeHook } from './lib/wake.mjs';
+import { cleanupRecordsBestEffort, createDefaultRunner, executeManualWake, runWakeHook } from './lib/wake.mjs';
 import { fetchAndSyncAsync, formatSyncResult } from './lib/transport.mjs';
 import { collectChains } from './chain-status.mjs';
 import { compareTaskVersions } from './lib/task-protocol.mjs';
@@ -75,6 +75,7 @@ import {
   readAcknowledgement,
   readDeliveryState,
   readNotificationAfter,
+  readPendingStateSync,
   reconcileNotifications,
   removeNotificationsOf,
   sameMailboxScope,
@@ -287,6 +288,7 @@ export function formatMailboxEvent(event) {
       item.disposition ? `disposition=${item.disposition}` : null,
       typeof item.schedulable === 'boolean' ? `schedulable=${item.schedulable}` : null,
       item.blockingTasks?.length ? `blocking_tasks=${item.blockingTasks.join(',')}` : null,
+      Number.isInteger(item.blockingTasksTotal) ? `blocking_tasks_total=${item.blockingTasksTotal}` : null,
       item.changeReason ? `change=${item.changeReason}` : null,
       item.impact ? `impact=${item.impact}` : null,
       item.cancelReason ? `reason=${item.cancelReason}` : null,
@@ -1539,13 +1541,19 @@ async function awaitSuccessor(stateDir, mode, agent, statePath, caller) {
 const KNOWN_FLAGS = new Set([
   '--config', '--mode', '--agent', '--mailbox-root', '--state-dir', '--interval-ms',
   '--ack-retry-ms', '--notification', '--after-sequence', '--json', '--auto-rearm', '--no-auto-rearm',
-  '--work-root', '--takeover-wait', '--allow-concurrent-wait', '--force',
+  '--work-root', '--takeover-wait', '--allow-concurrent-wait', '--force', '--apply',
 ]);
 
 /** 未知参数 fail-closed：拼错的身份参数曾静默回落主树身份（与红线相悖，R8 P1）。 */
 function assertKnownFlags(args, command = null) {
   if (command !== 'wake' && args.some((item) => item === '--force' || item.startsWith('--force='))) {
     fail('WATCH_BAD_ARGS', '--force 仅 wake 子命令支持');
+  }
+  if (command !== 'gc' && args.some((item) => item === '--apply' || item.startsWith('--apply='))) {
+    fail('WATCH_BAD_ARGS', '--apply 仅 gc 子命令支持');
+  }
+  if (args.some((item) => item.startsWith('--apply='))) {
+    fail('WATCH_BAD_ARGS', '--apply 不接受赋值参数');
   }
   if (args.includes('--takeover-wait') && args.includes('--allow-concurrent-wait')) {
     fail('WATCH_BAD_ARGS', '--takeover-wait 与 --allow-concurrent-wait 互斥');
@@ -1613,15 +1621,436 @@ async function resolveContext(args) {
   };
 }
 
+// ============================================================================
+// 运行态安全 GC（§3.4）：自动 best-effort 清扫（worker 持锁后）与显式 `gc` 子命令
+// ----------------------------------------------------------------------------
+// 红线（R4）：任何自动任务绝不删除根锁 `.lock`/`.push.lock` 及其 `.stale.*`/`.release.*`
+// 隔离副本；自动删除白名单仅限精确 `.tmp`（A/B/C 三类正则 + 死 pid/超龄规则）与死 pid
+// presence。锁隔离副本只能由显式 `gc --apply` 在 §3.4.2 全条件下删除。
+// 保守不覆盖 `.acks/`、`.notifications/` 子目录与信箱 task/archive/.mailbox-task-*.tmp。
+// ============================================================================
+const TMP_SWEEP_AB_AGE_MS = 300_000;
+const TMP_SWEEP_C_AGE_MS = 1_800_000;
+const GC_LOCK_ISOLATE_MAX_BYTES = 65536;
+const GC_LOCK_ISOLATE_AGE_MS = 600_000;
+// A 类：`${file}.${pid}.${uuid}.tmp`（含 handover 无 `.json` 名）；B 类：push 短锁临时文件
+// `${lockPath}.tmp.${pid}.${uuid}`（结尾非 `.tmp`）；C 类：`${file}.json.tmp`（如 presence `.tmp`）。
+const TMP_SWEEP_A_RE = /^[^/\\]+\.(\d+)\.[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\.tmp$/;
+const TMP_SWEEP_B_RE = /^[^/\\]+\.tmp\.(\d+)\.[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const TMP_SWEEP_C_RE = /^[^/\\]+\.json\.tmp$/;
+const TMP_SWEEP_C_PID_RE = /\.wait-presence\.(\d+)\.json\.tmp$/;
+// gc A 类补充：stateDir 根正式 presence 文件（仅 dead pid 显式候选；legacy 无 pid 文件不在规则内）。
+const GC_PRESENCE_RE = /^((?:task|report)-[a-z0-9][a-z0-9-]*)\.wait-presence\.(\d+)\.json$/;
+// gc B 类：worker 锁隔离副本（stateDir 根）与 push 锁隔离副本（stateDir/wake/）。
+const GC_WORKER_ISOLATE_RE = /^((?:task|report)-[a-z0-9][a-z0-9-]*)\.lock\.(?:stale\.[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\.[^/\\]+|release\.[^/\\]+)$/;
+const GC_PUSH_ISOLATE_RE = /^((?:task|report)-[a-z0-9][a-z0-9-]*)\.push\.lock\.(?:stale\.[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|release\.[^/\\]+)$/;
+// 严格 delivery state 文件名（AGENT_ID_RE 口径）：天然排除 wait-lease / wait-presence / handover。
+const GC_STATE_NAME_RE = /^(?:task|report)-[a-z0-9][a-z0-9-]*\.json$/;
+
+function tmpSweepDirsFor(stateDir) {
+  return [stateDir, path.join(stateDir, 'wake'), path.join(stateDir, 'wake', 'records')];
+}
+
+function tmpPidDead(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    return pidAlive(pid) === false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 收集白名单 `.tmp` 清扫目标（自动清扫与 `gc` A 类共用同一套规则，避免漂移）。
+ * 只扫给定目录的直接普通文件（withFileTypes + isFile()，不跟随符号链接/目录）。
+ * `extraNameFilter(dir, name)` 返回 false 时忽略该项（gc 的 `--mode/--agent` 前缀过滤）。
+ */
+function collectSafeTmpSweepTargets(dirs, { now, extraNameFilter = null } = {}) {
+  const targets = [];
+  for (const dir of Array.isArray(dirs) ? dirs : []) {
+    let entries;
+    try {
+      entries = fsSync.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry || !entry.isFile()) continue;
+      const name = entry.name;
+      if (typeof extraNameFilter === 'function' && !extraNameFilter(dir, name)) continue;
+      const matchA = TMP_SWEEP_A_RE.exec(name);
+      const matchB = matchA ? null : TMP_SWEEP_B_RE.exec(name);
+      const matchC = matchA || matchB ? null : TMP_SWEEP_C_RE.exec(name);
+      let kind;
+      let pid = null;
+      if (matchA) {
+        kind = 'A';
+        pid = Number(matchA[1]);
+      } else if (matchB) {
+        kind = 'B';
+        pid = Number(matchB[1]);
+      } else if (matchC) {
+        kind = 'C';
+        const pidMatch = TMP_SWEEP_C_PID_RE.exec(name);
+        pid = pidMatch ? Number(pidMatch[1]) : null;
+      } else {
+        continue;
+      }
+      const file = path.join(dir, name);
+      let stat;
+      try {
+        stat = fsSync.statSync(file);
+      } catch {
+        continue;
+      }
+      if (!stat.isFile() || !Number.isFinite(stat.mtimeMs) || stat.mtimeMs > now) continue;
+      const ageMs = now - stat.mtimeMs;
+      if (kind === 'A' || kind === 'B') {
+        if (!Number.isSafeInteger(pid) || pid <= 0) continue;
+        let alive;
+        try {
+          alive = pidAlive(pid);
+        } catch {
+          alive = true;
+        }
+        if (alive !== false) continue;
+        if (ageMs <= TMP_SWEEP_AB_AGE_MS) continue;
+      } else {
+        if (ageMs <= TMP_SWEEP_C_AGE_MS) continue;
+        if (Number.isSafeInteger(pid) && pid > 0) {
+          let alive;
+          try {
+            alive = pidAlive(pid);
+          } catch {
+            alive = true;
+          }
+          if (alive === true) continue;
+        }
+      }
+      targets.push({ file, name, kind, pid, mtimeMs: stat.mtimeMs });
+    }
+  }
+  return targets;
+}
+
+/** 删除前重新 stat 复核 `isFile()` 与 `mtimeMs` 未变（年龄随 mtime 不变仍达标），再 unlink。 */
+function unlinkTmpSweepTargetSync(target) {
+  try {
+    const stat = fsSync.statSync(target.file);
+    if (!stat.isFile() || stat.mtimeMs !== target.mtimeMs) return false;
+    fsSync.unlinkSync(target.file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 自动 best-effort `.tmp` 清扫（仅白名单 `.tmp`，绝不触碰锁隔离副本）。 */
+function sweepStaleTmpFilesSync(stateDir, now = Date.now()) {
+  const targets = collectSafeTmpSweepTargets(tmpSweepDirsFor(stateDir), { now });
+  let removed = 0;
+  for (const target of targets) {
+    if (unlinkTmpSweepTargetSync(target)) removed += 1;
+  }
+  return removed;
+}
+
+function gcRelPath(stateDir, file) {
+  return toPosix(path.relative(stateDir, file));
+}
+
+function runGcCommand(args) {
+  const apply = args.includes('--apply');
+  const modeRaw = arg(args, 'mode', null);
+  const agentRaw = arg(args, 'agent', null);
+  if ((modeRaw === null) !== (agentRaw === null)) {
+    fail('WATCH_BAD_ARGS', '--mode 与 --agent 必须同时给出或同时省略');
+  }
+  let prefix = null;
+  if (modeRaw !== null && agentRaw !== null) {
+    const modeValue = String(modeRaw);
+    const agentValue = String(agentRaw);
+    if (modeValue !== 'task' && modeValue !== 'report') {
+      fail('WATCH_BAD_ARGS', '--mode 必须是 task 或 report');
+    }
+    if (!/^[a-z0-9][a-z0-9-]*$/.test(agentValue)) {
+      fail('WATCH_BAD_ARGS', '--agent 需符合 ^[a-z0-9][a-z0-9-]*$');
+    }
+    prefix = `${modeValue}-${agentValue}`;
+  }
+  const configRaw = arg(args, 'config', null);
+  const stateDirRaw = arg(args, 'state-dir', null);
+  // arg 对 `--state-dir=` / `--config=` 返回空串而不走 fallback；gc 有删除能力，
+  // 必须显式拒绝空串（否则 path.resolve('') 会落到 process.cwd()）。
+  if (configRaw !== null && String(configRaw).trim() === '') {
+    fail('WATCH_BAD_ARGS', '--config 需要非空文件路径');
+  }
+  if (stateDirRaw !== null && String(stateDirRaw).trim() === '') {
+    fail('WATCH_BAD_ARGS', '--state-dir 需要非空目录路径');
+  }
+  const { mainRoot } = locateMainRoot(process.cwd());
+  const config = loadTeamworkConfig({ mainRoot, explicitPath: configRaw });
+  const stateDir = path.resolve(stateDirRaw ?? path.join(mainRoot, config.stateDir, 'mailbox-watch'));
+  const now = Date.now();
+  const inPrefix = (name) => prefix === null || name.startsWith(`${prefix}.`);
+
+  const skippedReasons = {};
+  const skip = (reason) => { skippedReasons[reason] = (skippedReasons[reason] ?? 0) + 1; };
+  const candidateEntries = [];
+  const seenFiles = new Set();
+  const addCandidate = (entry) => {
+    if (seenFiles.has(entry.file)) return;
+    seenFiles.add(entry.file);
+    candidateEntries.push(entry);
+  };
+
+  const rootEntries = (() => {
+    try {
+      return fsSync.readdirSync(stateDir, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+  })();
+  const wakeEntries = (() => {
+    try {
+      return fsSync.readdirSync(path.join(stateDir, 'wake'), { withFileTypes: true });
+    } catch {
+      return [];
+    }
+  })();
+
+  // A 类（普通孤儿）：共享 `.tmp` 白名单（A/B/C 三类正则 + 死 pid/超龄门槛）。
+  for (const target of collectSafeTmpSweepTargets(tmpSweepDirsFor(stateDir), {
+    now,
+    extraNameFilter: (_dir, name) => inPrefix(name),
+  })) {
+    addCandidate({
+      file: target.file,
+      rel: gcRelPath(stateDir, target.file),
+      type: 'tmp',
+      mtimeMs: target.mtimeMs,
+    });
+  }
+  // A 类补充：stateDir 根正式 presence 文件（文件名 pid 已死即候选，无年龄门槛）。
+  for (const entry of rootEntries) {
+    if (!entry || !entry.isFile()) continue;
+    if (!inPrefix(entry.name)) continue;
+    const match = GC_PRESENCE_RE.exec(entry.name);
+    if (!match) continue;
+    const pid = Number(match[2]);
+    if (!Number.isSafeInteger(pid) || pid <= 0) continue;
+    if (!tmpPidDead(pid)) continue;
+    const file = path.join(stateDir, entry.name);
+    let stat;
+    try {
+      stat = fsSync.statSync(file);
+    } catch {
+      continue;
+    }
+    if (!stat.isFile()) continue;
+    addCandidate({ file, rel: gcRelPath(stateDir, file), type: 'presence', mtimeMs: stat.mtimeMs });
+  }
+
+  // B 类（锁隔离副本）：只有命中严格正则的项进入评估；`.reclaim.`/`.mutex`/怪名直接忽略不统计。
+  const evaluateLockIsolate = (file, name, rootLockPath, match) => {
+    if (prefix !== null && match[1] !== prefix) return;
+    let stat;
+    try {
+      stat = fsSync.statSync(file);
+    } catch {
+      return;
+    }
+    if (!stat.isFile() || !Number.isFinite(stat.mtimeMs)) return;
+    // B2：size 上限 + 合法 plain object 记录（token 非空字符串、pid 正整数）。
+    if (stat.size > GC_LOCK_ISOLATE_MAX_BYTES) {
+      skip('invalid_record');
+      return;
+    }
+    let raw;
+    try {
+      raw = fsSync.readFileSync(file, 'utf8');
+    } catch {
+      return;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      skip('invalid_record');
+      return;
+    }
+    const validRecord = parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+      && typeof parsed.token === 'string' && parsed.token !== ''
+      && Number.isSafeInteger(parsed.pid) && parsed.pid > 0;
+    if (!validRecord) {
+      skip('invalid_record');
+      return;
+    }
+    // B3：记录 pid 必已死（存活或探测异常一律跳过）。
+    let alive;
+    try {
+      alive = pidAlive(parsed.pid);
+    } catch {
+      alive = true;
+    }
+    if (alive !== false) {
+      skip('pid_alive_or_unknown');
+      return;
+    }
+    // B4：超龄（>= 10 分钟）。
+    if (!(stat.mtimeMs <= now && now - stat.mtimeMs >= GC_LOCK_ISOLATE_AGE_MS)) {
+      skip('too_recent');
+      return;
+    }
+    // B5：对应根锁必须不存在（根锁在场则隔离副本可能仍在归位窗口）。
+    let rootExists;
+    try {
+      rootExists = fsSync.existsSync(rootLockPath);
+    } catch {
+      rootExists = true;
+    }
+    if (rootExists) {
+      skip('root_lock_present');
+      return;
+    }
+    addCandidate({
+      file, rel: gcRelPath(stateDir, file), type: 'lock', mtimeMs: stat.mtimeMs, text: raw,
+    });
+  };
+  for (const entry of rootEntries) {
+    if (!entry || !entry.isFile()) continue;
+    const match = GC_WORKER_ISOLATE_RE.exec(entry.name);
+    if (!match) continue;
+    evaluateLockIsolate(
+      path.join(stateDir, entry.name), entry.name, path.join(stateDir, `${match[1]}.lock`), match,
+    );
+  }
+  for (const entry of wakeEntries) {
+    if (!entry || !entry.isFile()) continue;
+    const match = GC_PUSH_ISOLATE_RE.exec(entry.name);
+    if (!match) continue;
+    evaluateLockIsolate(
+      path.join(stateDir, 'wake', entry.name), entry.name,
+      path.join(stateDir, 'wake', `${match[1]}.push.lock`), match,
+    );
+  }
+
+  candidateEntries.sort((left, right) => left.rel.localeCompare(right.rel));
+  const candidates = candidateEntries.map((item) => item.rel);
+  const wouldRemove = candidates.length;
+
+  // C 类记录数：执行前计数（dry-run 与 --apply 均如实报告清理前数量）。
+  let recordsPresent = 0;
+  try {
+    const names = fsSync.readdirSync(path.join(stateDir, 'wake', 'records'), { withFileTypes: true });
+    for (const entry of names) {
+      if (entry && entry.isFile() && entry.name.endsWith('.json')) recordsPresent += 1;
+    }
+  } catch {
+    recordsPresent = 0;
+  }
+
+  const removedFiles = [];
+  const failed = [];
+  let removedWakeRecords = 0;
+
+  if (apply) {
+    for (const item of candidateEntries) {
+      if (item.type === 'lock') {
+        // B6：删前重读文本与 mtimeMs 与初读完全一致才删，否则记 changed 跳过。
+        let stat;
+        try {
+          stat = fsSync.statSync(item.file);
+        } catch {
+          continue;
+        }
+        if (!stat.isFile()) continue;
+        let raw;
+        try {
+          raw = fsSync.readFileSync(item.file, 'utf8');
+        } catch {
+          continue;
+        }
+        if (stat.mtimeMs !== item.mtimeMs || raw !== item.text) {
+          skip('changed');
+          continue;
+        }
+        try {
+          fsSync.unlinkSync(item.file);
+          removedFiles.push(item.rel);
+        } catch (error) {
+          failed.push({ file: item.rel, code: error?.code ?? 'UNKNOWN' });
+        }
+      } else {
+        // A 类：删前复核 isFile() 与 mtimeMs 未变（年龄随 mtime 不变仍达标）。
+        let stat;
+        try {
+          stat = fsSync.statSync(item.file);
+        } catch {
+          continue;
+        }
+        if (!stat.isFile() || stat.mtimeMs !== item.mtimeMs) continue;
+        try {
+          fsSync.unlinkSync(item.file);
+          removedFiles.push(item.rel);
+        } catch (error) {
+          failed.push({ file: item.rel, code: error?.code ?? 'UNKNOWN' });
+        }
+      }
+    }
+
+    // C 类（wake 过期 records）：**不受 `--mode/--agent` 前缀限制**——records 文件名不含
+    // 身份，无法按前缀切分，因此只要执行 C 类就收集 stateDir 根全部 delivery state 的当前
+    // pending 作为保护（extraKeepIds），并整体清理 wake/records。任一状态文件读取/校验抛错
+    // 则整体跳过 C 类（state_unreadable），绝不用残缺 keep 清理 records。
+    try {
+      const extraKeepIds = [];
+      for (const entry of rootEntries) {
+        if (!entry || !entry.isFile()) continue;
+        if (!GC_STATE_NAME_RE.test(entry.name)) continue;
+        const state = readPendingStateSync(path.join(stateDir, entry.name));
+        const id = state?.pendingNotification?.id;
+        if (typeof id === 'string' && id !== '') extraKeepIds.push(id);
+      }
+      removedWakeRecords = cleanupRecordsBestEffort({
+        watchStateDir: stateDir,
+        now: Date.now(),
+        stateFilePath: null,
+        extraKeepIds,
+      }) ?? 0;
+    } catch {
+      skip('state_unreadable');
+    }
+  }
+
+  const skippedCount = Object.values(skippedReasons).reduce((sum, value) => sum + value, 0);
+  const out = {
+    command: 'gc',
+    apply,
+    removed: removedFiles.length,
+    removedFiles,
+    removedWakeRecords,
+    wouldRemove,
+    candidates,
+    skippedCount,
+    skippedReasons,
+    failed,
+    recordsPresent,
+  };
+  console.log(JSON.stringify(out));
+  return failed.length > 0 ? 1 : 0;
+}
+
 /** worker 退出前等待在跑 pull 落定的上限：收信失败必须被观测到，不能靠 250ms 竞态。 */
 const PULL_SETTLE_MS = 2000;
 
 async function main() {
   const argv = process.argv.slice(2);
-  const commands = new Set(['run', 'ensure', 'wait', 'status', 'pending', 'ack', 'stop', 'wake']);
+  const commands = new Set(['run', 'ensure', 'wait', 'status', 'pending', 'ack', 'stop', 'wake', 'gc']);
   const command = commands.has(argv[0]) ? argv[0] : 'run';
   const args = command === argv[0] ? argv.slice(1) : argv;
   assertKnownFlags(args, command);
+  if (command === 'gc') return runGcCommand(args);
   const context = await resolveContext(args);
   const {
     mainRoot, config, automatic, mode, agent, mailboxRoot, stateDir,
@@ -1697,7 +2126,7 @@ async function main() {
       if (mode !== 'task' || !pending) return pending;
       // 只读刷新排队注解：不等到下次重投才更新（例如前序在窗口内刚交了报告）。
       try {
-        const collected = collectChains(mailboxRoot, config, automatic.machine ?? null);
+        const collected = collectChains(mailboxRoot, config, automatic.machine ?? null, { deriveOnly: 'active-entries' });
         const currentChains = {};
         const chainStatuses = {};
         for (const chain of collected.chains) {
@@ -2046,6 +2475,14 @@ async function main() {
   const lock = await acquireForWorker(stateDir, mode, agent);
   // 标记清理是尽力而为：失败（路径被占用/损坏）不能中断已获锁的 worker，否则会遗留陈旧锁
   await fs.rm(handoverPathFor(stateDir, mode, agent), { force: true }).catch(() => {});
+  // 自动 best-effort 清扫（§3.4.1）：仅在已持 worker 锁的 worker 启动处触发一次；
+  // 只清死 pid presence 与白名单 `.tmp`，绝不删除锁隔离副本（R4）。
+  try {
+    await pruneStalePresences(stateDir, mode, agent);
+    sweepStaleTmpFilesSync(stateDir);
+  } catch (error) {
+    console.error(`watch_warning=WATCH_TMP_SWEEP_FAILED:${error?.message ?? error}`);
+  }
   const transportMode = mode === 'report' ? config.transport.mode : null;
   const pullIntervalMs = config.transport.pullIntervalMs;
   let lastPullAt = 0;

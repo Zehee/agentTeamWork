@@ -6,6 +6,23 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)（1.0 前为 0.x，API/协议
 不保证兼容）；版本事实源 = git tag `v<semver>`（不另设 VERSION 文件，避免漂移）。
 
+## [0.7.0] - 2027-01-01
+
+> 长程抗信息堆积与热/冷信息分层阶段 A（热路径减负、运行态安全 GC、紧凑巡检 flag 与大批展示截断）；默认输出与机器接口契约不变（唯一例外 `blockingTasksTotal`）。设计见 `docs/anti-accumulation-design.md`（阶段 B 目标契约尚未在本版实现）。
+
+### 新增
+
+- **紧凑查询与巡检引导（纯增量 flag，默认输出不变）**：`chain-status` 新增 `--active`（只列含活跃条目的链，`--json` 下 `chains` 为子集而 `archiveWarnings` 数组不变，退出码不变；`--active --chain <纯归档>` 报 `CHAIN_NOT_FOUND`）与 `--compact-warnings`（文本专用，用一行 `CHAIN_ARCHIVE_SUMMARY` 汇总当前 scope 的归档审计提示条数；与 `--json` 互斥报 `CHAIN_BAD_ARGS`）；`doctor` 新增 `--compact`（文本专用，折叠纯归档链行与 `auditNotes` 明细，不改 `summary`/退出码；与 `--json` 互斥报 `DOCTOR_BAD_ARGS`，允许与 `--audit` 组合）并在 `doctor --json` 的每条链上只增布尔键 `hasActive`；`init` 的 `nextActions` 端到端自检行与 `templates/AGENTS.teamwork.md`、`docs/protocol.md` 同步补日常紧凑巡检指引。
+- **`doctor` 只读补扫 worker 锁隔离残留**：新增 `WATCH_LOCK_ISOLATE_ORPHAN` warning，汇总 `stateDir` 根目录超龄（>30s）的 `task/report-*.lock.stale.*|release.*` 隔离副本（`wake/` 下仍由 `WAKE_LOCK_ORPHAN` info 报告），只读提示先 `mailbox-watch.mjs gc` dry-run 再 `--apply` 清理或人工核处。
+- **运行态安全 GC**：新增 `mailbox-watch.mjs gc` 子命令（默认 dry-run 零写盘，`--apply` 才删除；输出单行 JSON 含 `candidates`/`wouldRemove`/`skippedCount`/`skippedReasons`/`failed`/`recordsPresent` 等，锁隔离副本仅在记录合法、pid 已死、超龄 ≥600s 且无根锁时才进候选与删除；拒绝空 `--state-dir`/`--config` 防误落 cwd）；worker 持锁后自动 best-effort 清理死 pid presence 与受限 `.tmp` 白名单（仅扫 `stateDir` 根目录、`wake/`、`wake/records/` 的直接文件，不扫 `.acks/`/`.notifications/`，不碰锁隔离副本）。
+- **调度注解大批展示截断**：`taskSchedulingSummary` 对 `task_appended` 在 `blockers.length >= 10` 时新增整数键 `blockingTasksTotal`（`===10` 完整 10 项；`>10` 时 `blockingTasks` 截前 10 并在 `triageHint`/`actionHint` 附「等 N 个任务」），`blockingChains` 始终全量；`wait` 文本在带该键的事件上紧邻 `blocking_tasks=` 输出 `blocking_tasks_total=<N>`。`blockers < 10` 时默认输出逐字节不变。
+
+### 变更
+
+- **热路径减负**：归档 notice 除 `previousNotices` 引用外不再读正文/hash/excerpt；纯归档链不再调用 `deriveChain`；task 模式快照复用已列目录给 `collectChains` 的 `listed`，少 2 次 `readdir`（仍保留文件名级枚举与 `current.chains` 语义，阶段 A 不声称达到 O(WIP+Δ)）。
+- **`wake` 运行态治理**：`mergeSuppressionEntries` 改为新列表优先（`old` 独有项仍全量保留）；`cleanupRecordsBestEffort` 不再内部节流并返回删除计数，自动 `skip` 分支改为外部节流（距上次 ≥60s 或记录数超过上限时触发）调用。
+- **版本与文档**：`FRAMEWORK_VERSION` 升级为 `0.7.0`；`docs/protocol.md` 登记 `chain-status`/`doctor` 新参数、`blockingTasksTotal`/`blocking_tasks_total=` 与 `mailbox-watch.mjs gc` 契约。
+
 ## [0.6.0] - 2027-01-01
 
 > 吸收 SGXMB G10 反馈（Codex 桌面版队列推送唤醒）；反馈原件仅在本地 `feedback/`（gitignored），不入仓。
@@ -251,6 +268,7 @@
   设计文档默认外置（`roadmap.designDir`，默认 `../design`）
 - `init` 开箱即用：名册/信箱骨架/框架随仓分发/AGENTS 注入/设计目录惰性模板
 
+[0.7.0]: https://github.com/Zehee/agentTeamWork/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/Zehee/agentTeamWork/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/Zehee/agentTeamWork/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/Zehee/agentTeamWork/compare/v0.4.0...v0.4.1

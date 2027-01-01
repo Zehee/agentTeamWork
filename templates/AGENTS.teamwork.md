@@ -130,3 +130,4 @@
   `status` 看 `script_sha`、`history --limit N` 看最近锁事件。门禁期间禁止并发重负载。生产数据长写窗口使用项目自身数据锁与窗口标志，
   不长占 gate-lock；测试包装须等待数据窗口结束，不能只看门禁锁空闲。
 - 任务链状态只读查询：`node scripts/agentTeamWork/scripts/chain-status.mjs`。
+- 日常紧凑巡检（不列全量历史）：`node scripts/agentTeamWork/scripts/chain-status.mjs --active --compact-warnings`；`node scripts/agentTeamWork/scripts/doctor.mjs --compact`（全量明细用 `--json` 查看；参数与语义见 `scripts/agentTeamWork/docs/protocol.md`）。
