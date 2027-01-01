@@ -8,10 +8,14 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
-  checkAgentsMarkers, normalizeAnswers, renderFullAgentsMd, sanitizeMachineId,
+  agentsSection, checkAgentsMarkers, computeWakePlan, normalizeAnswers, renderFullAgentsMd, sanitizeMachineId,
 } from '../init.mjs';
 import { parseRoadmap } from '../lib/roadmap.mjs';
 import { validateTeamworkConfig } from '../lib/teamwork-config.mjs';
+import * as wakeI from '../lib/wake.mjs';
+import * as cfgI from '../lib/teamwork-config.mjs';
+import * as snapI from '../lib/mailbox-snapshot.mjs';
+import * as watchI from '../mailbox-watch.mjs';
 
 const scriptsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const repoRoot = path.resolve(scriptsDir, '..');
@@ -1641,7 +1645,7 @@ test('init --inspect：fresh/existing/自定义机器段/损坏配置结构化�
   assert.equal(freshJson.local.machineId, sanitizeMachineId(HERE));
   assert.equal(freshJson.local.registered, false);
   assert.equal(freshJson.installedFramework.exists, false);
-  assert.equal(freshJson.sourceFramework.version, '0.5.0');
+  assert.equal(freshJson.sourceFramework.version, '0.6.0');
   assert.ok(freshJson.sourceFramework.commit === null || /^[0-9a-f]{40}$/.test(freshJson.sourceFramework.commit));
   assert.deepEqual(snapshotTree(fresh), freshBefore, 'inspect 不得写盘或改 git index');
 
@@ -4514,4 +4518,1612 @@ test('mailbox-task：notices 按数值序号升序归档、未回执/多活跃�
     (error) => error.code === 'TASK_PLAN_STALE',
   );
   assert.equal(fs.existsSync(path.join(scopeDir, 'task', 'task-stale2-boss@neko.md')), true);
+});
+
+const wkiRepoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const wkiScriptsDir = path.join(wkiRepoRoot, 'scripts');
+const wkiWatchScript = path.join(wkiScriptsDir, 'mailbox-watch.mjs');
+const wkiThreadA = '01a2cb88-d06a-7960-8b8c-864dbeaf6afd';
+const wkiThreadB = '11b3dc99-e17b-8a71-9c9d-975ecfbf7bfe';
+const wkiNf = (ch) => `nf-${ch.repeat(20)}`;
+
+function wkiSleep(ms) {
+  return new Promise((resolve) => { setTimeout(resolve, ms); });
+}
+
+async function wkiWaitFor(predicate, timeoutMs = 15_000, intervalMs = 100) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return true;
+    await wkiSleep(intervalMs);
+  }
+  return false;
+}
+
+function wkiSetup(t) {
+  const raw = fs.mkdtempSync(path.join(os.tmpdir(), 'atw-wake-i-'));
+  let root = raw;
+  try { root = fs.realpathSync.native(raw); } catch { root = raw; }
+  const children = new Set();
+  t.after(async () => {
+    for (const child of [...children]) {
+      if (!child || child.exitCode !== null || child.signalCode !== null) continue;
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      await Promise.race([
+        new Promise((resolve) => child.once('exit', resolve)),
+        wkiSleep(3000),
+      ]);
+    }
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+  });
+  const track = (child) => {
+    if (!child) return child;
+    children.add(child);
+    child.once('exit', () => { children.delete(child); });
+    return child;
+  };
+  return { root, track };
+}
+
+function wkiGit(cwd, args) {
+  const result = spawnSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    windowsHide: true,
+    env: {
+      ...process.env,
+      GIT_CONFIG_COUNT: '3',
+      GIT_CONFIG_KEY_0: 'user.email',
+      GIT_CONFIG_VALUE_0: 'wake-i@test',
+      GIT_CONFIG_KEY_1: 'user.name',
+      GIT_CONFIG_VALUE_1: 'wake-i',
+      GIT_CONFIG_KEY_2: 'maintenance.auto',
+      GIT_CONFIG_VALUE_2: 'false',
+    },
+  });
+  assert.equal(result.status, 0, `git ${args.join(' ')}: ${result.stderr ?? result.error?.message}`);
+  return result.stdout.trim();
+}
+
+function wkiInitGitRepo(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  wkiGit(dir, ['init', '-q', '-b', 'master']);
+  return dir;
+}
+
+function wkiWriteJson(file, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+}
+
+function wkiWriteAtomic(file, text) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`;
+  fs.writeFileSync(tmp, text, 'utf8');
+  fs.renameSync(tmp, file);
+}
+
+function wkiReadJson(file) {
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
+function wkiWriteConfig(repo, config) {
+  wkiWriteJson(path.join(repo, 'teamwork.config.json'), config);
+}
+
+function wkiCli(script, args, options = {}) {
+  const scriptPath = path.isAbsolute(script) ? script : path.join(wkiScriptsDir, script);
+  return spawnSync(process.execPath, [scriptPath, ...args], {
+    cwd: options.cwd ?? wkiRepoRoot,
+    env: {
+      ...process.env,
+      TEAMWORK_CONFIG: '',
+      TEAMWORK_AGENT: '',
+      TEAMWORK_HOST: '',
+      TEAMWORK_WATCH_NO_REARM: '1',
+      ...(options.env ?? {}),
+    },
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: options.timeout ?? 120_000,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+}
+
+function wkiParse(result) {
+  try {
+    return JSON.parse(result.stdout);
+  } catch {
+    return null;
+  }
+}
+
+function wkiSpawnCliAsync(script, args, options = {}) {
+  const scriptPath = path.isAbsolute(script) ? script : path.join(wkiScriptsDir, script);
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [scriptPath, ...args], {
+      cwd: options.cwd ?? wkiRepoRoot,
+      env: {
+        ...process.env,
+        TEAMWORK_CONFIG: '',
+        TEAMWORK_AGENT: '',
+        TEAMWORK_HOST: '',
+        TEAMWORK_WATCH_NO_REARM: '1',
+        ...(options.env ?? {}),
+      },
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('error', (error) => resolve({ status: null, stdout, stderr: `${stderr}\n${error.message}`, error }));
+    child.on('close', (status) => resolve({ status, stdout, stderr }));
+  });
+}
+
+function wkiSpawnWatch(setup, args, cwd, env) {
+  const child = spawn(process.execPath, [wkiWatchScript, ...args], {
+    cwd,
+    env,
+    windowsHide: true,
+    stdio: 'ignore',
+  });
+  setup.track(child);
+  return child;
+}
+
+function wkiWaitExit(child, timeoutMs = 15_000) {
+  return new Promise((resolve) => {
+    if (!child) { resolve('missing'); return; }
+    if (child.exitCode !== null) { resolve(child.exitCode); return; }
+    if (child.signalCode !== null) { resolve(child.signalCode); return; }
+    const timer = setTimeout(() => resolve('timeout'), timeoutMs);
+    child.once('exit', (code, signal) => {
+      clearTimeout(timer);
+      resolve(code === null ? signal : code);
+    });
+  });
+}
+
+async function wkiStopWorker(child, stopFile = null) {
+  if (!child) return;
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (stopFile) {
+    try { fs.writeFileSync(stopFile, `${new Date().toISOString()}\n`, 'utf8'); } catch { /* ignore */ }
+  }
+  const exited = await Promise.race([
+    new Promise((resolve) => child.once('exit', () => resolve(true))),
+    wkiSleep(stopFile ? 8000 : 2000).then(() => false),
+  ]);
+  if (exited) return;
+  try { child.kill('SIGKILL'); } catch { /* ignore */ }
+  await Promise.race([
+    new Promise((resolve) => child.once('exit', resolve)),
+    wkiSleep(3000),
+  ]);
+}
+
+function wkiFakeExe(setup, name = 'fake-codex.exe') {
+  const file = path.join(setup.root, name);
+  fs.writeFileSync(file, Buffer.concat([Buffer.from('MZ'), Buffer.from('fake-pe-payload')]));
+  try { fs.chmodSync(file, 0o755); } catch { /* ignore */ }
+  return file;
+}
+
+function wkiCodexHome(setup, threadIds, name = 'codex-home') {
+  const dir = path.join(setup.root, name);
+  fs.mkdirSync(dir, { recursive: true });
+  const lines = threadIds.map((id) => JSON.stringify({
+    id, thread_name: 'main', updated_at: new Date().toISOString(),
+  }));
+  fs.writeFileSync(path.join(dir, 'session_index.jsonl'), `${lines.join('\n')}\n`, 'utf8');
+  return dir;
+}
+
+function wkiIsolatedEnv(setup, codexHome, extra = {}) {
+  const programFiles = path.join(setup.root, 'ProgramFiles');
+  const localAppData = path.join(setup.root, 'LocalAppData');
+  for (const dir of [programFiles, localAppData]) fs.mkdirSync(dir, { recursive: true });
+  return {
+    ...process.env,
+    CODEX_HOME: codexHome,
+    ProgramFiles: programFiles,
+    LOCALAPPDATA: localAppData,
+    TEAMWORK_CONFIG: '',
+    TEAMWORK_AGENT: '',
+    TEAMWORK_HOST: '',
+    TEAMWORK_WATCH_NO_REARM: '1',
+    ...extra,
+  };
+}
+
+function wkiWritePreload(setup) {
+  const file = path.join(setup.root, 'fake-queue-preload.cjs');
+  const lines = [
+    "const fs = require('node:fs');",
+    "const path = require('node:path');",
+    "if (path.basename(process.argv[1] || '') !== 'queue') return;",
+    'try {',
+    "  if (process.env.FAKE_LOG) fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ argv: process.argv.slice(1) }) + '\\n');",
+    '} catch {}',
+    "const mode = process.env.FAKE_MODE || 'ok';",
+    "if (mode === 'fail') process.exit(1);",
+    "if (mode === 'hang') { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000); process.exit(0); }",
+    "if (mode === 'slow') { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200); process.exit(0); }",
+    'process.exit(0);',
+  ];
+  fs.writeFileSync(file, `${lines.join('\n')}\n`, 'utf8');
+  return file;
+}
+
+function wkiNodeOptions(preload) {
+  return [process.env.NODE_OPTIONS, `--require "${preload.replace(/\\/g, '/')}"`]
+    .filter(Boolean)
+    .join(' ');
+}
+
+function wkiLogEntries(logPath) {
+  if (!fs.existsSync(logPath)) return [];
+  return fs.readFileSync(logPath, 'utf8')
+    .split(/\r?\n/)
+    .filter((line) => line.trim() !== '')
+    .map((line) => JSON.parse(line));
+}
+
+function wkiAssertQueueArgv(entry, threadId, snippets = []) {
+  assert.ok(entry && Array.isArray(entry.argv), 'preload 日志缺少 argv');
+  assert.equal(path.basename(entry.argv[0] || ''), 'queue', `argv[0] 应为 queue（Node 解析后的绝对路径也可）：${entry.argv[0]}`);
+  assert.equal(entry.argv.length, 5, JSON.stringify(entry.argv));
+  assert.deepEqual(entry.argv.slice(1, 4), ['--thread', threadId, '--message']);
+  const text = entry.argv[4];
+  assert.equal(typeof text, 'string');
+  for (const snippet of snippets) {
+    assert.ok(text.includes(snippet), `指针文本缺少 ${snippet}: ${text.slice(0, 240)}`);
+  }
+  return text;
+}
+
+function wkiSnapshotTree(root) {
+  const entries = {};
+  const walk = (current) => {
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      const full = path.join(current, entry.name);
+      const rel = path.relative(root, full).split(path.sep).join('/');
+      if (entry.isDirectory()) {
+        entries[`${rel}/`] = 'dir';
+        walk(full);
+      } else if (entry.isFile()) {
+        entries[rel] = createHash('sha256').update(fs.readFileSync(full)).digest('hex');
+      } else {
+        entries[rel] = 'other';
+      }
+    }
+  };
+  walk(root);
+  return entries;
+}
+
+function wkiDirState(dir) {
+  if (!fs.existsSync(dir)) return { exists: false, entries: [] };
+  const entries = [];
+  const walk = (current) => {
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      const full = path.join(current, entry.name);
+      const rel = path.relative(dir, full).split(path.sep).join('/');
+      if (entry.isDirectory()) {
+        entries.push(`${rel}/`);
+        walk(full);
+      } else {
+        const stat = fs.statSync(full);
+        entries.push(`${rel}|${stat.size}|${stat.mtimeMs}`);
+      }
+    }
+  };
+  walk(dir);
+  entries.sort();
+  return { exists: true, entries };
+}
+
+function wkiIdentity(json, mode, agent) {
+  return (json?.watchers?.identities ?? []).find((item) => item.mode === mode && item.agent === agent) ?? null;
+}
+
+function wkiIssues(json, code, severity) {
+  return (json?.issues ?? []).filter((item) => item.code === code && (!severity || item.severity === severity));
+}
+
+function wkiAuditNotes(json, code, severity) {
+  return (json?.auditNotes ?? []).filter((item) => item.code === code && (!severity || item.severity === severity));
+}
+
+function wkiInitDoctorRepo(setup, rawConfig, codexHome) {
+  const repo = path.join(setup.root, 'repo');
+  wkiInitGitRepo(repo);
+  fs.writeFileSync(path.join(repo, 'README.md'), '# wake doctor\n', 'utf8');
+  wkiGit(repo, ['add', '-A']);
+  wkiGit(repo, ['commit', '-q', '-m', 'init']);
+  const init = wkiCli('init.mjs', ['--yes', '--dir', repo, '--coordinator', 'boss', '--executor', 'neko'], { cwd: repo });
+  assert.equal(init.status, 0, init.stdout + init.stderr);
+  wkiWriteConfig(repo, rawConfig);
+  for (const kind of ['task', 'report']) {
+    fs.mkdirSync(path.join(repo, 'agentTeamWork', kind, 'archive'), { recursive: true });
+  }
+  const doctorPath = path.join(repo, 'scripts', 'agentTeamWork', 'scripts', 'doctor.mjs');
+  const stateDir = path.join(repo, 'scripts', '.run', 'mailbox-watch');
+  const wakeDir = wakeI.wakeDirFor(stateDir);
+  const env = wkiIsolatedEnv(setup, codexHome);
+  const runDoctor = (args = []) => spawnSync(process.execPath, [doctorPath, '--dir', repo, '--json', ...args], {
+    cwd: repo,
+    env,
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 120_000,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  return { repo, doctorPath, stateDir, wakeDir, env, runDoctor };
+}
+
+function wkiMakeWakeRepo(setup, name, rawConfig) {
+  const repo = path.join(setup.root, name);
+  wkiInitGitRepo(repo);
+  for (const kind of ['task', 'report']) {
+    fs.mkdirSync(path.join(repo, 'agentTeamWork', kind, 'archive'), { recursive: true });
+  }
+  wkiWriteConfig(repo, rawConfig);
+  return repo;
+}
+
+async function wkiSeedPending({ repo, stateDir, configRaw, taskName = 'task-a-boss@neko.md', agent = 'neko' }) {
+  const taskDir = path.join(repo, 'agentTeamWork', 'task');
+  fs.mkdirSync(taskDir, { recursive: true });
+  fs.writeFileSync(path.join(taskDir, taskName), '# wake task\n', 'utf8');
+  const config = cfgI.validateTeamworkConfig(configRaw);
+  const machine = cfgI.machineForHost(config, {});
+  const mailboxRoot = path.join(repo, cfgI.mailboxScopeDir(config, machine));
+  const delivery = await watchI.scanMailboxOnce({
+    mode: 'task',
+    agent,
+    mailboxRoot,
+    stateDir,
+    config,
+    machine,
+    ackRetryMs: 60_000,
+  });
+  assert.ok(delivery, 'wkiSeedPending: scanMailboxOnce 未返回投递事件');
+  await delivery.confirm({ requireAck: true });
+  const statePath = path.join(stateDir, `task-${agent}.json`);
+  const state = await snapI.readDeliveryState(statePath);
+  assert.ok(state.pendingNotification?.id, 'wkiSeedPending: 状态缺少 pendingNotification');
+  return { state, statePath, pending: state.pendingNotification, pendingId: state.pendingNotification.id };
+}
+
+function wkiWaitLock(lockPath, pid, timeoutMs = 10_000) {
+  return wkiWaitFor(() => {
+    try {
+      const record = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      return record.pid === pid;
+    } catch {
+      return false;
+    }
+  }, timeoutMs, 50);
+}
+
+test('doctor：codex-queue 未启/空闲 worker 的 push-armed 状态与只读基线', async (t) => {
+  const setup = wkiSetup(t);
+  const codexHome = wkiCodexHome(setup, [wkiThreadA]);
+  const fakeExe = wkiFakeExe(setup);
+  const makeConfig = (wakeOverrides = {}) => ({
+    agents: [
+      { id: 'boss', role: 'coordinator', wake: { kind: 'manual-pending' } },
+      {
+        id: 'neko',
+        role: 'executor',
+        wake: {
+          kind: 'codex-queue',
+          threadId: wkiThreadA,
+          binaryPath: fakeExe,
+          timeoutMs: 3000,
+          minIntervalMs: 0,
+          ...wakeOverrides,
+        },
+      },
+    ],
+  });
+  const repoInfo = wkiInitDoctorRepo(setup, makeConfig(), codexHome);
+  const { repo, stateDir, wakeDir, env, runDoctor } = repoInfo;
+  let bossWorker = null;
+  let nekoWorker = null;
+  try {
+    const beforeTree = wkiSnapshotTree(repo);
+    const stopped = runDoctor();
+    assert.equal(stopped.status, 1, stopped.stdout + stopped.stderr);
+    const stoppedJson = wkiParse(stopped);
+    assert.ok(stoppedJson);
+    assert.equal(stoppedJson.mode, 'doctor');
+    assert.equal(stoppedJson.summary.ok, false);
+    const nekoStopped = wkiIdentity(stoppedJson, 'task', 'neko');
+    assert.ok(nekoStopped);
+    assert.equal(nekoStopped.status, 'stopped');
+    assert.equal(nekoStopped.armed, false);
+    assert.equal(nekoStopped.workerRunning, false);
+    assert.equal(nekoStopped.waitExpected, false);
+    assert.equal(nekoStopped.waitObserved, false);
+    assert.equal(nekoStopped.wake.kind, 'codex-queue');
+    assert.equal(nekoStopped.wake.waitExpected, false);
+    assert.equal(nekoStopped.wake.threadIdPrefix, wkiThreadA.slice(0, 8));
+    assert.equal(nekoStopped.wake.binaryReady, true);
+    assert.equal(nekoStopped.wake.threadReady, true);
+    assert.equal(typeof nekoStopped.wake.binaryResolved, 'string');
+    const home = os.homedir();
+    if (home && fakeExe.toLowerCase().startsWith(home.toLowerCase())) {
+      assert.ok(nekoStopped.wake.binaryResolved.startsWith('~'), nekoStopped.wake.binaryResolved);
+      assert.equal(nekoStopped.wake.binaryResolved.toLowerCase().includes(home.toLowerCase()), false);
+    }
+    assert.equal(nekoStopped.pending, null);
+    assert.ok(wkiIssues(stoppedJson, 'WATCH_WORKER_NOT_RUNNING').length >= 1);
+    assert.equal(fs.existsSync(wakeDir), false, 'doctor 不得创建 wake/ 目录');
+    assert.deepEqual(wkiSnapshotTree(repo), beforeTree, 'doctor 不得写盘/建 stateDir');
+
+    const statusCli = wkiCli('mailbox-watch.mjs', [
+      'status', '--mode', 'task', '--agent', 'neko', '--state-dir', stateDir,
+    ], { cwd: repo, env });
+    assert.equal(statusCli.status, 0, statusCli.stderr);
+    const statusJson = wkiParse(statusCli);
+    assert.equal(statusJson.running, false);
+    assert.deepEqual(statusJson.wake, { kind: 'codex-queue', waitExpected: false });
+    assert.equal(statusJson.pending, null);
+    assert.equal(fs.existsSync(wakeDir), false, 'status 只读不得创建 wake/ 目录');
+
+    bossWorker = wkiSpawnWatch(setup, [
+      'run', '--mode', 'report', '--state-dir', stateDir,
+      '--interval-ms', '2000', '--ack-retry-ms', '60000', '--no-auto-rearm',
+    ], repo, env);
+    nekoWorker = wkiSpawnWatch(setup, [
+      'run', '--mode', 'task', '--agent', 'neko', '--state-dir', stateDir,
+      '--interval-ms', '2000', '--ack-retry-ms', '60000', '--no-auto-rearm',
+    ], repo, env);
+    assert.equal(await wkiWaitLock(path.join(stateDir, 'report-boss.lock'), bossWorker.pid), true, 'report worker 未落锁');
+    assert.equal(await wkiWaitLock(path.join(stateDir, 'task-neko.lock'), nekoWorker.pid), true, 'task worker 未落锁');
+
+    const ready = runDoctor();
+    assert.equal(ready.status, 0, ready.stdout + ready.stderr);
+    const readyJson = wkiParse(ready);
+    assert.equal(readyJson.summary.ok, true, JSON.stringify(readyJson.summary));
+    assert.equal(readyJson.summary.status, 'ok');
+    const nekoReady = wkiIdentity(readyJson, 'task', 'neko');
+    assert.equal(nekoReady.status, 'push-armed');
+    assert.equal(nekoReady.armed, true);
+    assert.equal(nekoReady.workerRunning, true);
+    assert.equal(nekoReady.waitExpected, false);
+    assert.equal(nekoReady.waitObserved, false);
+    assert.notEqual(nekoReady.status, 'worker-only');
+    assert.equal(nekoReady.wake.kind, 'codex-queue');
+    assert.equal(nekoReady.wake.waitExpected, false);
+    assert.equal(nekoReady.wake.threadIdPrefix, wkiThreadA.slice(0, 8));
+    assert.equal(nekoReady.wake.binaryReady, true);
+    assert.equal(nekoReady.wake.threadReady, true);
+    assert.equal(typeof nekoReady.wake.binaryResolved, 'string');
+    assert.equal(nekoReady.wake.lastWakeAt, null);
+    assert.equal(nekoReady.wake.lastWakeStatus, null);
+    const bossReady = wkiIdentity(readyJson, 'report', 'boss');
+    assert.equal(bossReady.status, 'manual-armed');
+    assert.equal(bossReady.armed, true);
+    assert.equal(bossReady.waitExpected, false);
+    assert.equal(bossReady.wake.kind, 'manual-pending');
+    assert.equal(bossReady.wake.waitExpected, false);
+    assert.equal(bossReady.wake.threadIdPrefix, null);
+    assert.equal(wkiIssues(readyJson, 'WATCH_NOT_FULLY_ARMED').length, 0);
+    assert.equal(wkiIssues(readyJson, 'WATCH_UNEXPECTED_WAIT').length, 0);
+    assert.equal(wkiIssues(readyJson, 'WAKE_CHANNEL_NOT_READY').length, 0);
+    assert.equal(fs.existsSync(wakeDir), false, 'idle worker + doctor 不得创建 wake/ 目录');
+  } finally {
+    await wkiStopWorker(nekoWorker, path.join(stateDir, 'task-neko.stop'));
+    await wkiStopWorker(bossWorker, path.join(stateDir, 'report-boss.stop'));
+  }
+});
+
+test('doctor：wake-blocked（binary/thread）、push-failed（失败/陈旧 inflight）与 WAKE_UNCONSUMED 仅审计', async (t) => {
+  const setup = wkiSetup(t);
+  const codexHome = wkiCodexHome(setup, [wkiThreadA]);
+  const fakeExe = wkiFakeExe(setup);
+  const makeConfig = (wakeOverrides = {}) => ({
+    agents: [
+      { id: 'boss', role: 'coordinator', wake: { kind: 'manual-pending' } },
+      {
+        id: 'neko',
+        role: 'executor',
+        wake: {
+          kind: 'codex-queue',
+          threadId: wkiThreadA,
+          binaryPath: fakeExe,
+          timeoutMs: 3000,
+          minIntervalMs: 0,
+          ...wakeOverrides,
+        },
+      },
+    ],
+  });
+  const repoInfo = wkiInitDoctorRepo(setup, makeConfig(), codexHome);
+  const { repo, stateDir, wakeDir, env, runDoctor } = repoInfo;
+  let worker = null;
+  let bossWorker = null;
+  try {
+    const seeded = await wkiSeedPending({ repo, stateDir, configRaw: makeConfig() });
+    const pendingId = seeded.pendingId;
+    const rawState = wkiReadJson(seeded.statePath);
+    rawState.pendingNotification.nextRetryAt = Date.now() + 600_000;
+    wkiWriteAtomic(seeded.statePath, `${JSON.stringify(rawState, null, 2)}\n`);
+
+    bossWorker = wkiSpawnWatch(setup, [
+      'run', '--mode', 'report', '--state-dir', stateDir,
+      '--interval-ms', '2000', '--ack-retry-ms', '60000', '--no-auto-rearm',
+    ], repo, env);
+    worker = wkiSpawnWatch(setup, [
+      'run', '--mode', 'task', '--agent', 'neko', '--state-dir', stateDir,
+      '--interval-ms', '2000', '--ack-retry-ms', '60000', '--no-auto-rearm',
+    ], repo, env);
+    assert.equal(await wkiWaitLock(path.join(stateDir, 'report-boss.lock'), bossWorker.pid), true);
+    assert.equal(await wkiWaitLock(path.join(stateDir, 'task-neko.lock'), worker.pid), true);
+
+    const recordPath = wakeI.wakeRecordPathFor(stateDir, pendingId);
+    const makeRecord = (overrides = {}) => ({
+      v: 1,
+      notificationId: pendingId,
+      agent: 'neko',
+      mode: 'task',
+      status: 'failed',
+      decisionReason: 'manual',
+      spawnAt: Date.now() - 1000,
+      lastSpawnAt: Date.now() - 1000,
+      at: Date.now() - 1000,
+      attemptId: 'attempt-1',
+      pid: 1234,
+      rc: 1,
+      durationMs: 12,
+      binaryResolved: null,
+      errorCode: 'WAKE_SPAWN_FAILED',
+      ...overrides,
+    });
+
+    wkiWriteConfig(repo, makeConfig({ binaryPath: path.join(setup.root, 'missing-codex.exe') }));
+    const wakeDirBeforeBlocked = wkiDirState(wakeDir);
+    const blockedBinary = runDoctor();
+    assert.equal(blockedBinary.status, 1, blockedBinary.stdout + blockedBinary.stderr);
+    const blockedBinaryJson = wkiParse(blockedBinary);
+    const nekoBinary = wkiIdentity(blockedBinaryJson, 'task', 'neko');
+    assert.equal(nekoBinary.status, 'wake-blocked');
+    assert.equal(nekoBinary.armed, false);
+    assert.equal(nekoBinary.wake.binaryReady, false);
+    assert.equal(nekoBinary.wake.threadReady, true);
+    assert.equal(blockedBinaryJson.summary.ok, false);
+    const binaryIssues = wkiIssues(blockedBinaryJson, 'WAKE_CHANNEL_NOT_READY', 'warning');
+    assert.ok(binaryIssues.length >= 1);
+    assert.ok(binaryIssues.some((issue) => issue.detail.includes('WAKE_BINARY_NOT_FOUND')));
+    assert.deepEqual(wkiDirState(wakeDir), wakeDirBeforeBlocked, 'doctor 不得修改 wake/');
+
+    wkiWriteConfig(repo, makeConfig({ threadId: wkiThreadB }));
+    const threadBlocked = runDoctor();
+    assert.equal(threadBlocked.status, 1, threadBlocked.stdout + threadBlocked.stderr);
+    const threadBlockedJson = wkiParse(threadBlocked);
+    const nekoThread = wkiIdentity(threadBlockedJson, 'task', 'neko');
+    assert.equal(nekoThread.status, 'wake-blocked');
+    assert.equal(nekoThread.armed, false);
+    assert.equal(nekoThread.wake.binaryReady, true);
+    assert.equal(nekoThread.wake.threadReady, false);
+    const threadIssues = wkiIssues(threadBlockedJson, 'WAKE_CHANNEL_NOT_READY', 'warning');
+    assert.ok(threadIssues.some((issue) => issue.detail.includes('WAKE_THREAD_NOT_FOUND')));
+    assert.deepEqual(wkiDirState(wakeDir), wakeDirBeforeBlocked, 'doctor 不得修改 wake/');
+
+    wkiWriteConfig(repo, makeConfig());
+    wkiWriteJson(recordPath, makeRecord({ status: 'failed', errorCode: 'WAKE_SPAWN_FAILED' }));
+    const beforeFailed = wkiDirState(wakeDir);
+    const failed = runDoctor();
+    assert.equal(failed.status, 1, failed.stdout + failed.stderr);
+    const failedJson = wkiParse(failed);
+    const nekoFailed = wkiIdentity(failedJson, 'task', 'neko');
+    assert.equal(nekoFailed.status, 'push-failed');
+    assert.equal(nekoFailed.armed, false);
+    const failedIssues = wkiIssues(failedJson, 'WAKE_PUSH_FAILED', 'warning');
+    assert.ok(failedIssues.length >= 1);
+    assert.ok(failedIssues.some((issue) => issue.detail.includes('WAKE_SPAWN_FAILED')));
+    assert.equal(failedJson.summary.ok, false);
+    assert.deepEqual(wkiDirState(wakeDir), beforeFailed, 'doctor 不得修改 wake/');
+
+    wkiWriteJson(recordPath, makeRecord({
+      status: 'inflight',
+      errorCode: null,
+      rc: null,
+      durationMs: null,
+      spawnAt: Date.now() - 60_000,
+      lastSpawnAt: Date.now() - 60_000,
+      at: Date.now() - 60_000,
+    }));
+    const beforeStale = wkiDirState(wakeDir);
+    const stale = runDoctor();
+    assert.equal(stale.status, 1, stale.stdout + stale.stderr);
+    const staleJson = wkiParse(stale);
+    const nekoStale = wkiIdentity(staleJson, 'task', 'neko');
+    assert.equal(nekoStale.status, 'push-failed');
+    assert.equal(nekoStale.armed, false);
+    const staleIssues = wkiIssues(staleJson, 'WAKE_PUSH_FAILED', 'warning');
+    assert.ok(staleIssues.some((issue) => issue.detail.includes('WAKE_CLAIM_STALE_INFLIGHT')));
+    assert.deepEqual(wkiDirState(wakeDir), beforeStale, 'doctor 不得修改 wake/');
+
+    const okAt = Date.now();
+    wkiWriteJson(recordPath, makeRecord({
+      status: 'ok',
+      errorCode: null,
+      rc: 0,
+      durationMs: 15,
+      spawnAt: okAt,
+      lastSpawnAt: okAt,
+      at: okAt,
+      attemptId: 'attempt-ok',
+    }));
+    const oldState = wkiReadJson(seeded.statePath);
+    oldState.pendingNotification.firstNotifiedAt = new Date(Date.now() - 11 * 60 * 1000).toISOString();
+    oldState.pendingNotification.nextRetryAt = Date.now() + 600_000;
+    wkiWriteAtomic(seeded.statePath, `${JSON.stringify(oldState, null, 2)}\n`);
+
+    const beforeOk = wkiDirState(wakeDir);
+    const ok = runDoctor();
+    assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+    const okJson = wkiParse(ok);
+    assert.equal(okJson.summary.ok, true, JSON.stringify(okJson.summary));
+    const nekoOk = wkiIdentity(okJson, 'task', 'neko');
+    assert.equal(nekoOk.status, 'push-armed');
+    assert.equal(nekoOk.armed, true);
+    assert.equal(nekoOk.pending.id, pendingId);
+    assert.equal(nekoOk.wake.lastWakeAt, okAt);
+    assert.equal(nekoOk.wake.lastWakeRc, 0);
+    assert.equal(nekoOk.wake.lastWakeStatus, 'ok');
+    const unconsumedNotes = wkiAuditNotes(okJson, 'WAKE_UNCONSUMED', 'info');
+    assert.ok(unconsumedNotes.length >= 1, JSON.stringify(okJson.auditNotes));
+    assert.ok(unconsumedNotes[0].detail.includes(pendingId));
+    assert.equal((okJson.actionIssues ?? []).some((issue) => issue.code === 'WAKE_UNCONSUMED'), false,
+      'WAKE_UNCONSUMED 不得进入 actionIssues');
+    assert.deepEqual(wkiDirState(wakeDir), beforeOk, 'doctor 不得修改 wake/');
+
+    const audited = runDoctor(['--audit']);
+    assert.equal(audited.status, 0, audited.stdout + audited.stderr);
+    const auditedJson = wkiParse(audited);
+    assert.equal(auditedJson.summary.ok, true);
+    assert.ok(wkiAuditNotes(auditedJson, 'WAKE_UNCONSUMED', 'info').length >= 1, '--audit 下 WAKE_UNCONSUMED 仍为 info');
+    assert.equal((auditedJson.actionIssues ?? []).some((issue) => issue.code === 'WAKE_UNCONSUMED'), false);
+    assert.deepEqual(wkiDirState(wakeDir), beforeOk, 'doctor --audit 不得修改 wake/');
+  } finally {
+    await wkiStopWorker(worker, path.join(stateDir, 'task-neko.stop'));
+    await wkiStopWorker(bossWorker, path.join(stateDir, 'report-boss.stop'));
+  }
+});
+
+test('doctor：manual-pending 双身份 manual-armed、残留 wait 告警与停 worker 后 stopped', async (t) => {
+  const setup = wkiSetup(t);
+  const codexHome = wkiCodexHome(setup, [wkiThreadA]);
+  const rawConfig = {
+    agents: [
+      { id: 'boss', role: 'coordinator', wake: { kind: 'manual-pending' } },
+      { id: 'neko', role: 'executor', wake: { kind: 'manual-pending' } },
+    ],
+  };
+  const { repo, stateDir, env, runDoctor } = wkiInitDoctorRepo(setup, rawConfig, codexHome);
+  let bossWorker = null;
+  let nekoWorker = null;
+  const presencePath = path.join(stateDir, `task-neko.wait-presence.${process.pid}.json`);
+  try {
+    bossWorker = wkiSpawnWatch(setup, [
+      'run', '--mode', 'report', '--state-dir', stateDir,
+      '--interval-ms', '300', '--ack-retry-ms', '60000', '--no-auto-rearm',
+    ], repo, env);
+    nekoWorker = wkiSpawnWatch(setup, [
+      'run', '--mode', 'task', '--agent', 'neko', '--state-dir', stateDir,
+      '--interval-ms', '300', '--ack-retry-ms', '60000', '--no-auto-rearm',
+    ], repo, env);
+    assert.equal(await wkiWaitLock(path.join(stateDir, 'report-boss.lock'), bossWorker.pid), true);
+    assert.equal(await wkiWaitLock(path.join(stateDir, 'task-neko.lock'), nekoWorker.pid), true);
+
+    const armed = runDoctor();
+    assert.equal(armed.status, 0, armed.stdout + armed.stderr);
+    const armedJson = wkiParse(armed);
+    assert.equal(armedJson.summary.ok, true, JSON.stringify(armedJson.summary));
+    for (const [mode, agent] of [['report', 'boss'], ['task', 'neko']]) {
+      const entry = wkiIdentity(armedJson, mode, agent);
+      assert.ok(entry, `${mode}/${agent} 缺失`);
+      assert.equal(entry.status, 'manual-armed');
+      assert.equal(entry.armed, true);
+      assert.equal(entry.workerRunning, true);
+      assert.equal(entry.waitExpected, false);
+      assert.equal(entry.waitObserved, false);
+      assert.equal(entry.wake.kind, 'manual-pending');
+      assert.equal(entry.wake.waitExpected, false);
+    }
+    assert.equal(wkiIssues(armedJson, 'WATCH_NOT_FULLY_ARMED').length, 0);
+    assert.equal(wkiIssues(armedJson, 'WATCH_UNEXPECTED_WAIT').length, 0);
+
+    fs.mkdirSync(stateDir, { recursive: true });
+    wkiWriteJson(presencePath, {
+      pid: process.pid,
+      agent: 'neko',
+      mode: 'task',
+      startedAt: Date.now(),
+      afterSequence: 0,
+      updatedAt: Date.now(),
+    });
+    const leftoverWait = runDoctor();
+    assert.equal(leftoverWait.status, 1, leftoverWait.stdout + leftoverWait.stderr);
+    const leftoverJson = wkiParse(leftoverWait);
+    const nekoLeftover = wkiIdentity(leftoverJson, 'task', 'neko');
+    assert.equal(nekoLeftover.waitObserved, true);
+    assert.equal(nekoLeftover.status, 'manual-armed');
+    assert.equal(nekoLeftover.armed, true);
+    assert.ok(wkiIssues(leftoverJson, 'WATCH_UNEXPECTED_WAIT', 'warning').length >= 1);
+    fs.rmSync(presencePath, { force: true });
+
+    await wkiStopWorker(nekoWorker, path.join(stateDir, 'task-neko.stop'));
+    await wkiStopWorker(bossWorker, path.join(stateDir, 'report-boss.stop'));
+    assert.equal(await wkiWaitFor(() => !fs.existsSync(path.join(stateDir, 'task-neko.lock'))
+      && !fs.existsSync(path.join(stateDir, 'report-boss.lock'))), true, 'worker 停后锁未释放');
+    fs.rmSync(path.join(stateDir, 'task-neko.stop'), { force: true });
+    fs.rmSync(path.join(stateDir, 'report-boss.stop'), { force: true });
+
+    const stopped = runDoctor();
+    assert.equal(stopped.status, 1, stopped.stdout + stopped.stderr);
+    const stoppedJson = wkiParse(stopped);
+    for (const [mode, agent] of [['report', 'boss'], ['task', 'neko']]) {
+      const entry = wkiIdentity(stoppedJson, mode, agent);
+      assert.equal(entry.status, 'stopped', `${mode}/${agent} 应为 stopped`);
+      assert.equal(entry.armed, false);
+      assert.equal(entry.workerRunning, false);
+      assert.equal(entry.wake.kind, 'manual-pending');
+    }
+    assert.ok(wkiIssues(stoppedJson, 'WATCH_WORKER_NOT_RUNNING').length >= 2);
+    assert.equal(wkiIssues(stoppedJson, 'WATCH_UNEXPECTED_WAIT').length, 0);
+  } finally {
+    fs.rmSync(presencePath, { force: true });
+    await wkiStopWorker(nekoWorker, path.join(stateDir, 'task-neko.stop'));
+    await wkiStopWorker(bossWorker, path.join(stateDir, 'report-boss.stop'));
+  }
+});
+
+test('doctor：锁健康（陈旧/损坏 push.lock、orphan、全局唯一 WAKE_LOCK_UNSUPPORTED）与多 push 身份 lastWake 归因', async (t) => {
+  const setup = wkiSetup(t);
+  const codexHome = wkiCodexHome(setup, [wkiThreadA, wkiThreadB]);
+  const fakeExe = wkiFakeExe(setup);
+  const rawConfig = {
+    agents: [
+      { id: 'boss', role: 'coordinator', wake: { kind: 'manual-pending' } },
+      {
+        id: 'neko',
+        role: 'executor',
+        wake: {
+          kind: 'codex-queue', threadId: wkiThreadA, binaryPath: fakeExe, timeoutMs: 3000, minIntervalMs: 0,
+        },
+      },
+      {
+        id: 'puma',
+        role: 'executor',
+        wake: {
+          kind: 'codex-queue', threadId: wkiThreadB, binaryPath: fakeExe, timeoutMs: 3000, minIntervalMs: 0,
+        },
+      },
+    ],
+  };
+  const { repo, stateDir, wakeDir, runDoctor } = wkiInitDoctorRepo(setup, rawConfig, codexHome);
+
+  fs.mkdirSync(wakeDir, { recursive: true });
+  const lockErrorPath = wakeI.wakeLockErrorPathFor(stateDir);
+  wkiWriteJson(lockErrorPath, {
+    code: 'WAKE_LOCK_UNSUPPORTED', message: 'hardlink failed', agent: 'neko', mode: 'task',
+  });
+  const nekoLockPath = wakeI.wakePushLockPathFor(stateDir, 'task', 'neko');
+  const pumaLockPath = wakeI.wakePushLockPathFor(stateDir, 'task', 'puma');
+  wkiWriteJson(nekoLockPath, { token: 'stale-token-neko', at: Date.now() - 60_000 });
+  fs.writeFileSync(pumaLockPath, '{corrupt-push-lock\n', 'utf8');
+  const orphanPath = path.join(wakeDir, 'task-neko.push.lock.stale.orphan-1');
+  fs.writeFileSync(orphanPath, '{"orphan":true}\n', 'utf8');
+  const oldTime = new Date(Date.now() - 120_000);
+  fs.utimesSync(orphanPath, oldTime, oldTime);
+  const lockErrorBytes = fs.readFileSync(lockErrorPath);
+  const nekoLockBytes = fs.readFileSync(nekoLockPath);
+  const pumaLockBytes = fs.readFileSync(pumaLockPath);
+  const orphanBytes = fs.readFileSync(orphanPath);
+
+  const now = Date.now();
+  const records = [
+    { notificationId: wkiNf('a'), agent: 'neko', mode: 'task', status: 'failed', rc: 1, at: now - 8000 },
+    { notificationId: wkiNf('b'), agent: 'neko', mode: 'task', status: 'ok', rc: 0, at: now - 1000 },
+    { notificationId: wkiNf('c'), agent: 'puma', mode: 'task', status: 'ok', rc: 0, at: now - 9000 },
+    { notificationId: wkiNf('d'), agent: 'puma', mode: 'task', status: 'failed', rc: 1, at: now - 2000 },
+  ];
+  for (const record of records) {
+    wkiWriteJson(wakeI.wakeRecordPathFor(stateDir, record.notificationId), {
+      v: 1,
+      notificationId: record.notificationId,
+      agent: record.agent,
+      mode: record.mode,
+      status: record.status,
+      spawnAt: record.at,
+      lastSpawnAt: record.at,
+      at: record.at,
+      attemptId: `attempt-${record.notificationId.slice(-1)}`,
+      pid: 1000,
+      rc: record.rc,
+      durationMs: 10,
+      binaryResolved: null,
+      errorCode: record.status === 'failed' ? 'WAKE_SPAWN_FAILED' : null,
+    });
+  }
+  const wakeBefore = wkiDirState(wakeDir);
+  const result = runDoctor();
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  const json = wkiParse(result);
+  assert.ok(json);
+  assert.equal(json.summary.ok, false);
+
+  const unsupported = wkiIssues(json, 'WAKE_LOCK_UNSUPPORTED');
+  assert.equal(unsupported.length, 1, `WAKE_LOCK_UNSUPPORTED 应全局恰好 1 条：${JSON.stringify(unsupported)}`);
+  assert.equal(unsupported[0].severity, 'warning');
+  assert.ok(unsupported[0].detail.includes('wake-lock-error.json'));
+  assert.equal((json.actionIssues ?? []).some((issue) => issue.code === 'WAKE_LOCK_UNSUPPORTED'), true);
+
+  const staleLocks = wkiIssues(json, 'WAKE_LOCK_STALE_OR_CORRUPT');
+  assert.equal(staleLocks.length, 2, JSON.stringify(staleLocks));
+  assert.ok(staleLocks.every((issue) => issue.severity === 'warning'));
+  const staleDetail = staleLocks.map((issue) => issue.detail).join('\n');
+  assert.ok(staleDetail.includes('task-neko.push.lock'), staleDetail);
+  assert.ok(staleDetail.includes('task-puma.push.lock'), staleDetail);
+
+  const orphanNotes = wkiAuditNotes(json, 'WAKE_LOCK_ORPHAN');
+  assert.equal(orphanNotes.length, 1, JSON.stringify(json.auditNotes));
+  assert.equal(orphanNotes[0].severity, 'info');
+  assert.ok(orphanNotes[0].detail.includes('stale.orphan-1'));
+  assert.equal((json.actionIssues ?? []).some((issue) => issue.code === 'WAKE_LOCK_ORPHAN'), false,
+    'WAKE_LOCK_ORPHAN 仅作 info 审计');
+
+  assert.equal(Buffer.compare(fs.readFileSync(nekoLockPath), nekoLockBytes), 0, 'doctor 不得改写陈旧锁');
+  assert.equal(Buffer.compare(fs.readFileSync(pumaLockPath), pumaLockBytes), 0, 'doctor 不得改写损坏锁');
+  assert.equal(Buffer.compare(fs.readFileSync(lockErrorPath), lockErrorBytes), 0, 'doctor 不得改写锁错误标记');
+  assert.equal(Buffer.compare(fs.readFileSync(orphanPath), orphanBytes), 0, 'doctor 不得删除/改写 orphan');
+  assert.deepEqual(wkiDirState(wakeDir), wakeBefore, 'doctor 不得修改 wake/ 任何文件');
+
+  const nekoEntry = wkiIdentity(json, 'task', 'neko');
+  const pumaEntry = wkiIdentity(json, 'task', 'puma');
+  assert.equal(nekoEntry.wake.threadIdPrefix, wkiThreadA.slice(0, 8));
+  assert.equal(nekoEntry.wake.binaryReady, true);
+  assert.equal(nekoEntry.wake.threadReady, true);
+  assert.equal(nekoEntry.wake.lastWakeAt, now - 1000);
+  assert.equal(nekoEntry.wake.lastWakeRc, 0);
+  assert.equal(nekoEntry.wake.lastWakeStatus, 'ok');
+  assert.equal(pumaEntry.wake.threadIdPrefix, wkiThreadB.slice(0, 8));
+  assert.equal(pumaEntry.wake.binaryReady, true);
+  assert.equal(pumaEntry.wake.threadReady, true);
+  assert.equal(pumaEntry.wake.lastWakeAt, now - 2000);
+  assert.equal(pumaEntry.wake.lastWakeRc, 1);
+  assert.equal(pumaEntry.wake.lastWakeStatus, 'failed');
+});
+
+test('wake CLI：参数校验、未配置身份拒绝、空 pending、stop 标记与已 ack 状态契约', async (t) => {
+  const setup = wkiSetup(t);
+  const codexHome = wkiCodexHome(setup, [wkiThreadA]);
+  const preload = wkiWritePreload(setup);
+  const logPath = path.join(setup.root, 'cli-log.jsonl');
+  const baseWake = {
+    kind: 'codex-queue', threadId: wkiThreadA, binaryPath: process.execPath, timeoutMs: 3000, minIntervalMs: 0,
+  };
+  const rawConfig = {
+    agents: [
+      { id: 'boss', role: 'coordinator' },
+      { id: 'neko', role: 'executor', wake: baseWake },
+      { id: 'puma', role: 'executor' },
+    ],
+  };
+  const repo = wkiMakeWakeRepo(setup, 'repo', rawConfig);
+  const baseEnv = wkiIsolatedEnv(setup, codexHome);
+  const preloadEnv = {
+    ...baseEnv,
+    NODE_OPTIONS: wkiNodeOptions(preload),
+    FAKE_MODE: 'ok',
+    FAKE_LOG: logPath,
+  };
+  const runWake = (agent, stateDir, args = [], env = preloadEnv) => {
+    const cliArgs = ['wake', '--state-dir', stateDir];
+    if (agent) cliArgs.push('--agent', agent);
+    return wkiCli('mailbox-watch.mjs', [...cliArgs, ...args], { cwd: repo, env });
+  };
+
+  const statusForce = wkiCli('mailbox-watch.mjs', ['status', '--force'], { cwd: repo, env: baseEnv });
+  assert.equal(statusForce.status, 1, statusForce.stdout + statusForce.stderr);
+  assert.match(statusForce.stderr, /WATCH_BAD_ARGS/);
+
+  const pendingForce = wkiCli('mailbox-watch.mjs', ['pending', '--force'], { cwd: repo, env: baseEnv });
+  assert.equal(pendingForce.status, 1, pendingForce.stdout + pendingForce.stderr);
+  assert.match(pendingForce.stderr, /WATCH_BAD_ARGS/);
+
+  const pendingForceInline = wkiCli('mailbox-watch.mjs', ['pending', '--force=true'], { cwd: repo, env: baseEnv });
+  assert.equal(pendingForceInline.status, 1, pendingForceInline.stdout + pendingForceInline.stderr);
+  assert.match(pendingForceInline.stderr, /WATCH_BAD_ARGS/);
+
+  const emptyDir0 = path.join(repo, 'scripts', '.run', 'empty-wake-puma');
+  const sessionWait = runWake('puma', emptyDir0);
+  assert.equal(sessionWait.status, 1, sessionWait.stdout + sessionWait.stderr);
+  assert.match(sessionWait.stderr, /WAKE_NOT_CONFIGURED/);
+  assert.equal(fs.existsSync(logPath), false, 'WAKE_NOT_CONFIGURED 不得触碰 runner');
+
+  const emptyDir1 = path.join(repo, 'scripts', '.run', 'empty-wake-main');
+  const mainTreeWake = runWake(null, emptyDir1);
+  assert.equal(mainTreeWake.status, 1, mainTreeWake.stdout + mainTreeWake.stderr);
+  assert.match(mainTreeWake.stderr, /WAKE_NOT_CONFIGURED/);
+  assert.equal(fs.existsSync(logPath), false);
+
+  const emptyDir2 = path.join(repo, 'scripts', '.run', 'empty-wake-nothing');
+  const nothing = runWake('neko', emptyDir2);
+  assert.equal(nothing.status, 0, nothing.stdout + nothing.stderr);
+  assert.deepEqual(wkiParse(nothing), { status: 'nothing_pending' });
+  assert.equal(fs.existsSync(logPath), false, 'nothing_pending 不得触碰 runner');
+
+  const stopStateDir = path.join(repo, 'scripts', '.run', 'empty-wake-stop');
+  const seeded = await wkiSeedPending({ repo, stateDir: stopStateDir, configRaw: rawConfig });
+  const stopPath = path.join(stopStateDir, 'task-neko.stop');
+  fs.writeFileSync(stopPath, `${new Date().toISOString()}\n`, 'utf8');
+  const stopped = runWake('neko', stopStateDir);
+  assert.equal(stopped.status, 0, stopped.stdout + stopped.stderr);
+  assert.deepEqual(wkiParse(stopped), { status: 'skipped', code: 'WAKE_STOPPED' });
+  assert.equal(fs.existsSync(logPath), false, 'WAKE_STOPPED 不得触碰 runner');
+  const stopAudit = fs.readFileSync(wakeI.wakeAuditPathFor(stopStateDir), 'utf8')
+    .split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line));
+  assert.equal(stopAudit.at(-1).result, 'skipped');
+  assert.equal(stopAudit.at(-1).detail, 'WAKE_STOPPED');
+
+  fs.rmSync(stopPath, { force: true });
+  await snapI.writeAcknowledgement(seeded.statePath, seeded.pendingId, 1);
+  const acked = runWake('neko', stopStateDir);
+  assert.equal(acked.status, 0, acked.stdout + acked.stderr);
+  assert.deepEqual(wkiParse(acked), { status: 'nothing_pending' });
+  assert.equal(fs.existsSync(logPath), false, '已 ack 状态不得触碰 runner');
+});
+
+test('wake CLI 手动端到端：pushed/already_pushed/throttled/--force/审计与失败/陈旧/损坏/新鲜 inflight', async (t) => {
+  const setup = wkiSetup(t);
+  const codexHome = wkiCodexHome(setup, [wkiThreadA]);
+  const preload = wkiWritePreload(setup);
+  const logPath = path.join(setup.root, 'manual-log.jsonl');
+  const baseWake = {
+    kind: 'codex-queue', threadId: wkiThreadA, binaryPath: process.execPath, timeoutMs: 3000, minIntervalMs: 5000,
+  };
+  const makeConfig = (wakeOverrides = {}) => ({
+    agents: [
+      { id: 'boss', role: 'coordinator' },
+      { id: 'neko', role: 'executor', wake: { ...baseWake, ...wakeOverrides } },
+    ],
+  });
+  const rawConfig = makeConfig();
+  const repo = wkiMakeWakeRepo(setup, 'repo', rawConfig);
+  const stateDir = path.join(repo, 'scripts', '.run', 'mailbox-watch');
+  const wakeEnv = {
+    ...wkiIsolatedEnv(setup, codexHome),
+    NODE_OPTIONS: wkiNodeOptions(preload),
+    FAKE_MODE: 'ok',
+    FAKE_LOG: logPath,
+  };
+  const wakeCli = (args = [], envOverride = {}) => wkiCli(
+    'mailbox-watch.mjs',
+    ['wake', '--agent', 'neko', '--state-dir', stateDir, ...args],
+    { cwd: repo, env: { ...wakeEnv, ...envOverride } },
+  );
+  const seeded = await wkiSeedPending({ repo, stateDir, configRaw: rawConfig });
+  const pendingId = seeded.pendingId;
+  const recordPath = wakeI.wakeRecordPathFor(stateDir, pendingId);
+  const suppressionPath = wakeI.wakeSuppressionPathFor(stateDir, 'task', 'neko');
+  fs.mkdirSync(path.dirname(suppressionPath), { recursive: true });
+  fs.writeFileSync(suppressionPath, '{"version":1,"entries":[]}\n', 'utf8');
+  const suppressionBytes = fs.readFileSync(suppressionPath);
+  const readRecord = () => wkiReadJson(recordPath);
+  const assertSuppressionUntouched = () => {
+    assert.equal(fs.existsSync(suppressionPath), true);
+    assert.equal(Buffer.compare(fs.readFileSync(suppressionPath), suppressionBytes), 0, '手动 wake 不得改写压制表');
+  };
+
+  const first = wakeCli();
+  assert.equal(first.status, 0, first.stdout + first.stderr);
+  const firstJson = wkiParse(first);
+  assert.equal(firstJson.status, 'pushed');
+  assert.equal(firstJson.notificationId, pendingId);
+  assert.equal(firstJson.rc, 0);
+  assert.equal(typeof firstJson.durationMs, 'number');
+  assert.equal(typeof firstJson.binaryResolved, 'string');
+  let entries = wkiLogEntries(logPath);
+  assert.equal(entries.length, 1);
+  wkiAssertQueueArgv(entries[0], wkiThreadA, [
+    'mailbox-watch.mjs', 'task-a-boss@neko.md', 'WATCH_WAIT_NOT_EXPECTED',
+  ]);
+  const recordAfterFirst = readRecord();
+  assert.equal(recordAfterFirst.status, 'ok');
+  assert.equal(recordAfterFirst.notificationId, pendingId);
+  assert.equal(recordAfterFirst.agent, 'neko');
+  assert.equal(recordAfterFirst.mode, 'task');
+  assert.equal(recordAfterFirst.rc, 0);
+  assert.equal(recordAfterFirst.errorCode, null);
+  assert.ok(Number.isFinite(recordAfterFirst.spawnAt));
+  assert.ok(Number.isFinite(recordAfterFirst.at));
+  assert.equal(typeof recordAfterFirst.attemptId, 'string');
+  assert.ok(recordAfterFirst.attemptId.length > 0);
+  assert.ok(Number.isFinite(recordAfterFirst.durationMs));
+  assertSuppressionUntouched();
+
+  const second = wakeCli();
+  assert.equal(second.status, 0, second.stdout + second.stderr);
+  const secondJson = wkiParse(second);
+  assert.equal(secondJson.status, 'already_pushed');
+  assert.equal(secondJson.notificationId, pendingId);
+  assert.equal(wkiLogEntries(logPath).length, 1, 'already_pushed 不得重复 spawn');
+
+  const throttled = wakeCli(['--force']);
+  assert.equal(throttled.status, 0, throttled.stdout + throttled.stderr);
+  const throttledJson = wkiParse(throttled);
+  assert.equal(throttledJson.status, 'throttled');
+  assert.equal(throttledJson.reason, 'min_interval');
+  assert.ok(throttledJson.retryAfterMs > 0);
+  assert.equal(wkiLogEntries(logPath).length, 1, 'min_interval 节流不得 spawn');
+
+  wkiWriteConfig(repo, makeConfig({ minIntervalMs: 0 }));
+  const forced = wakeCli(['--force']);
+  assert.equal(forced.status, 0, forced.stdout + forced.stderr);
+  const forcedJson = wkiParse(forced);
+  assert.equal(forcedJson.status, 'pushed');
+  assert.equal(forcedJson.notificationId, pendingId);
+  entries = wkiLogEntries(logPath);
+  assert.equal(entries.length, 2, '--force 且 minIntervalMs=0 应重新推送');
+  wkiAssertQueueArgv(entries[1], wkiThreadA, ['task-a-boss@neko.md']);
+  assert.equal(readRecord().status, 'ok');
+  assertSuppressionUntouched();
+
+  const auditFile = wakeI.wakeAuditPathFor(stateDir);
+  const auditLines = fs.readFileSync(auditFile, 'utf8')
+    .split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line));
+  const allowedResults = new Set([
+    'pushed', 'failed', 'already_pushed', 'nothing_pending', 'throttled',
+    'in_progress', 'superseded', 'skipped', 'commit_deferred',
+  ]);
+  for (const line of auditLines) {
+    assert.ok(allowedResults.has(line.result), `非法审计 result：${line.result}`);
+  }
+  const results = new Set(auditLines.map((line) => line.result));
+  assert.ok(results.has('pushed'));
+  assert.ok(results.has('already_pushed'));
+  assert.ok(results.has('throttled'));
+  const pushedLines = auditLines.filter((line) => line.result === 'pushed');
+  assert.ok(pushedLines.length >= 2);
+  for (const line of pushedLines) {
+    assert.equal(line.notificationId, pendingId);
+    assert.equal(line.trigger, 'manual');
+    assert.ok(['manual', 'manual_force'].includes(line.triggerReason), line.triggerReason);
+  }
+  const throttledLine = auditLines.find((line) => line.result === 'throttled');
+  assert.equal(throttledLine.detail, 'min_interval');
+  assert.ok(auditLines.some((line) => line.result === 'already_pushed' && line.notificationId === pendingId));
+
+  const baseRecord = {
+    v: 1,
+    notificationId: pendingId,
+    agent: 'neko',
+    mode: 'task',
+    decisionReason: 'manual',
+    attemptId: 'preset-attempt',
+    pid: 4321,
+    durationMs: 10,
+    binaryResolved: null,
+  };
+  const old = Date.now() - 60_000;
+  wkiWriteJson(recordPath, {
+    ...baseRecord,
+    status: 'failed',
+    spawnAt: old,
+    lastSpawnAt: old,
+    at: old,
+    rc: 1,
+    errorCode: 'WAKE_SPAWN_FAILED',
+  });
+  const afterFailed = wakeCli();
+  assert.equal(afterFailed.status, 0, afterFailed.stdout + afterFailed.stderr);
+  assert.equal(wkiParse(afterFailed).status, 'pushed');
+  assert.equal(wkiLogEntries(logPath).length, 3, '失败记录应允许不加 --force 直接重推');
+  assert.equal(readRecord().status, 'ok');
+
+  wkiWriteJson(recordPath, {
+    ...baseRecord,
+    status: 'inflight',
+    spawnAt: Date.now() - 120_000,
+    lastSpawnAt: Date.now() - 120_000,
+    at: Date.now() - 120_000,
+    rc: null,
+    errorCode: null,
+  });
+  const afterStaleInflight = wakeCli();
+  assert.equal(afterStaleInflight.status, 0, afterStaleInflight.stdout + afterStaleInflight.stderr);
+  assert.equal(wkiParse(afterStaleInflight).status, 'pushed');
+  assert.equal(wkiLogEntries(logPath).length, 4, '陈旧 inflight 应允许重推');
+  assert.equal(readRecord().status, 'ok');
+
+  fs.writeFileSync(recordPath, '{broken-record-json\n', 'utf8');
+  const afterCorrupt = wakeCli();
+  assert.equal(afterCorrupt.status, 0, afterCorrupt.stdout + afterCorrupt.stderr);
+  assert.equal(wkiParse(afterCorrupt).status, 'pushed');
+  assert.equal(wkiLogEntries(logPath).length, 5, '损坏记录应允许重推');
+  assert.equal(readRecord().status, 'ok');
+
+  wkiWriteJson(recordPath, {
+    ...baseRecord,
+    status: 'inflight',
+    spawnAt: Date.now(),
+    lastSpawnAt: Date.now(),
+    at: Date.now(),
+    rc: null,
+    errorCode: null,
+    attemptId: 'live-attempt',
+  });
+  const freshInflight = wakeCli();
+  assert.equal(freshInflight.status, 0, freshInflight.stdout + freshInflight.stderr);
+  const freshJson = wkiParse(freshInflight);
+  assert.equal(freshJson.status, 'in_progress');
+  assert.equal(freshJson.reason, 'inflight');
+  assert.equal(freshJson.notificationId, pendingId);
+  assert.equal(typeof freshJson.retryAfterMs, 'number');
+  assert.equal(wkiLogEntries(logPath).length, 5, '新鲜 inflight 不得重复 spawn');
+  assert.ok(wkiLogEntries(logPath).every((entry) => path.basename(entry.argv[0] || '') === 'queue'), 'preload 日志不得包含非 queue 进程');
+  const stillInflight = readRecord();
+  assert.equal(stillInflight.status, 'inflight');
+  assert.equal(stillInflight.attemptId, 'live-attempt');
+  assertSuppressionUntouched();
+});
+
+test('wake CLI 手动端到端：预检失败（binary/thread）立即返回 failed 且修好后立刻 pushed 不受节流阻挡', async (t) => {
+  const setup = wkiSetup(t);
+  const codexHome = wkiCodexHome(setup, [wkiThreadA]);
+  const preload = wkiWritePreload(setup);
+  const logPath = path.join(setup.root, 'precheck-log.jsonl');
+  const baseWake = {
+    kind: 'codex-queue', threadId: wkiThreadA, binaryPath: process.execPath, timeoutMs: 3000, minIntervalMs: 60_000,
+  };
+  const makeConfig = (wakeOverrides = {}) => ({
+    agents: [
+      { id: 'boss', role: 'coordinator' },
+      { id: 'neko', role: 'executor', wake: { ...baseWake, ...wakeOverrides } },
+    ],
+  });
+  const rawConfig = makeConfig();
+  const repo = wkiMakeWakeRepo(setup, 'repo', rawConfig);
+  const stateDir = path.join(repo, 'scripts', '.run', 'mailbox-watch');
+  const wakeEnv = {
+    ...wkiIsolatedEnv(setup, codexHome),
+    NODE_OPTIONS: wkiNodeOptions(preload),
+    FAKE_MODE: 'ok',
+    FAKE_LOG: logPath,
+  };
+  const wakeCli = () => wkiCli(
+    'mailbox-watch.mjs',
+    ['wake', '--agent', 'neko', '--state-dir', stateDir],
+    { cwd: repo, env: wakeEnv },
+  );
+  const seeded = await wkiSeedPending({ repo, stateDir, configRaw: rawConfig });
+  const pendingId = seeded.pendingId;
+  const recordPath = wakeI.wakeRecordPathFor(stateDir, pendingId);
+
+  wkiWriteConfig(repo, makeConfig({ binaryPath: path.join(setup.root, 'missing-codex.exe') }));
+  const missingBinary = wakeCli();
+  assert.equal(missingBinary.status, 1, missingBinary.stdout + missingBinary.stderr);
+  const missingJson = wkiParse(missingBinary);
+  assert.equal(missingJson.status, 'failed');
+  assert.equal(missingJson.code, 'WAKE_BINARY_NOT_FOUND');
+  assert.equal(missingJson.notificationId, pendingId);
+  assert.match(missingBinary.stderr, /watch_error=WAKE_BINARY_NOT_FOUND/);
+  const missingRecord = wkiReadJson(recordPath);
+  assert.equal(missingRecord.status, 'failed');
+  assert.equal(missingRecord.errorCode, 'WAKE_BINARY_NOT_FOUND');
+  assert.equal(missingRecord.spawnAt, null);
+  assert.equal(Object.hasOwn(missingRecord, 'spawnAt'), true);
+  assert.equal(fs.existsSync(logPath), false, '预检失败不得 spawn');
+
+  wkiWriteConfig(repo, makeConfig({ threadId: wkiThreadB }));
+  const missingThread = wakeCli();
+  assert.equal(missingThread.status, 1, missingThread.stdout + missingThread.stderr);
+  const threadJson = wkiParse(missingThread);
+  assert.equal(threadJson.status, 'failed');
+  assert.equal(threadJson.code, 'WAKE_THREAD_NOT_FOUND');
+  assert.equal(threadJson.notificationId, pendingId);
+  assert.match(missingThread.stderr, /watch_error=WAKE_THREAD_NOT_FOUND/);
+  const threadRecord = wkiReadJson(recordPath);
+  assert.equal(threadRecord.status, 'failed');
+  assert.equal(threadRecord.errorCode, 'WAKE_THREAD_NOT_FOUND');
+  assert.equal(threadRecord.spawnAt, null);
+  assert.equal(fs.existsSync(logPath), false, '线程预检失败不得 spawn');
+
+  wkiWriteConfig(repo, makeConfig());
+  const fixed = wakeCli();
+  assert.equal(fixed.status, 0, fixed.stdout + fixed.stderr);
+  const fixedJson = wkiParse(fixed);
+  assert.equal(fixedJson.status, 'pushed');
+  assert.equal(fixedJson.notificationId, pendingId);
+  const entries = wkiLogEntries(logPath);
+  assert.equal(entries.length, 1, '修好预检后应立刻推送，不被 minIntervalMs 阻挡');
+  wkiAssertQueueArgv(entries[0], wkiThreadA, ['task-a-boss@neko.md']);
+  assert.equal(wkiReadJson(recordPath).status, 'ok');
+  assert.equal(fs.existsSync(wakeI.wakeSuppressionPathFor(stateDir, 'task', 'neko')), false, '手动 wake 不得创建压制表');
+});
+
+test('wake CLI 手动端到端：spawn 失败（WAKE_SPAWN_FAILED）与超时（WAKE_TIMEOUT）写 failed 记录并释放短锁', async (t) => {
+  const setup = wkiSetup(t);
+  const codexHome = wkiCodexHome(setup, [wkiThreadA]);
+  const preload = wkiWritePreload(setup);
+  const baseWake = {
+    kind: 'codex-queue', threadId: wkiThreadA, binaryPath: process.execPath, timeoutMs: 3000, minIntervalMs: 0,
+  };
+  const makeConfig = (wakeOverrides = {}) => ({
+    agents: [
+      { id: 'boss', role: 'coordinator' },
+      { id: 'neko', role: 'executor', wake: { ...baseWake, ...wakeOverrides } },
+    ],
+  });
+  const rawConfig = makeConfig();
+  const repo = wkiMakeWakeRepo(setup, 'repo', rawConfig);
+  const baseEnv = wkiIsolatedEnv(setup, codexHome);
+
+  const failLog = path.join(setup.root, 'fail-log.jsonl');
+  const failStateDir = path.join(repo, 'scripts', '.run', 'mailbox-fail');
+  const failSeed = await wkiSeedPending({ repo, stateDir: failStateDir, configRaw: rawConfig });
+  const failResult = wkiCli('mailbox-watch.mjs', [
+    'wake', '--agent', 'neko', '--state-dir', failStateDir,
+  ], {
+    cwd: repo,
+    env: { ...baseEnv, NODE_OPTIONS: wkiNodeOptions(preload), FAKE_MODE: 'fail', FAKE_LOG: failLog },
+  });
+  assert.equal(failResult.status, 1, failResult.stdout + failResult.stderr);
+  const failJson = wkiParse(failResult);
+  assert.equal(failJson.status, 'failed');
+  assert.equal(failJson.code, 'WAKE_SPAWN_FAILED');
+  assert.equal(failJson.notificationId, failSeed.pendingId);
+  assert.equal(failJson.rc, 1);
+  assert.match(failResult.stderr, /watch_error=WAKE_SPAWN_FAILED/);
+  const failRecord = wkiReadJson(wakeI.wakeRecordPathFor(failStateDir, failSeed.pendingId));
+  assert.equal(failRecord.status, 'failed');
+  assert.equal(failRecord.errorCode, 'WAKE_SPAWN_FAILED');
+  assert.equal(fs.existsSync(wakeI.wakePushLockPathFor(failStateDir, 'task', 'neko')), false, '失败后短锁必须释放');
+  assert.equal(wkiLogEntries(failLog).length, 1);
+  assert.equal(fs.existsSync(wakeI.wakeSuppressionPathFor(failStateDir, 'task', 'neko')), false);
+
+  const hangLog = path.join(setup.root, 'hang-log.jsonl');
+  const hangStateDir = path.join(repo, 'scripts', '.run', 'mailbox-hang');
+  wkiWriteConfig(repo, makeConfig({ timeoutMs: 1000, minIntervalMs: 0 }));
+  const hangSeed = await wkiSeedPending({ repo, stateDir: hangStateDir, configRaw: makeConfig({ timeoutMs: 1000, minIntervalMs: 0 }) });
+  const startedAt = Date.now();
+  const hangResult = wkiCli('mailbox-watch.mjs', [
+    'wake', '--agent', 'neko', '--state-dir', hangStateDir,
+  ], {
+    cwd: repo,
+    env: { ...baseEnv, NODE_OPTIONS: wkiNodeOptions(preload), FAKE_MODE: 'hang', FAKE_LOG: hangLog },
+    timeout: 60_000,
+  });
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(hangResult.status, 1, hangResult.stdout + hangResult.stderr);
+  const hangJson = wkiParse(hangResult);
+  assert.equal(hangJson.status, 'failed');
+  assert.equal(hangJson.code, 'WAKE_TIMEOUT');
+  assert.equal(hangJson.notificationId, hangSeed.pendingId);
+  assert.match(hangResult.stderr, /watch_error=WAKE_TIMEOUT/);
+  const hangRecord = wkiReadJson(wakeI.wakeRecordPathFor(hangStateDir, hangSeed.pendingId));
+  assert.equal(hangRecord.status, 'failed');
+  assert.equal(hangRecord.errorCode, 'WAKE_TIMEOUT');
+  assert.equal(fs.existsSync(wakeI.wakePushLockPathFor(hangStateDir, 'task', 'neko')), false, '超时后短锁必须释放');
+  assert.equal(wkiLogEntries(hangLog).length, 1);
+  assert.ok(elapsedMs >= 900, `超时路径应等待约 timeoutMs：${elapsedMs}ms`);
+  assert.ok(elapsedMs < 30_000, `超时路径不应耗时过久：${elapsedMs}ms`);
+  assert.equal(fs.existsSync(wakeI.wakeSuppressionPathFor(hangStateDir, 'task', 'neko')), false);
+});
+
+test('wake CLI 手动端到端：并发两个手动 wake 只产生 1 次 spawn（另一个 in_progress/throttled）', async (t) => {
+  const setup = wkiSetup(t);
+  const codexHome = wkiCodexHome(setup, [wkiThreadA]);
+  const preload = wkiWritePreload(setup);
+  const logPath = path.join(setup.root, 'concurrent-log.jsonl');
+  const rawConfig = {
+    agents: [
+      { id: 'boss', role: 'coordinator' },
+      {
+        id: 'neko',
+        role: 'executor',
+        wake: {
+          kind: 'codex-queue',
+          threadId: wkiThreadA,
+          binaryPath: process.execPath,
+          timeoutMs: 3000,
+          minIntervalMs: 0,
+        },
+      },
+    ],
+  };
+  const repo = wkiMakeWakeRepo(setup, 'repo', rawConfig);
+  const stateDir = path.join(repo, 'scripts', '.run', 'mailbox-concurrent');
+  await wkiSeedPending({ repo, stateDir, configRaw: rawConfig });
+  const env = {
+    ...wkiIsolatedEnv(setup, codexHome),
+    NODE_OPTIONS: wkiNodeOptions(preload),
+    FAKE_MODE: 'slow',
+    FAKE_LOG: logPath,
+  };
+  const args = ['wake', '--agent', 'neko', '--state-dir', stateDir];
+  const [left, right] = await Promise.all([
+    wkiSpawnCliAsync('mailbox-watch.mjs', args, { cwd: repo, env }),
+    wkiSpawnCliAsync('mailbox-watch.mjs', args, { cwd: repo, env }),
+  ]);
+  assert.equal(left.status, 0, `left: ${left.stdout}\n${left.stderr}`);
+  assert.equal(right.status, 0, `right: ${right.stdout}\n${right.stderr}`);
+  const leftJson = wkiParse(left);
+  const rightJson = wkiParse(right);
+  assert.ok(leftJson && rightJson);
+  const statuses = [leftJson.status, rightJson.status];
+  assert.equal(statuses.filter((status) => status === 'pushed').length, 1, JSON.stringify([leftJson, rightJson]));
+  const other = statuses.find((status) => status !== 'pushed');
+  assert.ok(['in_progress', 'throttled', 'already_pushed'].includes(other), JSON.stringify([leftJson, rightJson]));
+  assert.equal(wkiLogEntries(logPath).length, 1, '并发手动 wake 只允许 1 次真实 spawn');
+  assert.ok(wkiLogEntries(logPath).every((entry) => path.basename(entry.argv[0] || '') === 'queue'));
+  const stateJson = wkiReadJson(path.join(stateDir, 'task-neko.json'));
+  const pendingId = stateJson.pendingNotification.id;
+  const record = wkiReadJson(wakeI.wakeRecordPathFor(stateDir, pendingId));
+  assert.equal(record.status, 'ok');
+  assert.equal(record.rc, 0);
+  assert.equal(fs.existsSync(wakeI.wakePushLockPathFor(stateDir, 'task', 'neko')), false, '结束后短锁应释放');
+  assert.equal(fs.existsSync(wakeI.wakeSuppressionPathFor(stateDir, 'task', 'neko')), false);
+});
+
+test('真实 worker 子进程端到端：推送落盘、未 ack 重投不重复 spawn、stop 后不再推送', async (t) => {
+  const setup = wkiSetup(t);
+  const codexHome = wkiCodexHome(setup, [wkiThreadA]);
+  const preload = wkiWritePreload(setup);
+  const logPath = path.join(setup.root, 'worker-log.jsonl');
+  const rawConfig = {
+    agents: [
+      { id: 'boss', role: 'coordinator' },
+      {
+        id: 'neko',
+        role: 'executor',
+        wake: {
+          kind: 'codex-queue',
+          threadId: wkiThreadA,
+          binaryPath: process.execPath,
+          timeoutMs: 3000,
+          minIntervalMs: 0,
+        },
+      },
+    ],
+  };
+  const repo = wkiMakeWakeRepo(setup, 'repo', rawConfig);
+  const taskDir = path.join(repo, 'agentTeamWork', 'task');
+  fs.writeFileSync(path.join(taskDir, 'task-a-boss@neko.md'), '# task a\n', 'utf8');
+  const stateDir = path.join(repo, 'scripts', '.run', 'mailbox-watch');
+  const statePath = path.join(stateDir, 'task-neko.json');
+  const workerEnv = {
+    ...wkiIsolatedEnv(setup, codexHome),
+    NODE_OPTIONS: wkiNodeOptions(preload),
+    FAKE_MODE: 'ok',
+    FAKE_LOG: logPath,
+  };
+  const baseArgs = [
+    'run', '--mode', 'task', '--agent', 'neko', '--state-dir', stateDir,
+    '--interval-ms', '100', '--ack-retry-ms', '60000', '--no-auto-rearm',
+  ];
+  let worker1 = null;
+  let worker2 = null;
+  let worker3 = null;
+  try {
+    worker1 = wkiSpawnWatch(setup, baseArgs, repo, workerEnv);
+    const code1 = await wkiWaitExit(worker1, 20_000);
+    assert.equal(code1, 0, `worker1 退出码异常：${code1}`);
+    let entries = wkiLogEntries(logPath);
+    assert.equal(entries.length, 1, '自动推送应恰好 spawn 1 次');
+    wkiAssertQueueArgv(entries[0], wkiThreadA, [
+      'mailbox-watch.mjs', 'task-a-boss@neko.md', 'WATCH_WAIT_NOT_EXPECTED',
+    ]);
+    const stateAfterFirst = await snapI.readDeliveryState(statePath);
+    const pendingId = stateAfterFirst.pendingNotification?.id;
+    assert.ok(pendingId, 'worker 投递后应落盘 pendingNotification');
+    assert.equal(entries[0].argv[4].includes(pendingId.slice(0, 8)), true, '指针文本应含本批批次前缀');
+    const recordPath = wakeI.wakeRecordPathFor(stateDir, pendingId);
+    assert.equal(await wkiWaitFor(() => fs.existsSync(recordPath)), true, '未写 wake 记录');
+    const record = wkiReadJson(recordPath);
+    assert.equal(record.status, 'ok');
+    assert.equal(record.notificationId, pendingId);
+    assert.equal(record.agent, 'neko');
+    assert.equal(record.mode, 'task');
+    assert.equal(record.rc, 0);
+    assert.equal(record.errorCode, null);
+
+    const pastState = wkiReadJson(statePath);
+    assert.equal(pastState.pendingNotification.id, pendingId);
+    pastState.pendingNotification.nextRetryAt = Date.now() - 1000;
+    wkiWriteAtomic(statePath, `${JSON.stringify(pastState, null, 2)}\n`);
+    worker2 = wkiSpawnWatch(setup, [
+      'run', '--mode', 'task', '--agent', 'neko', '--state-dir', stateDir,
+      '--interval-ms', '100', '--ack-retry-ms', '800', '--no-auto-rearm',
+    ], repo, workerEnv);
+    const code2 = await wkiWaitExit(worker2, 20_000);
+    assert.equal(code2, 0, `worker2 退出码异常：${code2}`);
+    await wkiSleep(300);
+    entries = wkiLogEntries(logPath);
+    assert.equal(entries.length, 1, '未 ack 重投（isRetry）已有记录，不得重复 spawn');
+    const stateAfterRetry = wkiReadJson(statePath);
+    assert.equal(stateAfterRetry.pendingNotification.id, pendingId);
+    assert.ok((stateAfterRetry.pendingNotification.attempts ?? 0) >= 2, '重投应更新 attempts');
+    assert.equal(wkiReadJson(recordPath).status, 'ok');
+
+    fs.writeFileSync(path.join(taskDir, 'task-b-boss@neko.md'), '# task b\n', 'utf8');
+    const stopCli = wkiCli('mailbox-watch.mjs', [
+      'stop', '--agent', 'neko', '--state-dir', stateDir,
+    ], { cwd: repo, env: workerEnv });
+    assert.equal(stopCli.status, 0, stopCli.stdout + stopCli.stderr);
+    const stopJson = wkiParse(stopCli);
+    assert.equal(stopJson.status, 'stop_requested');
+    assert.equal(fs.existsSync(path.join(stateDir, 'task-neko.stop')), true);
+    const auditBefore = fs.readFileSync(wakeI.wakeAuditPathFor(stateDir), 'utf8');
+    const stateBefore = fs.readFileSync(statePath, 'utf8');
+
+    worker3 = wkiSpawnWatch(setup, baseArgs, repo, workerEnv);
+    const code3 = await wkiWaitExit(worker3, 15_000);
+    assert.equal(code3, 0, `stop 后 worker 应直接退出：${code3}`);
+    entries = wkiLogEntries(logPath);
+    assert.equal(entries.length, 1, 'stop 后 worker 不得推送新任务');
+    assert.equal(fs.readFileSync(statePath, 'utf8'), stateBefore, 'stop 后不得改写状态产生新 pending');
+    assert.equal(fs.readFileSync(wakeI.wakeAuditPathFor(stateDir), 'utf8'), auditBefore, 'stop 后不得追加推送审计');
+    assert.equal(fs.existsSync(wakeI.wakePushLockPathFor(stateDir, 'task', 'neko')), false);
+  } finally {
+    await wkiStopWorker(worker1, path.join(stateDir, 'task-neko.stop'));
+    await wkiStopWorker(worker2, path.join(stateDir, 'task-neko.stop'));
+    await wkiStopWorker(worker3, path.join(stateDir, 'task-neko.stop'));
+  }
+});
+
+function wkaMonitorSlice(section) {
+  const start = section.indexOf('### 监控布防');
+  const end = section.indexOf('### 任务与交付');
+  assert.ok(start >= 0 && end > start, '缺少 监控布防 小节边界');
+  return section.slice(start, end);
+}
+
+test('init 分层确定性：computeWakePlan 与 agentsSection 跨机非类别字段无关、小节跨机逐字节一致', () => {
+  const t1 = '3f2a9c1e-5b7d-4e2f-9a1b-2c3d4e5f6a7b';
+  const t2 = '4a1b2c3d-5e6f-4a7b-8c9d-0e1f2a3b4c5d';
+  const tRemote = '01a2cb88-d06a-7960-8b8c-864dbeaf6afd';
+  const answers = { coordinator: 'boss', host: 'host-a' };
+  const scriptRel = 'scripts/agentTeamWork';
+  const roadmap = { designDir: 'design', file: 'design/roadmap.md', milestonesDir: 'design/milestones' };
+
+  const c1 = {
+    machines: [
+      { id: 'm-alpha-xyz', agents: [{ id: 'boss', role: 'coordinator', wake: { kind: 'session-wait' } }, { id: 'codex', role: 'executor', wake: { kind: 'codex-queue', threadId: t1 } }] },
+      { id: 'm-remote', agents: [{ id: 'rem', role: 'executor', host: 'h2', title: '旧标题', wake: { kind: 'manual-pending' } }] },
+    ],
+  };
+  const c2 = {
+    machines: [
+      { id: 'm-alpha-xyz', agents: [{ id: 'boss', role: 'coordinator' }, { id: 'codex', role: 'executor', wake: { kind: 'codex-queue', threadId: t2 } }] },
+      { id: 'm-remote', agents: [{ id: 'rem', role: 'executor', host: 'h2', title: '新标题', wake: { kind: 'manual-pending' } }] },
+    ],
+  };
+  assert.deepEqual(computeWakePlan(c1), computeWakePlan(c2));
+  assert.deepEqual(computeWakePlan(c1), { hasPush: true, hasManual: true });
+  const s1 = agentsSection(answers, scriptRel, 'agentTeamWork/m-alpha-xyz', 'm-alpha-xyz', roadmap, computeWakePlan(c1));
+  const s2 = agentsSection(answers, scriptRel, 'agentTeamWork/m-alpha-xyz', 'm-alpha-xyz', roadmap, computeWakePlan(c2));
+  assert.equal(typeof s1, 'string');
+  assert.ok(s1.length > 500);
+  assert.equal(s1, s2, '只改其它机器段非类别字段与同类别 threadId/session-wait 写法，分层受管段必须逐字节相同');
+
+  const cPlain = {
+    machines: [
+      { id: 'm-alpha-xyz', agents: [{ id: 'boss', role: 'coordinator' }, { id: 'codex', role: 'executor' }] },
+      { id: 'm-remote', agents: [{ id: 'rem', role: 'executor', host: 'h2' }] },
+    ],
+  };
+  const machineA1 = 'm-alpha-xyz';
+  const machineB1 = 'm-beta-xyz';
+  const beforeA = agentsSection(answers, scriptRel, `agentTeamWork/${machineA1}`, machineA1, roadmap, computeWakePlan(cPlain));
+  const beforeB = agentsSection(answers, scriptRel, `agentTeamWork/${machineB1}`, machineB1, roadmap, computeWakePlan(cPlain));
+  const cPushRemote = JSON.parse(JSON.stringify(cPlain));
+  cPushRemote.machines[1].agents[0].wake = { kind: 'codex-queue', threadId: tRemote };
+  const afterA = agentsSection(answers, scriptRel, `agentTeamWork/${machineA1}`, machineA1, roadmap, computeWakePlan(cPushRemote));
+  const afterB = agentsSection(answers, scriptRel, `agentTeamWork/${machineB1}`, machineB1, roadmap, computeWakePlan(cPushRemote));
+  assert.ok(!wkaMonitorSlice(beforeA).includes('push/manual 不挂 wait'));
+  const monA = wkaMonitorSlice(afterA);
+  const monB = wkaMonitorSlice(afterB);
+  assert.ok(monA.includes('push/manual 不挂 wait'));
+  assert.equal(monA, monB, '远端段新增 codex-queue 后两台机器的监控布防小节须同步变为逐字节相同的分层文案');
+  assert.ok(!monA.includes('m-alpha-xyz') && !monA.includes('m-beta-xyz') && !monA.includes(`agentTeamWork/${machineA1}`));
+});
+
+test('init 分层预算矩阵：push/manual × flat/联邦 × roadmap 全组合过 ≤50行/≤4500B 与关键子串，全 false 与旧块一致', () => {
+  const answers = { coordinator: 'boss', host: 'host-a' };
+  const scriptRel = 'vendor/atw-pkg';
+  const plans = [
+    { hasPush: false, hasManual: false },
+    { hasPush: true, hasManual: false },
+    { hasPush: false, hasManual: true },
+    { hasPush: true, hasManual: true },
+  ];
+  for (const machineId of [null, 'm-alpha-xyz']) {
+    const scopeRel = machineId ? `custom-scope-q9/${machineId}` : 'custom-scope-q9';
+    for (const roadmap of [null, { designDir: '.', file: 'roadmap.md', milestonesDir: 'milestones' }, { designDir: 'docs/design', file: 'docs/design/roadmap.md', milestonesDir: 'docs/design/ms' }]) {
+      for (const wakePlan of plans) {
+        const section = agentsSection(answers, scriptRel, scopeRel, machineId, roadmap, wakePlan);
+        const managed = assertConciseAgentsSection(section);
+        if (wakePlan.hasPush || wakePlan.hasManual) {
+          assert.ok(managed.includes('push/manual 不挂 wait'));
+          assert.ok(managed.includes('WATCH_WAIT_NOT_EXPECTED'));
+          assert.ok(managed.includes('nextAfterSequence'));
+          assert.ok(managed.includes('already_acknowledged'));
+          assert.ok(managed.includes('wake --agent'));
+          const mon = wkaMonitorSlice(managed);
+          assert.ok(!mon.includes('modeLabel') && !mon.includes('statusHint'));
+          if (machineId) assert.ok(!mon.includes(machineId));
+          assert.ok(!mon.includes(scopeRel));
+        } else {
+          assert.equal(section, agentsSection(answers, scriptRel, scopeRel, machineId, roadmap), '默认第 6 参必须与全 false 显式传入逐字节一致');
+          assert.ok(!managed.includes('push/manual 不挂 wait'));
+          assert.ok(managed.includes('自动模式（默认）闭环 = 常驻 worker（ensure）+ 当前会话受跟踪 wait。'));
+        }
+      }
+    }
+  }
+});
+
+test('init CLI：重跑保留 wake、修改 wake 更新分层 AGENTS 与 nextSteps，移除 wake 恢复非分层受管段', (t) => {
+  const root = tempDir(t, 'atw-wake-init-');
+  const repo = path.join(root, 'repo');
+  fs.mkdirSync(repo, { recursive: true });
+  git(repo, ['init', '-q', '-b', 'master']);
+  fs.writeFileSync(path.join(repo, 'README.md'), '# wake init\n', 'utf8');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  const argsYes = (extra = []) => ['--yes', '--dir', repo, '--coordinator', 'boss', '--executor', 'neko', ...extra];
+  const init1 = runCli('init.mjs', argsYes(), { cwd: repo });
+  assert.equal(init1.status, 0, `${init1.stdout}\n${init1.stderr}`);
+  const configPath = path.join(repo, 'teamwork.config.json');
+  const findNeko = (cfg) => (cfg.agents ?? cfg.machines.flatMap((m) => m.agents)).find((item) => item.id === 'neko');
+  const rawConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  const neko = findNeko(rawConfig);
+  assert.ok(neko && neko.role === 'executor');
+  const threadId = '3f2a9c1e-5b7d-4e2f-9a1b-2c3d4e5f6a7b';
+  neko.wake = { kind: 'codex-queue', threadId };
+  writeJson(configPath, rawConfig);
+
+  const init2 = runCli('init.mjs', argsYes(['--force']), { cwd: repo });
+  assert.equal(init2.status, 0, `${init2.stdout}\n${init2.stderr}`);
+  const afterCfg = findNeko(JSON.parse(fs.readFileSync(configPath, 'utf8')));
+  assert.equal(afterCfg.wake.kind, 'codex-queue');
+  assert.equal(afterCfg.wake.threadId, threadId, 'init 重跑必须保留名册 wake 字段');
+  const agentsPath = path.join(repo, 'AGENTS.md');
+  const agentsText1 = fs.readFileSync(agentsPath, 'utf8');
+  assert.ok(agentsText1.includes('push/manual 不挂 wait'), '配置 codex-queue 后 AGENTS 受管段须更新为分层布防');
+  assert.ok(assertConciseAgentsSection(agentsText1));
+  const out2 = JSON.parse(init2.stdout);
+  const nextSteps2 = out2.nextSteps ?? out2.plan?.nextActions;
+  assert.ok(Array.isArray(nextSteps2), JSON.stringify(Object.keys(out2)));
+  assert.ok(nextSteps2.some((line) => line.includes('队列推送唤醒')), JSON.stringify(nextSteps2));
+
+  const manualCfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  findNeko(manualCfg).wake = { kind: 'manual-pending' };
+  writeJson(configPath, manualCfg);
+  const init3 = runCli('init.mjs', argsYes(['--force']), { cwd: repo });
+  assert.equal(init3.status, 0, `${init3.stdout}\n${init3.stderr}`);
+  assert.equal(findNeko(JSON.parse(fs.readFileSync(configPath, 'utf8'))).wake.kind, 'manual-pending');
+  const agentsText2 = fs.readFileSync(agentsPath, 'utf8');
+  assert.ok(agentsText2.includes('push/manual 不挂 wait'));
+  assert.ok(JSON.parse(init3.stdout).nextSteps.some((line) => line.includes('manual-pending 成员')));
+
+  const noWakeCfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  delete findNeko(noWakeCfg).wake;
+  writeJson(configPath, noWakeCfg);
+  const init4 = runCli('init.mjs', argsYes(['--force']), { cwd: repo });
+  assert.equal(init4.status, 0, `${init4.stdout}\n${init4.stderr}`);
+  const agentsText3 = fs.readFileSync(agentsPath, 'utf8');
+  assert.ok(!agentsText3.includes('push/manual 不挂 wait'), '移除全部 push/manual 后受管段应回到默认 session-wait 文案');
+  assert.ok(assertConciseAgentsSection(agentsText3));
 });

@@ -45,6 +45,8 @@ import { fileURLToPath } from 'node:url';
 
 import {
   AGENT_ENV,
+  WAKE_KIND_META,
+  agentById,
   coordinatorHostViolation,
   coordinatorOf,
   currentHost,
@@ -53,8 +55,11 @@ import {
   machineForHost,
   mailboxScopeDir,
   readLocalIdentity,
+  resolveWaitExpected,
+  resolveWakeKind,
   treeAgentMap,
 } from './lib/teamwork-config.mjs';
+import { createDefaultRunner, executeManualWake, runWakeHook } from './lib/wake.mjs';
 import { fetchAndSyncAsync, formatSyncResult } from './lib/transport.mjs';
 import { collectChains } from './chain-status.mjs';
 import { compareTaskVersions } from './lib/task-protocol.mjs';
@@ -79,6 +84,9 @@ import {
 } from './lib/mailbox-snapshot.mjs';
 
 const DEFAULT_INTERVAL_MS = 15_000;
+
+const toPosix = (value) => String(value ?? '').replace(/\\/g, '/');
+const WATCH_SCRIPT_ABS_POSIX = toPosix(fileURLToPath(import.meta.url));
 
 function fail(code, message) {
   const error = new Error(message);
@@ -1104,12 +1112,24 @@ export function ensureNextHint(sequence, pendingId, pendingSequence = null) {
     + `只有 pending 为空且你已处理到该序号时才能直接用；游离 node 进程不会唤醒会话）；${ENSURE_TAIL}`;
 }
 
+/** 纯函数：push / manual 模式的下一步提示——不挂 wait，改为外部推送/手动轮询闭环。 */
+export function ensurePassiveHint(sequence, pendingId, pendingSequence = null) {
+  const passiveTail = '本身份 wake 模式不挂 wait（push 模式后续等外部队列推送唤醒；'
+    + 'manual 模式请手动执行 pending 轮询；运行 mailbox-watch.mjs wait 会被拒并返回 WATCH_WAIT_NOT_EXPECTED）。';
+  if (pendingId) {
+    return `ensure 仅启动常驻 worker，不会直接唤醒会话。当前有未确认批次 ${pendingId}`
+      + `${Number.isInteger(pendingSequence) ? `（序号 ${pendingSequence}）` : ''}：`
+      + `先执行 pending 读取本批任务并保存计划，再执行 ack --notification ${pendingId}。${passiveTail}`;
+  }
+  return `ensure 仅启动常驻 worker，不会直接唤醒会话。当前无未确认批次（本次返回的 sequence=${sequence} 是读取时的最大序号）。${passiveTail}`;
+}
+
 /**
  * ensure 成功返回的观测字段：输出前重读一次状态。
  * 交接窗口与找锁轮询期间 worker 可能已投递新批次或消费 ack，开头快照会过时；
  * 重读失败（瞬时损坏/竞争）退回开头快照，绝不让一次观测读把已经布好防的 ensure 拖成失败。
  */
-export async function ensureReport(statePath, baselineState, delivered = null) {
+export async function ensureReport(statePath, baselineState, delivered = null, waitExpected = true) {
   let state = baselineState;
   let fresh = true;
   try {
@@ -1132,12 +1152,14 @@ export async function ensureReport(statePath, baselineState, delivered = null) {
   }
   const pendingId = pending?.id ?? null;
   const pendingSequence = Number.isInteger(pending?.sequence) ? pending.sequence : null;
-  return {
+  const result = {
     sequence,
     pendingNotificationId: pendingId,
     pendingSequence,
     next: ensureNextHint(sequence, pendingId, pendingSequence),
   };
+  if (!waitExpected) result.next = ensurePassiveHint(sequence, pendingId, pendingSequence);
+  return result;
 }
 
 
@@ -1517,16 +1539,19 @@ async function awaitSuccessor(stateDir, mode, agent, statePath, caller) {
 const KNOWN_FLAGS = new Set([
   '--config', '--mode', '--agent', '--mailbox-root', '--state-dir', '--interval-ms',
   '--ack-retry-ms', '--notification', '--after-sequence', '--json', '--auto-rearm', '--no-auto-rearm',
-  '--work-root', '--takeover-wait', '--allow-concurrent-wait',
+  '--work-root', '--takeover-wait', '--allow-concurrent-wait', '--force',
 ]);
 
 /** 未知参数 fail-closed：拼错的身份参数曾静默回落主树身份（与红线相悖，R8 P1）。 */
-function assertKnownFlags(args) {
+function assertKnownFlags(args, command = null) {
+  if (command !== 'wake' && args.some((item) => item === '--force' || item.startsWith('--force='))) {
+    fail('WATCH_BAD_ARGS', '--force 仅 wake 子命令支持');
+  }
   if (args.includes('--takeover-wait') && args.includes('--allow-concurrent-wait')) {
     fail('WATCH_BAD_ARGS', '--takeover-wait 与 --allow-concurrent-wait 互斥');
   }
   for (const item of args) {
-    if (/^--(?:takeover-wait|allow-concurrent-wait)=/.test(item)) {
+    if (/^--(?:takeover-wait|allow-concurrent-wait|force)=/.test(item)) {
       fail('WATCH_BAD_ARGS', `布尔参数不接受取值：${item}`);
     }
     if (!item.startsWith('--')) continue;
@@ -1593,10 +1618,10 @@ const PULL_SETTLE_MS = 2000;
 
 async function main() {
   const argv = process.argv.slice(2);
-  const commands = new Set(['run', 'ensure', 'wait', 'status', 'pending', 'ack', 'stop']);
+  const commands = new Set(['run', 'ensure', 'wait', 'status', 'pending', 'ack', 'stop', 'wake']);
   const command = commands.has(argv[0]) ? argv[0] : 'run';
   const args = command === argv[0] ? argv.slice(1) : argv;
-  assertKnownFlags(args);
+  assertKnownFlags(args, command);
   const context = await resolveContext(args);
   const {
     mainRoot, config, automatic, mode, agent, mailboxRoot, stateDir,
@@ -1720,6 +1745,10 @@ async function main() {
       sequence: state.sequence ?? 0,
       activeChains: Object.keys(state.notifiedSnapshot.chains).length,
       pending: pendingForRead,
+      wake: {
+        kind: resolveWakeKind(config, mode, agent),
+        waitExpected: resolveWaitExpected(config, mode, agent),
+      },
       // 只反映本机存在 wait 进程，无法证明它挂在哪个宿主会话下；正常情况下 alive=false 或空列表
       // 说明没在跑或已退出未重挂（时钟回拨、pid 复用、休眠与并发读写可能造成短暂误判）
       waitPresences: await readWaitPresences(stateDir),
@@ -1739,6 +1768,9 @@ async function main() {
     return 0;
   }
   if (command === 'wait') {
+    if (!resolveWaitExpected(context.config, context.mode, context.agent)) {
+      fail('WATCH_WAIT_NOT_EXPECTED', '该身份 wake 模式不要求会话内挂 wait（push/manual 模式）；如需挂 wait 请将名册 wake 改为 session-wait');
+    }
     const inlineAfter = args.find((item) => item.startsWith('--after-sequence='));
     const afterIndex = args.indexOf('--after-sequence');
     if ((inlineAfter !== undefined && inlineAfter.slice('--after-sequence='.length) === '')
@@ -1906,7 +1938,46 @@ async function main() {
     console.log(JSON.stringify({ status: 'stop_requested', agent, mode }));
     return 0;
   }
+  if (command === 'wake') {
+    const wakeKind = resolveWakeKind(config, mode, agent);
+    if (mode !== 'task' || WAKE_KIND_META[wakeKind]?.category !== 'push') {
+      fail('WAKE_NOT_CONFIGURED',
+        `${agent}（mode=${mode}）未配置可推送的 wake 通道（需要 task 模式 executor 且 wake.kind=codex-queue）`);
+    }
+    const rawConfigArg = arg(args, 'config', null);
+    const rawMailboxRootArg = arg(args, 'mailbox-root', null);
+    const passthrough = {
+      configAbs: rawConfigArg ? toPosix(path.resolve(rawConfigArg)) : null,
+      mailboxRootOverrideAbs: rawMailboxRootArg ? toPosix(path.resolve(rawMailboxRootArg)) : null,
+    };
+    const agentRecord = agentById(config, agent);
+    const wake = agentRecord?.wake ?? {};
+    const result = await executeManualWake({
+      config,
+      mainRoot,
+      mailboxRoot,
+      agent,
+      mode,
+      watchStateDir: stateDir,
+      stateFilePath: statePath,
+      stopFilePath: stopPath,
+      ackRetryMs,
+      force: args.includes('--force'),
+      watchScriptAbsPosix: WATCH_SCRIPT_ABS_POSIX,
+      workRoot: context.workRoot,
+      passthrough,
+      timeoutMs: wake.timeoutMs,
+      minIntervalMs: wake.minIntervalMs,
+      extraArgs: wake.extraArgs,
+      threadId: wake.threadId,
+      binaryPath: wake.binaryPath,
+    });
+    console.log(JSON.stringify(result.stdoutObj, null, 2));
+    if (result.stderrMessage) console.error(result.stderrMessage);
+    return result.exitCode ?? 0;
+  }
   if (command === 'ensure') {
+    const waitExpected = resolveWaitExpected(config, automatic.mode, automatic.agent);
     if (await stopRequested(stateDir, mode, agent)) {
       const deadline = Date.now() + intervalMs + 2000;
       for (;;) {
@@ -1932,7 +2003,7 @@ async function main() {
     if (before.running) {
       console.log(JSON.stringify({
         status: 'already_running', pid: before.record.pid, agent, mode, spawned: false,
-        ...(await ensureReport(statePath, baselineState)),
+        ...(await ensureReport(statePath, baselineState, null, waitExpected)),
       }));
       return 0;
     }
@@ -1947,7 +2018,7 @@ async function main() {
         console.log(JSON.stringify({
           status: mine ? 'started' : 'already_running',
           pid: current.record.pid, agent, mode, spawned: true,
-          ...(await ensureReport(statePath, baselineState)),
+          ...(await ensureReport(statePath, baselineState, null, waitExpected)),
         }));
         return 0;
       }
@@ -1958,7 +2029,7 @@ async function main() {
           status: 'delivered', notificationId: delivered.event.notificationId, agent, mode, spawned: true,
           ...(await ensureReport(statePath, baselineState, {
             sequence: deliveredSequence, notificationId: delivered.event.notificationId,
-          })),
+          }, waitExpected)),
         }));
         return 0;
       }
@@ -2036,6 +2107,39 @@ async function main() {
           : formatMailboxEvent(delivery.event);
         await writeOutput(output);
         await delivery.confirm({ requireAck: true });
+        const deliveryAgent = agentById(config, agent);
+        const deliveryWakeKind = deliveryAgent?.wake?.kind ?? 'session-wait';
+        const pushMode = mode === 'task' && WAKE_KIND_META[deliveryWakeKind]?.category === 'push';
+        if (pushMode) {
+          const rawConfigArg = arg(args, 'config', null);
+          const rawMailboxRootArg = arg(args, 'mailbox-root', null);
+          const wake = deliveryAgent?.wake ?? {};
+          try {
+            await runWakeHook({
+              config,
+              agent,
+              mode,
+              event: delivery.event,
+              mainRoot,
+              watchStateDir: stateDir,
+              workRoot: context.workRoot,
+              ackRetryMs,
+              stopFilePath: stopPathFor(stateDir, mode, agent),
+              stateFilePath: statePathFor(stateDir, mode, agent),
+              watchScriptAbsPosix: WATCH_SCRIPT_ABS_POSIX,
+              passthrough: {
+                configAbs: rawConfigArg ? toPosix(path.resolve(rawConfigArg)) : null,
+                mailboxRootOverrideAbs: rawMailboxRootArg ? toPosix(path.resolve(rawMailboxRootArg)) : null,
+              },
+              runner: createDefaultRunner(),
+              timeoutMs: wake.timeoutMs,
+              minIntervalMs: wake.minIntervalMs,
+              extraArgs: wake.extraArgs,
+              threadId: wake.threadId,
+              binaryPath: wake.binaryPath,
+            });
+          } catch { /* runWakeHook 内部已全 catch，此处双保险 */ }
+        }
         rearmAfterRelease = autoRearm && !(await stopRequested(stateDir, mode, agent));
         return 0;
       }

@@ -187,8 +187,8 @@
 ## 5. 信箱监控（mailbox-watch）
 
 - 主脑与执行者在首次启动和会话恢复时执行 `mailbox-watch.mjs ensure` 拉起**常驻 worker**，
-  **同身份仅一份**；`ensure` 幂等：健康实例返回 `already_running`；缺失或陈旧实例重新布防。
-  注意 `ensure` 只管 worker，**布防闭环还需要会话内受跟踪的 `wait`**（见下）。
+  **同身份仅一份**；`ensure` 幂等：健康实例返回 `already_running`；缺失或陈旧实例重新布防；`ensure` 只拉起常驻 worker，**不会直接唤醒会话**（游离 `wait` 也不唤醒）。
+  唤醒通道分层（名册 agent 的 `wake.kind`，`WAKE_KIND_META` 单一事实源）：`session-wait`（默认）布防闭环还需要会话内受跟踪的 `wait`（见下）；`codex-queue`（push）与显式 `manual-pending` 不挂也不运行 `wait`（`wait` 会被拒 `WATCH_WAIT_NOT_EXPECTED`），仍要求 worker `ensure`（`pending`/`ack` 依赖 worker `confirm` 落盘的 `pendingNotification` 与 `notificationId`）。
 - watcher 每次扫描分配给当前身份的任务及必要归档，比较「上一份已通知快照」推断新增、
   追加、更新、返工、取消、归档与异常消失；不维护永久 seen 名册。一次退出返回综合变化
   列表和当前任务总表，快照只保留活跃链、活跃 notice 与 pending 批次。`task_appended` 的真实含义是
@@ -282,14 +282,16 @@
   （`spawned: true`）。锁仲裁保证不会永久双持；锁文件半写按瞬态重试，稳定损坏才 `WATCH_LOCK_CORRUPT`。
 - **本机成员 watcher 异常的会话级兜底闭环（主脑负责）**：
   ① 先跑 `doctor --json`，结合 `mailbox-watch status` / `pending` 按 `mode + agent` 过滤，区分
-  `worker-only` / `wait-only` / `stopped` / `blocked`；无 blocker 的 worker 缺失可先 `ensure`。
-  自动模式下缺 alive `wait` 才触发会话恢复；人工 `pending` 轮询模式不挂 `wait`，`worker-only` 属预期，
-  仅 worker 缺失/不运行或 pending 无人消费时触发。需要恢复时优先定位该成员的原 Agent 会话。
+  `worker-only` / `wait-only` / `stopped` / `blocked` / `wake-blocked` / `push-failed` / `manual-armed` / `push-armed`；无 blocker 的 worker 缺失可先 `ensure`。
+  各模式以 `doctor` 该成员 `armed` 为闭环判据：自动模式下缺 alive `wait` 才触发会话恢复（session-wait）；push（`codex-queue`）与人工 `pending` 轮询模式不挂 `wait`，`worker-only` 属预期（显式 `manual-pending` 为 `manual-armed`），
+  仅 worker 缺失/不运行或 pending 无人消费时触发；push 的 `wake-blocked` 修 `binaryPath`/核对 `threadId`（必要时在桌面打开该会话），
+  `push-failed` 用 `mailbox-watch.mjs wake --agent <花名>` 补推（只认 `status==='pushed'`；`in_progress`/`throttled` 按 `retryAfterMs` 重查最多 5 次），`WAKE_UNCONSUMED` info 可补推；
+  `manual` 的 `WAKE_PENDING_UNACKED` info 提醒人工成员 `pending → ack`。需要恢复时优先定位该成员的原 Agent 会话。
   ② 仅在用户单独明确授权桌面 GUI 自动化后（不包含在任何「全部默认」或初始化总授权中），主脑可使用
   Computer Use 或同等「能看屏 + 模拟键鼠」能力定位该成员已有会话，按模式提醒：
-  自动模式执行 `ensure` → 读取 `pending` 整批并保存计划/TODO 后 `ack` → 以 ack 返回的 `nextAfterSequence`
+  自动模式（session-wait）执行 `ensure` → 读取 `pending` 整批并保存计划/TODO 后 `ack` → 以 ack 返回的 `nextAfterSequence`
   重挂当前会话受跟踪 `wait`；人工模式执行 `ensure` → `pending` → 保存计划 → `ack`
-  → 继续手动 `pending` 轮询，不挂 `wait`。随后核对 `currentAssignments` 与工作树现状再继续原任务。
+  → 继续手动 `pending` 轮询，不挂 `wait`；push 模式只提醒「跑 `pending` 读任务书干活」，不催挂 `wait`。随后核对 `currentAssignments` 与工作树现状再继续原任务。
   优先恢复原会话，不开重复窗口；主脑不得代成员 ack，也不得借「继续」扩任务、改 R/v、重置、强制换基、
   重做已完成报告或推送。
   ③ 配置/身份/锁/状态损坏（尤其 `WATCH_LOCK_CORRUPT` / `WATCH_STATE_CORRUPT`）或原因不明时停止自动
@@ -297,9 +299,10 @@
   目标 Agent 对话输入区输入；不得向非目标成员会话的 shell/编辑器、不明窗口或终端 shell 提示符输入。
   无能力、未授权、找不到原会话、约 2 分钟或连续 3 次动作无进展时，退为
   一成员一张恢复卡或请用户介入。
-  ④ 发送提醒不等于恢复完成。主脑必须重跑 `doctor --json` / `status` 复核：自动模式以该成员
-  `workerRunning && waitObserved`（`armed`）闭合；人工 `pending` 轮询模式核对 `workerRunning` 与人工
-  轮询已恢复。仍异常就报告具体状态与错误，不得以消息已发送、窗口仍开着或 worker 存在冒充闭环。
+  ④ 发送提醒不等于恢复完成。主脑必须重跑 `doctor --json` / `status` 复核：自动模式（session-wait）以该成员
+  `workerRunning && waitObserved`（`armed`）闭合；push 以 `push-armed`（`armed:true`、`waitExpected:false`，worker 运行 + 通道就绪 + 最近推送无失败）闭合且无 `WATCH_UNEXPECTED_WAIT`；
+  人工 `pending` 轮询模式核对 `workerRunning` 与人工轮询已恢复（显式 `manual-pending` 以 `manual-armed` 闭合，未声明 `wake` 的旧人工约定仍 `worker-only`）。
+  仍异常就报告具体状态与错误，不得以消息已发送、窗口仍开着或 worker 存在冒充闭环。
 - 交接标记自 v0.3.0 起写 **v2 格式**（tmp + rename 原子替换）：`{v:2, state:'handing-over', at, pid,
   reason:null, failedAt:null}`；v0.2.x 写者只有 `{pid, at}`（无 `v` / `state`），新读者归一化为「旧格式」
   （忽略其 `state` / `reason` / `failedAt`，只保留 `pid`）。写失败 best-effort、不阻断换代；v0.3.1 起写失败
@@ -327,7 +330,8 @@
   无标记或标记损坏时为 `null`；旧格式标记归一化为 `state:'handing-over'` + `legacy:true`）与
   `handoverCorrupt`（标记文件存在但不可用）。读取对半写做短重试（v0.2.x 写者用非原子 `writeFile`），
   读取错误（如标记路径被建成目录）按损坏处理、**`status` 不得因此崩溃**，且**不写 stderr**；展示优先级为
-  `stop` 文件 > 锁 running > `handover`（`status` 输出原始字段、不做掩盖）。
+  `stop` 文件 > 锁 running > `handover`（`status` 输出原始字段、不做掩盖）。v0.6.0 起另增量输出只读 `wake`（`{ kind, waitExpected }`，
+  所有身份均返回，取自 `resolveWakeKind`/`WAKE_KIND_META`；`pending` 输出结构不变，旧消费方可忽略）。
 - `ack` 定点操作幂等：已确认 id 返回 exit 0 + `already_acknowledged`；本 watcher 发出过但已被后继批次
   取代的 id 返回 exit 0 + `superseded` 与 `supersededBy`，**不会顺带 ack 后继通知**，主脑读取后继后仍须
   显式 ack 新 id。确认与取代记录各有界保留最近 100 条（`ack` 文件的非当前 pending 副本也会在消费/取代后按约 300s 清理），
@@ -366,6 +370,55 @@
   差分会跳过该回退（不重播旧的 `cancel_requested` 事件），直到下一次真实任务/报告变化再推进。
 - `task_archived` / `report_archived` 属终态生命周期通知：先看 `action_hint` / `currentAssignments`；确无待实施或新任务时
   只需 ack 并以 `ack` 返回的 `nextAfterSequence` 重新 `wait`，无需再做实现工作。
+- **名册 `wake` 配置契约（`teamwork.config.json` 的 agent 可选键，v0.6.0 起）**：三种 `kind` 由 `WAKE_KIND_META`（`scripts/lib/teamwork-config.mjs`）单一事实源定义：
+  `session-wait`（category `session-wait`、`waitExpected:true`、默认）、`codex-queue`（category `push`、`waitExpected:false`、后端 `codex-queue`）、
+  `manual-pending`（category `manual`、`waitExpected:false`）。省略 `wake` 的旧名册规范化结果不含 `wake` 键，与 v0.5.0 深相等；`kind` 一旦发布不改名，
+  消费方按 `category`/`waitExpected` 分派。校验规则（违规 `TeamworkConfigError`）：`wake` 为 plain object；公共允许键 `kind`/`threadId`/`binaryPath`/`extraArgs`/`timeoutMs`/`minIntervalMs`（另放行 `$comment`）；
+  `kind` 必须合法，`session-wait`/`manual-pending` 仅允许 `kind`（规范化恰为 `{kind}`），非 push 携带专属键报错；`subagent` 禁配任何 `wake`，
+  `codex-queue` 仅允许 `role==='executor'`，`manual-pending`/`session-wait` 允许 `executor` 与 `coordinator`；`codex-queue` 必填 `threadId`，
+  匹配 `/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i`（**不限定 v4**，实测 Codex 为 UUIDv7），规范化转小写且**全仓唯一**（跨 `agents` 与 `machines[].agents` 重复抛错）；
+  `binaryPath` 未给或 `""` 等价自动解析（规范化无该键），非空须绝对路径语法（`/`、盘符或 UNC），拒绝相对路径、`\0`/控制字符与 `.cmd/.bat/.ps1` 扩展名（存在性仅运行/体检时检查）；
+  `extraArgs` 为非空字符串数组，任一元素匹配 `/^(--thread|--message|-t|-m)(=|$)/i` 或等于 `'--'` 一律报错（允许 `--resume`、`--remote <url>` 等，`--remote` 须由用户保证不含 token/凭据）；
+  `timeoutMs` 默认 `15000`、`minIntervalMs` 默认 `10000`，仅 `codex-queue` 可配并有整数区间校验。
+  ```jsonc
+  { "id": "codex", "role": "executor", "worktree": "SGXMB-codex",
+    "wake": { "kind": "codex-queue", "threadId": "01a2cb88-d06a-7960-8b8c-864dbeaf6afd", "binaryPath": "", "extraArgs": [], "timeoutMs": 15000, "minIntervalMs": 10000 } }
+  ```
+- **模式切换与跨机语义**：切模式顺序 `stop --agent <id>` → 编辑名册（切回 `session-wait` 只留 `kind` 或删 `wake`）→ 重跑 `init` 更新 `AGENTS.md`
+  → commit 配置与 AGENTS → `ensure`（`session-wait` 按指引挂回 `wait`）；只改名册不重跑 `init` 会继续按旧文案催挂 `wait`。
+  worker 只解析本机机器域身份，不会跨机器代推；运行前与 `doctor` 的本机线程存在性预检兼作跨机误推闸。换会话需改名册 `threadId` 并 commit、重跑 `init`；
+  worker 每次投递换代（`spawnWatcher`）重读配置，新 `threadId` 下次换代生效，需立即生效可 `stop` → `ensure`。
+- **分层布防与 `doctor` 判定（各模式 `armed` 定义）**：`session-wait` 完全沿用既有 `worker-only`/`wait-only` 判定与 warning；`manual-pending`（task 执行者或 report 主脑）`!workerRunning → stopped`，
+  否则 `manual-armed`（`armed = workerRunning`），**永不输出 `worker-only`/`wait-only`**，worker 缺失发 `WATCH_WORKER_NOT_RUNNING`；
+  push（`codex-queue`）永不输出 `worker-only`/`wait-only`，按序判定：只读预检二进制与线程得 `wakeReady` → `!workerRunning` 为 `stopped`/`armed:false`（另 `!wakeReady` 发 `WAKE_CHANNEL_NOT_READY`）
+  → `workerRunning && !wakeReady` 为 `wake-blocked`/`armed:false`（`WAKE_CHANNEL_NOT_READY`，detail 指 `WAKE_BINARY_NOT_FOUND` 或 `WAKE_THREAD_NOT_FOUND`）
+  → 当前 `status` JSON 的 `pending.id` 有记录 `status==='failed'` 或陈旧 `inflight`（`now - spawnAt > timeoutMs + 15000`）为 `push-failed`/`armed:false`（`WAKE_PUSH_FAILED`；陈旧在途 detail 记 `WAKE_CLAIM_STALE_INFLIGHT`）
+  → 否则 `push-armed`/`armed:true`。正交告警/提示（`armed` 不变）：push/manual 出现 `waitObserved===true` 发 `WATCH_UNEXPECTED_WAIT` warning（使 `summary.ok:false`、exit 1）；
+  仅 push 在 `wakeReady && workerRunning && pending.id && record.status==='ok'` 且年龄超 10 分钟发 `WAKE_UNCONSUMED` info（年龄取 `pending.firstNotifiedAt` 否则记录 `at`）；
+  仅 manual 在 `pending.firstNotifiedAt` 有效且超 10 分钟发 `WAKE_PENDING_UNACKED` info；`wake/records` 不可读发 `WAKE_LEDGER_UNREADABLE` info；
+  push 身份只读检查 `wake/<mode>-<agent>.push.lock` 卡死/不可解析发 `WAKE_LOCK_STALE_OR_CORRUPT` warning，卷级标记 `wake/wake-lock-error.json` 发 `WAKE_LOCK_UNSUPPORTED` warning，
+  超龄 `.stale.`/`.release.` 隔离副本发 `WAKE_LOCK_ORPHAN` info；info 只进 `auditNotes` 不影响 exitCode。`doctor` 严格只读（不建目录、不改锁/记录）。
+  `doctor` 身份对象统一新增 `waitExpected` 与 `wake` 摘要（`session-wait` 为 `null`；`manual-pending`/`codex-queue` 含 `kind/waitExpected/threadIdPrefix/binaryReady/threadReady/binaryResolved/lastWakeAt/lastWakeRc/lastWakeStatus`），
+  文本输出新增 `wake-blocked`（推送通道未就绪）、`push-failed`（最近推送失败）后缀与 `waitExpected=`；`mailbox-watch.mjs status` JSON 增量加只读 `wake: { kind, waitExpected }`（所有身份返回，`pending` 结构不变）。
+  未声明 `wake` 的旧配置与默认 `session-wait` 的既有字段取值、`status` 字符串、warning 文案与 `summary.ok`/exitCode 规则保持不变。
+- **外部推送（`codex-queue`）触发与补推**：worker 在 `delivery.confirm({ requireAck: true })` 成功落盘后才触发推送（先落盘后推送，保证醒来后第一次 `pending` 读到本批 `id`）；
+  推送只是叫醒铃：入队成功（queued）不等于已消费（consumed），休眠/断网恢复后队列自消费，极端超时/接管允许至多一条重复短指针（`pending`/`ack` 幂等收敛）；
+  推送异常绝不阻断 `confirm`、不改 worker 换代/退出路径、绝不代 agent `ack`，失败不伤信箱 `pending`。默认 argv `['queue','--thread',threadId,'--message',pointerText, ...extraArgs]`（不含 `--resume`），
+  `spawn(binary, args, { shell:false, windowsHide:true })` 永不拼 shell、不 spawn `.cmd/.bat/.ps1`；二进制按 `wake.binaryPath` → `config.toml` 的 `CODEX_CLI_PATH` → PATH 原生 exe → MSIX WindowsApps → 桌面用户 bin 顺序只读解析
+  （win32 校验 `MZ`，PATH 仅 `.cmd/.bat` 跳过并提示改配 `binaryPath`）；线程预检只认 `session_index.jsonl` 或 `sessions/`/`archived_sessions/` 中精确 `-<threadId>.jsonl`，绝不按 mtime 猜 guardian；
+  按 `notificationId` 落盘记录去重、压制接棒、真实 spawn 限流（`minIntervalMs`）与每身份短互斥锁（`fs.linkSync` 原子发布，不删改他人锁）；`stateDir` 须位于支持硬链接的本地卷（NTFS/ext4/APFS），
+  锁错误写 `wake/wake-lock-error.json` 标记对 `doctor` 可见。补推命令在主仓根 cwd 执行：`node scripts/agentTeamWork/scripts/mailbox-watch.mjs wake --agent <花名> [--force]`，输出单行 JSON：
+  `pushed`/`nothing_pending`/`already_pushed`/`in_progress`/`throttled`/`skipped` 为 exit 0，`failed` 为 exit 1（stderr `watch_error=<code>`）；判成功只认 `status==='pushed'`；`already_pushed` 视为已有在队推送；
+  `in_progress`（`reason` 为 `inflight`/`attempt_superseded`/`commit_deferred`）与 `throttled`（`reason` 为 `min_interval`/`lock_busy`/`lock_corrupt`/`lock_error`）按 `retryAfterMs` 重查/重调，最多 5 次仍不收敛报恢复卡，
+  `lock_corrupt`/`lock_error` 不盲轮询而转恢复卡核处锁文件或卷硬链接支持；`skipped` 带 `code:'WAKE_STOPPED'`。`--force` 只越过 `already_pushed` 窗口判断，不越过 `stopRequested`、新鲜 `in_progress`、`minIntervalMs` 与二进制/线程预检；
+  `--force` 仅 `wake` 子命令允许，`status --force`/`pending --force` 等报 `WATCH_BAD_ARGS`。
+- **唤醒后成员侧闭环与错误码**：`session-wait`：通知 → `ensure` → 读取整批并保存计划 → `ack` → 按 `ack` 返回的 `nextAfterSequence` 重挂受跟踪 `wait`（不按最大序号猜）；交报告/结束回合前确认有 alive `wait`。
+  push：收到 `[agentTeamWork 新任务推送]` 短指针 → 读任务书全文 → 运行指针中的 `pending`（取 `actionableTasks` 与完整 `id`）→ 保存计划 → `ack --notification <完整id>` → 按任务书施工与 `gate-lock` 验收
+  → 原子 `os.replace` 交报告到主仓 `report/` → **正常结束回合，不挂 `wait`**（同线程固定 `threadId` 滚动多轮）。manual：手动 `pending` → 保存计划 → `ack` 轮询。
+  `ack`：`already_acknowledged` 幂等；`superseded` 读 `supersededBy` 并显式 `ack` 新 id；仅未知/伪造 id 报 `WATCH_ACK_MISMATCH`，不盲目循环 ack。
+  错误码：push/manual 身份运行 `wait` 首行即 `WATCH_WAIT_NOT_EXPECTED`（exit 1，优先于 `--after-sequence` 校验与 stop 检查）；`wake` 子命令非 push 身份报 `WAKE_NOT_CONFIGURED`（CLI 直接 stderr `watch_error=WAKE_NOT_CONFIGURED`、exit 1、stdout 为空且不写推送审计；库函数 `executeManualWake` 返回结构化 `failed` 并写审计）；
+  `WAKE_BINARY_NOT_FOUND`/`WAKE_THREAD_NOT_FOUND`/`WAKE_SPAWN_FAILED`/`WAKE_TIMEOUT`/`WAKE_LEDGER_UNREADABLE`/`WATCH_STATE_CORRUPT`/`WATCH_ACK_CORRUPT` 等进入 `failed`（exit 1）；
+  stderr 告警 `WAKE_LOCK_LINK_FAILED`/`WAKE_LOCK_CORRUPT:<锁文件路径>`/`WAKE_SKIP_CLEANUP_FAILED`/`WAKE_SUPPRESSION_WRITE_FAILED` 仅诊断不改变契约 JSON。
 - 执行者身份解析链：CLI 参数 > `TEAMWORK_AGENT` 环境变量 > 树内 `.teamwork-identity.json`
   > 执行树目录名映射。主脑只能由身份文件或主树（强制 host 核验）解析，CLI/环境变量
   不得指定主脑。跨机器布局一律用 `identity.mjs init --agent <花名>` 写身份文件，不靠目录名猜。

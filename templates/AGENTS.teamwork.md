@@ -31,7 +31,7 @@
 
 ## 监控布防
 
-- **自动模式（默认）监控布防（闭环）= 常驻 worker（`ensure`）+ 当前会话受跟踪后台任务 `wait`（唤醒通道），两者缺一不可；
+- **`session-wait`（默认）监控布防（闭环）= 常驻 worker（`ensure`）+ 当前会话受跟踪后台任务 `wait`（唤醒通道），两者缺一不可；
   仅执行 `ensure` 不算布防完成。** `wait` 必须由当前会话的后台任务工具启动（任务列表中可见），
   游离 node 进程不会唤醒会话。
   主脑与各执行者在首次启动和会话恢复时执行
@@ -39,8 +39,19 @@
   watcher 正常事件退出前自动创建继任者，并将通知写入持久 outbox。Agent 将
   `mailbox-watch.mjs wait --after-sequence <已处理序号>` 作为受跟踪后台任务；新通知使 wait
   输出并退出。收到通知后先 ensure，接住整批并保存计划/TODO，再 ack，随后以 ack 返回的 `nextAfterSequence` 重新 wait。
-  人工 `pending` 轮询模式不挂 `wait`，按 pending → 保存计划 → ack 闭环，`worker-only` 属预期。
-- **自动模式结束回合 / 交报告前必检**：在本轮回复结束前，确认会话任务列表里有一条正在运行的
+  人工 `pending` 轮询模式不挂 `wait`，按 pending → 保存计划 → ack 闭环，`worker-only` 属预期（未声明 `wake` 的旧约定）。
+- **唤醒通道分层（名册 agent 的 `wake.kind`，`WAKE_KIND_META` 单一事实源）**：省略 `wake` 等价 `session-wait`；
+  `codex-queue`（push，仅 `executor`，必填全仓唯一 `threadId`；可选 `binaryPath`（建议留空自动解析）/`extraArgs`（安全黑名单）/`timeoutMs`/`minIntervalMs`）；
+  `manual-pending`（只允许 `kind`；`executor`/`coordinator` 可声明）；`subagent` 禁配 `wake`，校验细则见 `docs/protocol.md` §5。
+- **push 与 manual-pending 成员不挂也不运行 `wait`**（该模式 `wait` 会被拒并返回 `WATCH_WAIT_NOT_EXPECTED`）：
+  push 布防 = worker `ensure` + `doctor` 该成员 `push-armed`（`armed:true`、`waitExpected:false`），无需会话 `wait`；
+  收到 `[agentTeamWork 新任务推送]` 后：读任务书全文 → `pending`（取 `actionableTasks` 与完整 `id`）→ 保存计划
+  → 对已读批次 `ack --notification <完整id>` → 按任务书施工与 `gate-lock` 验收 → 原子 `os.replace` 交报告到主仓 `report/`
+  → 正常结束回合不挂 `wait`。推送只是叫醒铃（queued ≠ consumed，休眠/断网恢复后队列自消费）；改 `wake` 须按 `stop --agent` → 编辑名册
+  → `init` → commit 配置与 AGENTS → `ensure` 顺序，否则旧文案会催挂 `wait`。`wake-blocked` 修配置/核对 `threadId`，
+  `push-failed` 用 `mailbox-watch.mjs wake --agent <花名>` 补推（只认 `status==='pushed'`，不盲轮询）；
+  显式声明 `manual-pending` 后 `doctor` 报 `manual-armed`（不再 `worker-only`），按 pending → 保存计划 → ack 轮询，不挂 `wait`。
+- **自动模式（`session-wait`）结束回合 / 交报告前必检**：在本轮回复结束前，确认会话任务列表里有一条正在运行的
   `mailbox-watch.mjs wait --after-sequence <已处理序号>`；刚处理完通知时必须用刚 ack 批次返回的
   `nextAfterSequence` 重挂新的 `wait`（不要按 status 最大序号猜，以免跳过 ack 后并发的新批次）。交完报告而会话内没有 `wait` 在等时，后续任务
   通知只会写进 outbox、不会唤醒会话——而 worker 进程仍然健康，外部健康检查全绿，极易误判为「布防正常」。
@@ -56,18 +67,20 @@
   同身份 worker 多实例按 `stop` → 核实无残留进程 → `ensure` → `pending`/`ack` → `wait` 收敛。同身份 `wait` 默认单活跃租约：遇 `WATCH_CONCURRENT_WAIT_ACTIVE`
   先查已有 waiter pid，不要盲目多挂；确需替换显式加 `--takeover-wait`（旧 wait 以 exit 0 输出 `{"status":"superseded","reason":"wait_takeover","agent":...,"mode":...}` 非通知退出）。执行者在主仓 cwd 调用须显式 `--agent <本人花名>` 或 `--work-root <执行树根>`。
 - **本机成员 watcher 异常兜底闭环（主脑负责）**：先用 `doctor --json` 与 `status`/`pending`
-  按 `mode + agent` 诊断；自动模式缺 alive `wait` 才触发会话恢复，人工模式不挂 `wait`，仅 worker
-  缺失/不运行或 pending 无人消费时触发。无 blocker 的 worker 缺失先 `ensure`；仅在用户单独明确授权
+  按 `mode + agent` 诊断，各模式以 `doctor` 该成员 `armed` 为闭环判据；`session-wait` 缺 alive `wait` 才触发会话恢复，
+  `push`/`manual` 缺 `wait` 不触发恢复也不催挂 `wait`（`push` 另有 `wake-blocked`/`push-failed` 通道告警，`manual` 看 pending 积压）。
+  无 blocker 的 worker 缺失先 `ensure`；`push` 通道 `wake-blocked` 修配置/核对 `threadId`，`push-failed` 用
+  `mailbox-watch.mjs wake --agent <花名>` 补推（判 `status==='pushed'`）；`manual` 积压提醒人工轮询。仅在用户单独明确授权
   桌面 GUI 自动化后（「全部默认」与初始化总授权均不包含），可用 Computer Use 或同等看屏+键鼠能力
-  定位该成员已有会话，按模式提醒：自动模式 `ensure` → 读取 pending 整批并保存计划后 `ack`
+  定位该成员已有会话，按模式提醒：自动模式（session-wait）`ensure` → 读取 pending 整批并保存计划后 `ack`
   → 以 ack 返回的 `nextAfterSequence` 重挂当前会话受跟踪 `wait`；人工模式 `ensure` → pending → 保存计划 → ack
-  → 继续手动 pending 轮询，不挂 `wait`。随后核对 `currentAssignments` 与工作树现状再继续原任务。
+  → 继续手动 pending 轮询，不挂 `wait`；push 模式提醒「跑 `pending` 读任务书干活」（不催挂 `wait`）。随后核对 `currentAssignments` 与工作树现状再继续原任务。
   不得代成员 ack、
   开重复窗口或借恢复扩任务。配置/身份/锁/状态损坏或原因不明时停止自动恢复、保留现场并上报，
   不反复 `ensure` 或注入消息；GUI 每步核对花名、工作树与焦点，仅输入目标 Agent 对话区，禁止非目标
   shell/编辑器、不明窗口或终端 shell 提示符。无能力、未授权、定位失败、约 2 分钟或连续 3 次动作无进展
   则退为一成员一张恢复卡或请用户介入。最后主脑必须重跑 `doctor --json`/`status`：自动模式以该成员
-  `armed` 闭合，人工轮询模式核对 `workerRunning` 与人工 pending；提醒已发送或 worker 存在均不等于恢复完成。
+  `armed` 闭合（各模式 `armed` 定义：session-wait 为 `workerRunning && waitObserved`；push 为 `push-armed`（worker 运行、通道就绪且最近推送无失败）；显式 `manual-pending` 为 `manual-armed`（worker 运行）；未声明 `wake` 的旧人工 `pending` 约定仍 `worker-only`），人工轮询模式核对 `workerRunning` 与人工 pending；提醒已发送或 worker 存在均不等于恢复完成。
 - 定点 ack 幂等：`already_acknowledged` 表示已确认；`superseded` 表示旧批次被取代且未确认后继，
   读取 `supersededBy` 对应批次后仍须显式 ack。只有未知/伪造 id 才报 `WATCH_ACK_MISMATCH`，不得盲目循环 ack。
   ack 返回 `nextAfterSequence`；已落盘 ack 的批次立即从 `pending`/`status.pending` 隐藏。`task_archived`/`report_archived`

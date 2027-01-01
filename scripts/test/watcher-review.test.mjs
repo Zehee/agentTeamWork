@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,6 +16,10 @@ import {
   canonicalMailboxScopeRoot, historicalAcknowledgement, readDeliveryState, readNotificationAfter,
   taskSchedulingSummary, writeAcknowledgement,
 } from '../lib/mailbox-snapshot.mjs';
+import * as wakeW from '../lib/wake.mjs';
+import * as cfgW from '../lib/teamwork-config.mjs';
+import * as snapW from '../lib/mailbox-snapshot.mjs';
+import * as watchW from '../mailbox-watch.mjs';
 
 const scriptsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const watchScript = path.join(scriptsDir, 'mailbox-watch.mjs');
@@ -2689,4 +2694,2793 @@ test('撤回报告之后的新普通报告按 new_report 交付不误判 version
   const d5 = await scanReport(1040);
   assert.ok(!d5 || d5.event.events.every((item) => !(item.action === 'cancel_requested' && item.name === coexistCancel)),
     '普通报告归档回退到已通知过的并存 cancel 回执时不得重播 cancel_requested');
+});
+
+const wkwScriptsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const wkwWatchScript = path.join(wkwScriptsDir, 'mailbox-watch.mjs');
+const wkwThreadV7 = '01a2cb88-d06a-7960-8b8c-864dbeaf6afd';
+const wkwThreadV4 = '3f2a9c1e-5b7d-4e2f-9a1b-2c3d4e5f6a7b';
+const wkwThreadAlt = '4a1b2c3d-5e6f-4a7b-8c9d-0e1f2a3b4c5d';
+
+function wkwNf(suffix) {
+  return `nf-${String(suffix).padStart(20, '0')}`;
+}
+
+function wkwTemp(t, prefix = 'atw-wake-w-') {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 50 }));
+  return root;
+}
+
+function wkwWriteJson(file, data) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+}
+
+function wkwReadJson(file) {
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
+function wkwExpectConfigError(raw, pattern) {
+  let caught = null;
+  try {
+    cfgW.validateTeamworkConfig(raw);
+  } catch (error) {
+    caught = error;
+  }
+  assert.ok(caught, `应抛配置错误：${JSON.stringify(raw)}`);
+  assert.equal(caught instanceof cfgW.TeamworkConfigError, true, `应抛 TeamworkConfigError：${caught?.message}`);
+  if (pattern) assert.match(caught.message, pattern);
+}
+
+function wkwExecCfg(wake) {
+  return { agents: [{ id: 'boss', role: 'coordinator' }, { id: 'neko', role: 'executor', wake }] };
+}
+
+function wkwPushWake(extra = {}) {
+  return { kind: 'codex-queue', threadId: wkwThreadV7, ...extra };
+}
+
+function wkwAckPath(statePath, notificationId) {
+  return path.join(path.dirname(statePath), `${path.basename(statePath, '.json')}.acks`, `${notificationId}.json`);
+}
+
+function wkwPendingState(notificationId, overrides = {}) {
+  return {
+    version: 2,
+    scope: 'scope-a',
+    notifiedSnapshot: { chains: {}, notices: {} },
+    pendingNotification: {
+      id: notificationId,
+      sequence: 1,
+      events: [{ action: 'new_task', chain: 'demo' }],
+      nextRetryAt: 1000,
+    },
+    sequence: 1,
+    ...overrides,
+  };
+}
+
+async function wkwAsyncPending(statePath) {
+  const state = await snapW.readDeliveryState(statePath);
+  const filtered = await snapW.filterAcknowledgedPending(statePath, state);
+  return filtered.pendingNotification;
+}
+
+function wkwAssign(chain, overrides = {}) {
+  return {
+    chain,
+    version: 'R0v0',
+    baseline: null,
+    state: 'active',
+    file: `/mailbox/task/task-${chain}-boss@codex.md`,
+    ...overrides,
+  };
+}
+
+function wkwEvent(action, chain, overrides = {}) {
+  return {
+    action,
+    kind: action.startsWith('notice') ? 'notice' : 'task',
+    chain,
+    name: `task-${chain}-boss@codex.md`,
+    ...overrides,
+  };
+}
+
+function wkwWakeEvent(overrides = {}) {
+  return {
+    notificationId: wkwNf('a1'),
+    previousPending: null,
+    isRetry: false,
+    actionableTasks: [],
+    currentAssignments: [],
+    events: [],
+    freshEvents: [],
+    ...overrides,
+  };
+}
+
+function wkwInflight(notificationId, overrides = {}) {
+  return {
+    v: 1,
+    notificationId,
+    agent: 'codex',
+    mode: 'task',
+    status: 'inflight',
+    decisionReason: 'direct',
+    spawnAt: 50_000,
+    lastSpawnAt: 50_000,
+    at: 50_000,
+    attemptId: 'att-1',
+    pid: 1234,
+    rc: null,
+    durationMs: null,
+    binaryResolved: 'C:/Tools/codex.exe',
+    errorCode: null,
+    ...overrides,
+  };
+}
+
+function wkwPutRecord(watchStateDir, notificationId, record) {
+  const file = wakeW.wakeRecordPathFor(watchStateDir, notificationId);
+  wkwWriteJson(file, record);
+  return file;
+}
+
+function wkwAuditEntries(watchStateDir) {
+  const file = wakeW.wakeAuditPathFor(watchStateDir);
+  if (!fs.existsSync(file)) return [];
+  return fs.readFileSync(file, 'utf8')
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+
+function wkwWakeFixture(t, { wake = wkwPushWake(), extraExecutors = [] } = {}) {
+  const root = wkwTemp(t);
+  const mailboxRoot = path.join(root, 'mailbox');
+  for (const kind of ['task', 'report']) fs.mkdirSync(path.join(mailboxRoot, kind, 'archive'), { recursive: true });
+  const watchStateDir = path.join(root, 'state');
+  fs.mkdirSync(watchStateDir, { recursive: true });
+  const mainRoot = path.join(root, 'repo');
+  fs.mkdirSync(mainRoot, { recursive: true });
+  const workRoot = path.join(root, 'work');
+  fs.mkdirSync(workRoot, { recursive: true });
+  const codexHome = path.join(root, 'codex-home');
+  fs.mkdirSync(codexHome, { recursive: true });
+  const config = {
+    agents: [
+      { id: 'boss', role: 'coordinator' },
+      { id: 'codex', role: 'executor', wake },
+      ...extraExecutors,
+    ],
+  };
+  const fakeBinary = path.join(root, 'fake-codex.exe');
+  fs.writeFileSync(fakeBinary, Buffer.concat([Buffer.from('MZ'), Buffer.from([0x90, 0x00, 0x66, 0x61, 0x6b, 0x65])]));
+  const threadIds = [wake?.threadId, ...extraExecutors.map((agent) => agent.wake?.threadId)].filter(Boolean);
+  if (threadIds.length > 0) {
+    fs.writeFileSync(
+      path.join(codexHome, 'session_index.jsonl'),
+      `${threadIds.map((id) => JSON.stringify({ id })).join('\n')}\n`,
+      'utf8',
+    );
+  }
+  const env = { CODEX_HOME: codexHome, PATH: '', ProgramFiles: path.join(root, 'pf-empty'), LOCALAPPDATA: '' };
+  const scan = (options = {}) => watchW.scanMailboxOnce({
+    mode: 'task', agent: 'codex', mailboxRoot, stateDir: watchStateDir, config, ...options,
+  });
+  const hookOptions = (agent = 'codex', overrides = {}) => {
+    const record = config.agents.find((item) => item.id === agent);
+    return {
+      config,
+      agent,
+      mode: 'task',
+      mainRoot,
+      workRoot,
+      watchStateDir,
+      stopFilePath: path.join(watchStateDir, `task-${agent}.stop`),
+      stateFilePath: path.join(watchStateDir, `task-${agent}.json`),
+      watchScriptAbsPosix: wakeW.toPosixPath(wkwWatchScript),
+      env,
+      homeDir: root,
+      platform: process.platform,
+      arch: process.arch,
+      runner: async () => ({ rc: 0, timedOut: false, durationMs: 5 }),
+      ...(record?.wake?.threadId ? { threadId: record.wake.threadId } : {}),
+      ...(record?.wake?.binaryPath ? { binaryPath: record.wake.binaryPath } : { binaryPath: fakeBinary }),
+      ...overrides,
+    };
+  };
+  return { root, mailboxRoot, watchStateDir, mainRoot, workRoot, codexHome, config, fakeBinary, env, scan, hookOptions };
+}
+
+function wkwWriteTask(fx, name, content = '# task\n') {
+  const file = path.join(fx.mailboxRoot, 'task', name);
+  fs.writeFileSync(file, content, 'utf8');
+  return file;
+}
+
+function wkwWriteReport(fx, name, content = '# report\n') {
+  const file = path.join(fx.mailboxRoot, 'report', name);
+  fs.writeFileSync(file, content, 'utf8');
+  return file;
+}
+
+function wkwArchiveTask(fx, name) {
+  fs.renameSync(path.join(fx.mailboxRoot, 'task', name), path.join(fx.mailboxRoot, 'task', 'archive', name));
+}
+
+function wkwDirectEvent(chain, notificationId) {
+  const name = `task-${chain}-boss@codex.md`;
+  const file = `/mailbox/task/${name}`;
+  const ev = { action: 'new_task', kind: 'task', chain, name };
+  return {
+    notificationId,
+    sequence: 1,
+    mode: 'task',
+    agent: 'codex',
+    directory: '/mailbox/task',
+    isRetry: false,
+    previousPending: null,
+    freshEvents: [ev],
+    fresh: [],
+    events: [ev],
+    actionableTasks: [name],
+    currentAssignments: [{ chain, version: 'R0v0', baseline: null, state: 'active', file }],
+  };
+}
+
+function wkwFakeChild() {
+  const child = new EventEmitter();
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  child.destroyedStdio = [];
+  child.stdout.destroy = () => { child.destroyedStdio.push('stdout'); };
+  child.stderr.destroy = () => { child.destroyedStdio.push('stderr'); };
+  child.killSignals = [];
+  child.kill = (signal) => { child.killSignals.push(signal); return true; };
+  return child;
+}
+
+test('wake 配置：三种 kind 合法、规范化与 WAKE_KIND_META 单一事实源', () => {
+  assert.deepEqual(cfgW.WAKE_KIND_META, {
+    'session-wait': { category: 'session-wait', waitExpected: true, backend: null },
+    'codex-queue': { category: 'push', waitExpected: false, backend: 'codex-queue' },
+    'manual-pending': { category: 'manual', waitExpected: false, backend: null },
+  });
+
+  const plain = cfgW.validateTeamworkConfig({
+    agents: [{ id: 'boss', role: 'coordinator' }, { id: 'neko', role: 'executor' }],
+  });
+  assert.equal('wake' in plain.agents[0], false);
+  assert.deepEqual(plain.agents[1], { id: 'neko', role: 'executor' });
+  assert.equal(Object.prototype.hasOwnProperty.call(plain.agents[1], 'wake'), false);
+  assert.deepEqual(plain, cfgW.validateTeamworkConfig({
+    agents: [{ id: 'boss', role: 'coordinator' }, { id: 'neko', role: 'executor' }],
+  }));
+
+  const sessionWait = cfgW.validateTeamworkConfig({
+    agents: [
+      { id: 'boss', role: 'coordinator', wake: { kind: 'session-wait' } },
+      { id: 'neko', role: 'executor', wake: { kind: 'session-wait' } },
+    ],
+  });
+  assert.deepEqual(sessionWait.agents[0].wake, { kind: 'session-wait' });
+  assert.deepEqual(sessionWait.agents[1].wake, { kind: 'session-wait' });
+
+  const omittedKind = cfgW.validateTeamworkConfig({
+    agents: [
+      { id: 'boss', role: 'coordinator' },
+      { id: 'neko', role: 'executor', wake: { $comment: '省略 kind 视为 session-wait' } },
+    ],
+  });
+  assert.deepEqual(omittedKind.agents[1].wake, { kind: 'session-wait' });
+
+  const manual = cfgW.validateTeamworkConfig({
+    agents: [
+      { id: 'boss', role: 'coordinator', wake: { kind: 'manual-pending' } },
+      { id: 'neko', role: 'executor', wake: { kind: 'manual-pending' } },
+    ],
+  });
+  assert.deepEqual(manual.agents[0].wake, { kind: 'manual-pending' });
+  assert.deepEqual(manual.agents[1].wake, { kind: 'manual-pending' });
+
+  const push = cfgW.validateTeamworkConfig(wkwExecCfg({
+    kind: 'codex-queue',
+    threadId: wkwThreadV7.toUpperCase(),
+    binaryPath: '',
+    extraArgs: [],
+  }));
+  assert.deepEqual(push.agents[1].wake, {
+    kind: 'codex-queue',
+    threadId: wkwThreadV7,
+    timeoutMs: 15000,
+    minIntervalMs: 10000,
+  });
+  assert.deepEqual(Object.keys(push.agents[1].wake), ['kind', 'threadId', 'timeoutMs', 'minIntervalMs']);
+  assert.equal('binaryPath' in push.agents[1].wake, false);
+  assert.equal('extraArgs' in push.agents[1].wake, false);
+
+  for (const threadId of [wkwThreadV4, wkwThreadV7]) {
+    const cfg = cfgW.validateTeamworkConfig(wkwExecCfg({ kind: 'codex-queue', threadId }));
+    assert.equal(cfg.agents[1].wake.threadId, threadId);
+  }
+  const boundaries = cfgW.validateTeamworkConfig(wkwExecCfg({
+    kind: 'codex-queue',
+    threadId: wkwThreadV4,
+    extraArgs: ['--resume'],
+    timeoutMs: 30000,
+    minIntervalMs: 60000,
+  }));
+  assert.deepEqual(boundaries.agents[1].wake, {
+    kind: 'codex-queue',
+    threadId: wkwThreadV4,
+    extraArgs: ['--resume'],
+    timeoutMs: 30000,
+    minIntervalMs: 60000,
+  });
+  const lowerBoundary = cfgW.validateTeamworkConfig(wkwExecCfg({
+    kind: 'codex-queue', threadId: wkwThreadV7, timeoutMs: 1000, minIntervalMs: 0,
+  }));
+  assert.equal(lowerBoundary.agents[1].wake.timeoutMs, 1000);
+  assert.equal(lowerBoundary.agents[1].wake.minIntervalMs, 0);
+
+  for (const binaryPath of ['C:/Tools/codex.exe', 'C:\\Tools\\codex.exe', '\\\\server\\share\\codex.exe', '/usr/local/bin/codex']) {
+    const cfg = cfgW.validateTeamworkConfig(wkwExecCfg({ kind: 'codex-queue', threadId: wkwThreadV7, binaryPath }));
+    assert.equal(cfg.agents[1].wake.binaryPath, binaryPath);
+  }
+});
+
+test('wake 配置：抛错矩阵（键/角色/kind/threadId 全仓重复/binaryPath/extraArgs/数值越界）', () => {
+  wkwExpectConfigError(wkwExecCfg({ kind: 'session-wait', foo: 1 }), /未知字段/);
+  wkwExpectConfigError(wkwExecCfg({ kind: 'codex-queue', threadId: wkwThreadV7, foo: 1 }), /未知字段/);
+  wkwExpectConfigError(wkwExecCfg({ kind: 'codex-push' }), /kind 必须是/);
+  wkwExpectConfigError(wkwExecCfg('codex-queue'), /必须是对象/);
+  wkwExpectConfigError(wkwExecCfg([]), /必须是对象/);
+  wkwExpectConfigError({ agents: [{ id: 'boss', role: 'coordinator' }, { id: 'neko', role: 'executor', wake: null }] }, /必须是对象/);
+
+  for (const kind of ['session-wait', 'manual-pending']) {
+    wkwExpectConfigError(wkwExecCfg({ kind, threadId: wkwThreadV7 }), /仅允许 kind/);
+    wkwExpectConfigError(wkwExecCfg({ kind, binaryPath: '/usr/local/bin/codex' }), /仅允许 kind/);
+    wkwExpectConfigError(wkwExecCfg({ kind, timeoutMs: 5000 }), /仅允许 kind/);
+    wkwExpectConfigError(wkwExecCfg({ kind, minIntervalMs: 0 }), /仅允许 kind/);
+  }
+
+  for (const wake of [{ kind: 'session-wait' }, { kind: 'codex-queue', threadId: wkwThreadV7 }]) {
+    wkwExpectConfigError({
+      agents: [{ id: 'boss', role: 'coordinator' }, { id: 'sub', role: 'subagent', wake }],
+    }, /subagent 禁止声明 wake/);
+  }
+  wkwExpectConfigError({
+    agents: [{ id: 'boss', role: 'coordinator', wake: { kind: 'codex-queue', threadId: wkwThreadV7 } }],
+  }, /codex-queue 仅允许 role=executor/);
+
+  wkwExpectConfigError(wkwExecCfg({ kind: 'codex-queue' }), /threadId/);
+  wkwExpectConfigError(wkwExecCfg({ kind: 'codex-queue', threadId: 'not-a-uuid' }), /threadId/);
+  wkwExpectConfigError(wkwExecCfg({ kind: 'codex-queue', threadId: '01a2cb88-d06a-7960-8b8c-864dbeaf6af' }), /threadId/);
+
+  wkwExpectConfigError({
+    agents: [
+      { id: 'boss', role: 'coordinator' },
+      { id: 'neko', role: 'executor', wake: { kind: 'codex-queue', threadId: wkwThreadV7 } },
+      { id: 'puma', role: 'executor', wake: { kind: 'codex-queue', threadId: wkwThreadV7.toUpperCase() } },
+    ],
+  }, /全仓重复/);
+
+  wkwExpectConfigError({
+    machines: [
+      {
+        id: 'm1',
+        host: 'h1',
+        agents: [
+          { id: 'boss1', role: 'coordinator' },
+          { id: 'neko', role: 'executor', wake: { kind: 'codex-queue', threadId: wkwThreadV7 } },
+        ],
+      },
+      {
+        id: 'm2',
+        host: 'h2',
+        agents: [
+          { id: 'boss2', role: 'coordinator' },
+          { id: 'puma', role: 'executor', wake: { kind: 'codex-queue', threadId: wkwThreadV7.toUpperCase() } },
+        ],
+      },
+    ],
+  }, /全仓重复/);
+  const federatedOk = cfgW.validateTeamworkConfig({
+    machines: [
+      {
+        id: 'm1',
+        host: 'h1',
+        agents: [
+          { id: 'boss1', role: 'coordinator' },
+          { id: 'neko', role: 'executor', wake: { kind: 'codex-queue', threadId: wkwThreadV7 } },
+        ],
+      },
+      {
+        id: 'm2',
+        host: 'h2',
+        agents: [
+          { id: 'boss2', role: 'coordinator' },
+          { id: 'puma', role: 'executor', wake: { kind: 'codex-queue', threadId: wkwThreadV4 } },
+        ],
+      },
+    ],
+  });
+  assert.equal(federatedOk.machines[1].agents[1].wake.threadId, wkwThreadV4);
+
+  for (const binaryPath of [
+    'codex.exe',
+    './tools/codex.exe',
+    'tools\\codex.exe',
+    'C:/tools/\u0001codex.exe',
+    'C:/tools/\u0000codex.exe',
+    'C:/tools/codex.cmd',
+    'C:/tools/CODEX.CMD',
+    'C:/tools/codex.BAT',
+    'C:/tools/codex.ps1',
+    '/usr/bin/codex.CMD',
+    123,
+  ]) {
+    wkwExpectConfigError(wkwExecCfg({ kind: 'codex-queue', threadId: wkwThreadV7, binaryPath }), /binaryPath/);
+  }
+
+  for (const extraArgs of [
+    ['--thread'],
+    ['--thread=abc'],
+    ['--message'],
+    ['--message=hi'],
+    ['-t'],
+    ['-m'],
+    ['-t=1'],
+    ['-m=2'],
+    ['--'],
+    [''],
+    ['--resume\0x'],
+    [123],
+    ['--resume', null],
+  ]) {
+    wkwExpectConfigError(wkwExecCfg({ kind: 'codex-queue', threadId: wkwThreadV7, extraArgs }), /extraArgs/);
+  }
+
+  for (const timeoutMs of [999, 30001, 1500.5, '15000']) {
+    wkwExpectConfigError(wkwExecCfg({ kind: 'codex-queue', threadId: wkwThreadV7, timeoutMs }), /timeoutMs/);
+  }
+  for (const minIntervalMs of [-1, 60001, 1.5, '1000']) {
+    wkwExpectConfigError(wkwExecCfg({ kind: 'codex-queue', threadId: wkwThreadV7, minIntervalMs }), /minIntervalMs/);
+  }
+});
+
+test('resolveWakeKind / resolveWaitExpected：task 与 report 口径、subagent 与未知身份安全回退', () => {
+  const config = cfgW.validateTeamworkConfig({
+    agents: [
+      { id: 'boss', role: 'coordinator', wake: { kind: 'manual-pending' } },
+      { id: 'codex', role: 'executor', wake: { kind: 'codex-queue', threadId: wkwThreadV7 } },
+      { id: 'manual', role: 'executor', wake: { kind: 'manual-pending' } },
+      { id: 'neko', role: 'executor' },
+      { id: 'sw', role: 'executor', wake: { kind: 'session-wait' } },
+    ],
+  });
+  assert.equal(cfgW.resolveWakeKind(config, 'task', 'codex'), 'codex-queue');
+  assert.equal(cfgW.resolveWaitExpected(config, 'task', 'codex'), false);
+  assert.equal(cfgW.resolveWakeKind(config, 'report', 'codex'), 'session-wait');
+  assert.equal(cfgW.resolveWaitExpected(config, 'report', 'codex'), true);
+  assert.equal(cfgW.resolveWakeKind(config, 'task', 'manual'), 'manual-pending');
+  assert.equal(cfgW.resolveWaitExpected(config, 'task', 'manual'), false);
+  assert.equal(cfgW.resolveWakeKind(config, 'task', 'neko'), 'session-wait');
+  assert.equal(cfgW.resolveWaitExpected(config, 'task', 'neko'), true);
+  assert.equal(cfgW.resolveWakeKind(config, 'task', 'sw'), 'session-wait');
+  assert.equal(cfgW.resolveWaitExpected(config, 'task', 'sw'), true);
+  assert.equal(cfgW.resolveWakeKind(config, 'task', 'boss'), 'session-wait');
+  assert.equal(cfgW.resolveWaitExpected(config, 'task', 'boss'), true);
+  assert.equal(cfgW.resolveWakeKind(config, 'report', 'boss'), 'manual-pending');
+  assert.equal(cfgW.resolveWaitExpected(config, 'report', 'boss'), false);
+
+  const coordSessionWait = cfgW.validateTeamworkConfig({
+    agents: [{ id: 'boss', role: 'coordinator', wake: { kind: 'session-wait' } }],
+  });
+  assert.equal(cfgW.resolveWakeKind(coordSessionWait, 'report', 'boss'), 'session-wait');
+  assert.equal(cfgW.resolveWaitExpected(coordSessionWait, 'report', 'boss'), true);
+
+  const coordUndeclared = cfgW.validateTeamworkConfig({
+    agents: [{ id: 'boss', role: 'coordinator' }],
+  });
+  assert.equal(cfgW.resolveWakeKind(coordUndeclared, 'report', 'boss'), 'session-wait');
+  assert.equal(cfgW.resolveWaitExpected(coordUndeclared, 'report', 'boss'), true);
+
+  const rawCfg = {
+    agents: [
+      { id: 'boss', role: 'coordinator', wake: { kind: 'codex-queue' } },
+      { id: 'sub', role: 'subagent', wake: { kind: 'manual-pending' } },
+    ],
+  };
+  assert.equal(cfgW.resolveWakeKind(rawCfg, 'report', 'boss'), 'session-wait');
+  assert.equal(cfgW.resolveWaitExpected(rawCfg, 'report', 'boss'), true);
+  assert.equal(cfgW.resolveWakeKind(rawCfg, 'task', 'sub'), 'session-wait');
+  assert.equal(cfgW.resolveWaitExpected(rawCfg, 'task', 'sub'), true);
+  assert.equal(cfgW.resolveWakeKind(rawCfg, 'report', 'sub'), 'session-wait');
+  assert.equal(cfgW.resolveWakeKind(rawCfg, 'task', 'ghost'), 'session-wait');
+  assert.equal(cfgW.resolveWaitExpected(rawCfg, 'task', 'ghost'), true);
+  assert.equal(cfgW.resolveWakeKind(rawCfg, 'unknown-mode', 'boss'), 'session-wait');
+  assert.equal(cfgW.resolveWaitExpected(rawCfg, 'unknown-mode', 'boss'), true);
+  assert.equal(cfgW.resolveWakeKind(null, 'task', 'codex'), 'session-wait');
+  assert.equal(cfgW.resolveWaitExpected(null, 'task', 'codex'), true);
+});
+
+test('readPendingStateSync：与异步对拍（ENOENT/legacy/未 ack/有效 ack 不改磁盘）+ 同步实现守卫', async (t) => {
+  const fn = snapW.readPendingStateSync;
+  assert.equal(typeof fn, 'function');
+  assert.equal(/\bawait\b/.test(fn.toString()), false, 'readPendingStateSync 不得含 await');
+
+  const root = wkwTemp(t);
+  const missingPath = path.join(root, 'missing', 'task-neko.json');
+  const syncMissing = fn(missingPath);
+  assert.equal(syncMissing instanceof Promise, false);
+  assert.equal(typeof syncMissing?.then, 'undefined');
+  assert.equal(syncMissing.version, 2);
+  assert.equal(syncMissing.pendingNotification, null);
+  assert.equal(syncMissing.sequence, 0);
+  assert.equal(await wkwAsyncPending(missingPath), null);
+
+  const legacyPath = path.join(root, 'legacy', 'task-neko.json');
+  wkwWriteJson(legacyPath, { version: 1, files: ['task-demo-boss@neko.md'] });
+  assert.equal(fn(legacyPath).pendingNotification, null);
+  assert.equal(await wkwAsyncPending(legacyPath), null);
+
+  const id = wkwNf('0123456789abcdef0123');
+  const pendingPath = path.join(root, 'pending', 'task-neko.json');
+  wkwWriteJson(pendingPath, wkwPendingState(id));
+  const syncPending = fn(pendingPath);
+  const asyncPending = await wkwAsyncPending(pendingPath);
+  assert.equal(syncPending.pendingNotification.id, id);
+  assert.deepEqual(syncPending.pendingNotification, asyncPending);
+
+  const ackPath = wkwAckPath(pendingPath, id);
+  wkwWriteJson(ackPath, { notificationId: id, sequence: 1 });
+  const beforeBytes = fs.readFileSync(pendingPath);
+  assert.equal(fn(pendingPath).pendingNotification, null);
+  assert.equal(await wkwAsyncPending(pendingPath), null);
+  assert.equal(Buffer.compare(fs.readFileSync(pendingPath), beforeBytes), 0, '只读出口不得修改磁盘 state');
+  assert.equal(fs.existsSync(ackPath), true, '只读出口不得删除 ack 文件');
+
+  const watchSrc = fs.readFileSync(wkwWatchScript, 'utf8');
+  assert.equal(
+    watchSrc.split('next: ensureNextHint(sequence, pendingId, pendingSequence)').length - 1,
+    1,
+    'next 只应由 ensureReport 统一生成，避免多处重复字面量',
+  );
+});
+
+test('readPendingStateSync：异常对拍（损坏 ack/不匹配/ack 目录/state 读错/坏 JSON/坏 schema）', async (t) => {
+  const root = wkwTemp(t);
+  const id = wkwNf('0123456789abcdef0123');
+  const make = (label, pendingId = id) => {
+    const statePath = path.join(root, label, 'task-neko.json');
+    wkwWriteJson(statePath, wkwPendingState(pendingId));
+    return statePath;
+  };
+  const bothErrors = async (statePath) => {
+    let syncErr = null;
+    let asyncErr = null;
+    try { snapW.readPendingStateSync(statePath); } catch (error) { syncErr = error; }
+    try { await wkwAsyncPending(statePath); } catch (error) { asyncErr = error; }
+    assert.ok(syncErr, '同步侧应抛错');
+    assert.ok(asyncErr, '异步侧应抛错');
+    return { syncErr, asyncErr };
+  };
+
+  const corruptPath = make('corrupt-ack');
+  fs.mkdirSync(path.dirname(wkwAckPath(corruptPath, id)), { recursive: true });
+  fs.writeFileSync(wkwAckPath(corruptPath, id), '{half', 'utf8');
+  let pair = await bothErrors(corruptPath);
+  assert.equal(pair.syncErr.code, 'WATCH_ACK_CORRUPT');
+  assert.equal(pair.asyncErr.code, 'WATCH_ACK_CORRUPT');
+
+  const mismatchPath = make('mismatch-ack');
+  wkwWriteJson(wkwAckPath(mismatchPath, id), { notificationId: wkwNf('ff') });
+  pair = await bothErrors(mismatchPath);
+  assert.equal(pair.syncErr.code, 'WATCH_ACK_MISMATCH');
+  assert.equal(pair.asyncErr.code, 'WATCH_ACK_MISMATCH');
+
+  const ackDirPath = make('ack-dir');
+  fs.mkdirSync(wkwAckPath(ackDirPath, id), { recursive: true });
+  pair = await bothErrors(ackDirPath);
+  assert.equal(pair.syncErr.code, 'WATCH_ACK_CORRUPT');
+  assert.equal(pair.asyncErr.code, 'WATCH_ACK_CORRUPT');
+
+  const stateDirPath = path.join(root, 'state-dir', 'task-neko.json');
+  fs.mkdirSync(stateDirPath, { recursive: true });
+  pair = await bothErrors(stateDirPath);
+  assert.ok(typeof pair.syncErr.code === 'string' && pair.syncErr.code.length > 0, `state 目录读错应保留原始 errno：${pair.syncErr.code}`);
+  assert.equal(pair.syncErr.code, pair.asyncErr.code);
+
+  const badJsonPath = make('bad-json');
+  fs.writeFileSync(badJsonPath, '{half', 'utf8');
+  pair = await bothErrors(badJsonPath);
+  assert.equal(pair.syncErr.code ?? 'WATCH_STATE_CORRUPT', 'WATCH_STATE_CORRUPT');
+  assert.equal(
+    pair.syncErr.code ?? 'WATCH_STATE_CORRUPT',
+    pair.asyncErr.code ?? 'WATCH_STATE_CORRUPT',
+  );
+
+  const badSchemaPath = make('bad-schema');
+  fs.writeFileSync(badSchemaPath, JSON.stringify({ version: 2, scope: 'x' }), 'utf8');
+  pair = await bothErrors(badSchemaPath);
+  assert.equal(pair.syncErr.code ?? 'WATCH_STATE_CORRUPT', 'WATCH_STATE_CORRUPT');
+  assert.equal(
+    pair.syncErr.code ?? 'WATCH_STATE_CORRUPT',
+    pair.asyncErr.code ?? 'WATCH_STATE_CORRUPT',
+  );
+});
+
+test('hasHandledRecord 与 mergeLastSpawnAt 矩阵', () => {
+  const now = 1_000_000;
+  const timeoutMs = 15_000;
+  assert.equal(wakeW.hasHandledRecord({ status: 'ok' }, now, timeoutMs), true);
+  assert.equal(wakeW.hasHandledRecord({ status: 'skip' }, now, timeoutMs), true);
+  assert.equal(wakeW.hasHandledRecord({ status: 'failed' }, now, timeoutMs), false);
+  assert.equal(wakeW.hasHandledRecord({ status: 'inflight', spawnAt: now - timeoutMs - wakeW.WAKE_INFLIGHT_GRACE_MS }, now, timeoutMs), true);
+  assert.equal(wakeW.hasHandledRecord({ status: 'inflight', spawnAt: now - timeoutMs - wakeW.WAKE_INFLIGHT_GRACE_MS - 1 }, now, timeoutMs), false);
+  assert.equal(wakeW.hasHandledRecord({ status: 'inflight', spawnAt: now }, now, timeoutMs), true);
+  assert.equal(wakeW.hasHandledRecord({ status: 'inflight' }, now, timeoutMs), false);
+  assert.equal(wakeW.hasHandledRecord({ status: 'inflight', spawnAt: '100' }, now, timeoutMs), false);
+  assert.equal(wakeW.hasHandledRecord({ status: 'inflight', spawnAt: Number.NaN }, now, timeoutMs), false);
+  assert.equal(wakeW.hasHandledRecord({ status: 'other' }, now, timeoutMs), false);
+  assert.equal(wakeW.hasHandledRecord({}, now, timeoutMs), false);
+  assert.equal(wakeW.hasHandledRecord(null, now, timeoutMs), false);
+  assert.equal(wakeW.hasHandledRecord(undefined, now, timeoutMs), false);
+  assert.equal(wakeW.hasHandledRecord([], now, timeoutMs), false);
+  assert.equal(wakeW.hasHandledRecord('ok', now, timeoutMs), false);
+
+  assert.equal(wakeW.mergeLastSpawnAt({ lastSpawnAt: 500, spawnAt: 300 }, 400), 500);
+  assert.equal(wakeW.mergeLastSpawnAt({ spawnAt: 300 }, 700), 700);
+  assert.equal(wakeW.mergeLastSpawnAt({ lastSpawnAt: null, spawnAt: 'x' }, 250), 250);
+  assert.equal(wakeW.mergeLastSpawnAt(null, 123), 123);
+  assert.equal(wakeW.mergeLastSpawnAt(null, null), null);
+  assert.equal(wakeW.mergeLastSpawnAt({ lastSpawnAt: Number.NaN, spawnAt: Infinity }, undefined), null);
+  assert.equal(wakeW.mergeLastSpawnAt({}, null), null);
+  assert.equal(wakeW.mergeLastSpawnAt([], 55), 55);
+  assert.equal(wakeW.mergeLastSpawnAt({ lastSpawnAt: 900 }, null), 900);
+});
+
+test('decideAutoWake：直接开工 action 矩阵、多条合并与非触发事件 skip', () => {
+  const now = 1_000_000;
+  for (const action of ['new_task', 'task_rework', 'task_reopened', 'task_appended']) {
+    const assign = wkwAssign('beta');
+    const extra = action === 'task_appended' ? { schedulable: true } : {};
+    const ev = wkwEvent(action, 'beta', extra);
+    const event = wkwWakeEvent({
+      actionableTasks: ['task-beta-boss@codex.md'],
+      currentAssignments: [assign],
+      events: [ev],
+      freshEvents: [ev],
+    });
+    const d = wakeW.decideAutoWake({ event, suppressionEntries: [], now });
+    assert.equal(d.decision, 'push', action);
+    assert.equal(d.reason, 'direct', action);
+    assert.deepEqual(d.targetFiles, [assign.file], action);
+    assert.deepEqual(d.nextSuppressionEntries, [], action);
+  }
+
+  const beta = wkwAssign('beta');
+  const gamma = wkwAssign('gamma');
+  const evBeta = wkwEvent('new_task', 'beta');
+  const evGamma = wkwEvent('task_rework', 'gamma');
+  const merged = wakeW.decideAutoWake({
+    event: wkwWakeEvent({
+      actionableTasks: ['task-beta-boss@codex.md', 'task-gamma-boss@codex.md'],
+      currentAssignments: [beta, gamma],
+      events: [evBeta, evGamma],
+      freshEvents: [evBeta, evGamma],
+    }),
+    suppressionEntries: [],
+    now,
+  });
+  assert.equal(merged.decision, 'push');
+  assert.equal(merged.reason, 'direct');
+  assert.deepEqual(merged.targetFiles, [beta.file, gamma.file]);
+
+  const delta = wkwAssign('delta');
+  const evUpdated = wkwEvent('task_updated', 'delta');
+  const updatedNotActionable = wakeW.decideAutoWake({
+    event: wkwWakeEvent({
+      actionableTasks: [],
+      currentAssignments: [delta],
+      events: [evUpdated],
+      freshEvents: [evUpdated],
+    }),
+    suppressionEntries: [],
+    now,
+  });
+  assert.equal(updatedNotActionable.decision, 'push');
+  assert.equal(updatedNotActionable.reason, 'direct');
+  assert.deepEqual(updatedNotActionable.targetFiles, [delta.file]);
+
+  const updatedActionable = wakeW.decideAutoWake({
+    event: wkwWakeEvent({
+      actionableTasks: ['task-delta-boss@codex.md'],
+      currentAssignments: [delta],
+      events: [evUpdated],
+      freshEvents: [evUpdated],
+    }),
+    suppressionEntries: [],
+    now,
+  });
+  assert.equal(updatedActionable.decision, 'push');
+  assert.deepEqual(updatedActionable.targetFiles, [delta.file]);
+
+  const cancelled = wkwAssign('delta', { state: 'cancel_requested' });
+  const cancelledUpdated = wakeW.decideAutoWake({
+    event: wkwWakeEvent({
+      actionableTasks: ['task-delta-boss@codex.md'],
+      currentAssignments: [cancelled],
+      events: [evUpdated],
+      freshEvents: [evUpdated],
+    }),
+    suppressionEntries: [],
+    now,
+  });
+  assert.equal(cancelledUpdated.decision, 'skip');
+
+  const reviewAssign = wkwAssign('review');
+  const evReview = wkwEvent('new_task', 'review');
+  const reviewNotActionable = wakeW.decideAutoWake({
+    event: wkwWakeEvent({
+      actionableTasks: [],
+      currentAssignments: [reviewAssign],
+      events: [evReview],
+      freshEvents: [evReview],
+    }),
+    suppressionEntries: [],
+    now,
+  });
+  assert.equal(reviewNotActionable.decision, 'skip');
+  assert.equal(reviewNotActionable.reason, 'no_actionable_event');
+
+  for (const action of ['notice_added', 'report_archived', 'mailbox_problem', 'task_archived', 'mutated_without_version_bump']) {
+    const assign = wkwAssign('other');
+    const ev = { action, kind: 'task', chain: 'other', name: 'task-other-boss@codex.md' };
+    const d = wakeW.decideAutoWake({
+      event: wkwWakeEvent({
+        actionableTasks: ['task-other-boss@codex.md'],
+        currentAssignments: [assign],
+        events: [ev],
+        freshEvents: [ev],
+      }),
+      suppressionEntries: [],
+      now,
+    });
+    assert.equal(d.decision, 'skip', action);
+    assert.equal(d.reason, 'no_actionable_event', action);
+    assert.deepEqual(d.targetFiles, [], action);
+    assert.deepEqual(d.nextSuppressionEntries, [], action);
+  }
+});
+
+test('decideAutoWake：排队压制（task_appended schedulable:false）与 task_updated 阻塞不误推', () => {
+  const now = 2_000_000;
+  const aFile = 'task-alpha-boss@codex.md';
+  const bFile = 'task-beta-boss@codex.md';
+  const cFile = 'task-gamma-boss@codex.md';
+  const a = wkwAssign('alpha');
+  const b = wkwAssign('beta');
+  const c = wkwAssign('gamma');
+
+  const appendB = wkwEvent('task_appended', 'beta', { schedulable: false, blockingChains: ['alpha'] });
+  const appended = wakeW.decideAutoWake({
+    event: wkwWakeEvent({
+      actionableTasks: [aFile, bFile],
+      currentAssignments: [a, b],
+      events: [appendB],
+      freshEvents: [appendB],
+    }),
+    suppressionEntries: [],
+    now,
+  });
+  assert.equal(appended.decision, 'skip');
+  assert.equal(appended.reason, 'no_actionable_event');
+  assert.deepEqual(appended.targetFiles, []);
+  assert.deepEqual(appended.nextSuppressionEntries, [{ chain: 'beta', blockingChains: ['alpha'], suppressedAt: now }]);
+
+  const supB = [{ chain: 'beta', blockingChains: ['alpha'], suppressedAt: 1 }];
+  const updB = wkwEvent('task_updated', 'beta');
+  const blockedUpdate = wakeW.decideAutoWake({
+    event: wkwWakeEvent({
+      actionableTasks: [aFile, bFile],
+      currentAssignments: [a, b],
+      events: [updB],
+      freshEvents: [updB],
+    }),
+    suppressionEntries: supB,
+    now,
+  });
+  assert.equal(blockedUpdate.decision, 'skip');
+  assert.deepEqual(blockedUpdate.nextSuppressionEntries, [{ chain: 'beta', blockingChains: ['alpha'], suppressedAt: 1 }]);
+
+  const updC = wkwEvent('task_updated', 'gamma');
+  const independent = wakeW.decideAutoWake({
+    event: wkwWakeEvent({
+      actionableTasks: [aFile, bFile],
+      currentAssignments: [a, b, c],
+      events: [updB, updC],
+      freshEvents: [updB, updC],
+    }),
+    suppressionEntries: supB,
+    now,
+  });
+  assert.equal(independent.decision, 'push');
+  assert.equal(independent.reason, 'direct');
+  assert.deepEqual(independent.targetFiles, [c.file]);
+  assert.deepEqual(independent.nextSuppressionEntries, [{ chain: 'beta', blockingChains: ['alpha'], suppressedAt: 1 }]);
+
+  const dropped = wakeW.decideAutoWake({
+    event: wkwWakeEvent({
+      actionableTasks: [],
+      currentAssignments: [a],
+      events: [],
+      freshEvents: [],
+    }),
+    suppressionEntries: [
+      { chain: 'alpha', blockingChains: ['x'], suppressedAt: 5 },
+      { chain: 'beta', blockingChains: ['alpha'], suppressedAt: 6 },
+    ],
+    now,
+  });
+  assert.equal(dropped.decision, 'skip');
+  assert.deepEqual(dropped.nextSuppressionEntries, []);
+
+  const aCancelled = wkwAssign('alpha', { state: 'cancel_requested' });
+  const releasedByCancel = wakeW.decideAutoWake({
+    event: wkwWakeEvent({
+      actionableTasks: [bFile],
+      currentAssignments: [aCancelled, b],
+      events: [updB],
+      freshEvents: [updB],
+    }),
+    suppressionEntries: supB,
+    now,
+  });
+  assert.equal(releasedByCancel.decision, 'push');
+  assert.equal(releasedByCancel.reason, 'direct');
+  assert.deepEqual(releasedByCancel.targetFiles, [b.file]);
+  assert.deepEqual(releasedByCancel.nextSuppressionEntries, []);
+  assert.equal(cFile.includes('gamma'), true);
+});
+
+test('decideAutoWake：handoff 硬前提矩阵（notice/无关归档/追加/归档/撤回/vanished/双阻塞）', () => {
+  const now = 3_000_000;
+  const bFile = 'task-beta-boss@codex.md';
+  const a = wkwAssign('alpha');
+  const b = wkwAssign('beta');
+  const c = wkwAssign('gamma');
+  const dAssign = wkwAssign('delta');
+  const supB = (blocking = ['alpha']) => [{ chain: 'beta', blockingChains: blocking, suppressedAt: 7 }];
+  const baseEvent = (events, overrides = {}) => wkwWakeEvent({
+    actionableTasks: [bFile],
+    currentAssignments: [a, b, c, dAssign],
+    events,
+    freshEvents: events,
+    ...overrides,
+  });
+
+  const notice = { action: 'notice_added', kind: 'notice', chain: 'notice-1', name: 'task-alpha-boss@codex-notice.md' };
+  let d = wakeW.decideAutoWake({ event: baseEvent([notice]), suppressionEntries: supB(), now });
+  assert.equal(d.decision, 'skip');
+  assert.deepEqual(d.nextSuppressionEntries, supB());
+
+  const archivedDelta = wkwEvent('task_archived', 'delta');
+  d = wakeW.decideAutoWake({ event: baseEvent([archivedDelta]), suppressionEntries: supB(), now });
+  assert.equal(d.decision, 'skip');
+  assert.deepEqual(d.nextSuppressionEntries, supB());
+
+  const appendC = wkwEvent('task_appended', 'gamma', { schedulable: false, blockingChains: ['beta'] });
+  d = wakeW.decideAutoWake({
+    event: baseEvent([appendC], { actionableTasks: [bFile, 'task-gamma-boss@codex.md'] }),
+    suppressionEntries: supB(),
+    now,
+  });
+  assert.equal(d.decision, 'skip');
+  assert.deepEqual(d.nextSuppressionEntries.map((entry) => entry.chain).sort(), ['beta', 'gamma']);
+  assert.equal(d.nextSuppressionEntries.find((entry) => entry.chain === 'beta').blockingChains.join(','), 'alpha');
+
+  const archivedA = wkwEvent('task_archived', 'alpha');
+  d = wakeW.decideAutoWake({ event: baseEvent([archivedA]), suppressionEntries: supB(), now });
+  assert.equal(d.decision, 'push');
+  assert.equal(d.reason, 'handoff');
+  assert.deepEqual(d.targetFiles, [b.file]);
+  assert.deepEqual(d.nextSuppressionEntries, []);
+  const afterHandoffSupp = d.nextSuppressionEntries;
+
+  const cancelA = wkwEvent('cancel_requested', 'alpha');
+  d = wakeW.decideAutoWake({
+    event: baseEvent([cancelA], { currentAssignments: [wkwAssign('alpha', { state: 'cancel_requested' }), b, c, dAssign] }),
+    suppressionEntries: supB(),
+    now,
+  });
+  assert.equal(d.decision, 'push');
+  assert.equal(d.reason, 'handoff');
+  assert.deepEqual(d.targetFiles, [b.file]);
+  assert.deepEqual(d.nextSuppressionEntries, []);
+
+  d = wakeW.decideAutoWake({
+    event: baseEvent([wkwEvent('task_archived', 'delta'), wkwEvent('task_archived', 'epsilon')]),
+    suppressionEntries: afterHandoffSupp,
+    now,
+  });
+  assert.equal(d.decision, 'skip');
+  assert.deepEqual(d.targetFiles, []);
+
+  d = wakeW.decideAutoWake({
+    event: baseEvent([wkwEvent('task_archived', 'gamma')]),
+    suppressionEntries: [],
+    now,
+  });
+  assert.equal(d.decision, 'skip');
+  assert.deepEqual(d.targetFiles, []);
+
+  d = wakeW.decideAutoWake({
+    event: baseEvent([wkwEvent('task_vanished', 'alpha', { abnormal: true })]),
+    suppressionEntries: supB(),
+    now,
+  });
+  assert.equal(d.decision, 'skip');
+  assert.deepEqual(d.targetFiles, []);
+  assert.deepEqual(d.nextSuppressionEntries, supB());
+
+  const twoBlockers = supB(['alpha', 'delta']);
+  d = wakeW.decideAutoWake({
+    event: baseEvent([archivedA], { actionableTasks: [bFile, 'task-delta-boss@codex.md'] }),
+    suppressionEntries: twoBlockers,
+    now,
+  });
+  assert.equal(d.decision, 'skip');
+  assert.equal(d.nextSuppressionEntries.length, 1);
+  assert.deepEqual(d.nextSuppressionEntries[0].blockingChains, ['alpha', 'delta']);
+
+  d = wakeW.decideAutoWake({
+    event: baseEvent([archivedDelta], { actionableTasks: [bFile, 'task-delta-boss@codex.md'] }),
+    suppressionEntries: twoBlockers,
+    now,
+  });
+  assert.equal(d.decision, 'push');
+  assert.equal(d.reason, 'handoff');
+  assert.deepEqual(d.targetFiles, [b.file]);
+  assert.deepEqual(d.nextSuppressionEntries, []);
+});
+
+test('decideAutoWake：mixed 批次同时含 handoff B 与 direct C', () => {
+  const now = 4_000_000;
+  const bFile = 'task-beta-boss@codex.md';
+  const a = wkwAssign('alpha');
+  const b = wkwAssign('beta');
+  const c = wkwAssign('gamma');
+  const archivedA = wkwEvent('task_archived', 'alpha');
+  const updC = wkwEvent('task_updated', 'gamma');
+  const supB = [{ chain: 'beta', blockingChains: ['alpha'], suppressedAt: 9 }];
+
+  for (const actionableTasks of [[bFile], [bFile, 'task-gamma-boss@codex.md']]) {
+    const d = wakeW.decideAutoWake({
+      event: wkwWakeEvent({
+        actionableTasks,
+        currentAssignments: [a, b, c],
+        events: [archivedA, updC],
+        freshEvents: [archivedA, updC],
+      }),
+      suppressionEntries: supB,
+      now,
+    });
+    assert.equal(d.decision, 'push');
+    assert.equal(d.reason, 'mixed');
+    assert.deepEqual(d.targetFiles, [b.file, c.file]);
+    assert.deepEqual(d.nextSuppressionEntries, []);
+  }
+});
+
+test('decideAutoWake：previousHasRecord 选源与 isRetry 统一算法', () => {
+  const now = 5_000_000;
+  const bFile = 'task-beta-boss@codex.md';
+  const gamma = wkwAssign('gamma');
+  const newC = wkwEvent('new_task', 'gamma');
+  const notice = { action: 'notice_added', kind: 'notice', chain: 'notice-1', name: 'task-x-boss@codex-notice.md' };
+  const base = {
+    actionableTasks: ['task-gamma-boss@codex.md'],
+    currentAssignments: [gamma],
+    events: [notice, newC],
+    freshEvents: [notice],
+  };
+
+  let d = wakeW.decideAutoWake({
+    event: wkwWakeEvent({ ...base, previousPending: wkwNf('b1') }),
+    previousHasRecord: true,
+    now,
+  });
+  assert.equal(d.decision, 'skip');
+
+  d = wakeW.decideAutoWake({
+    event: wkwWakeEvent({ ...base, previousPending: wkwNf('b1') }),
+    previousHasRecord: false,
+    now,
+  });
+  assert.equal(d.decision, 'push');
+  assert.equal(d.reason, 'direct');
+  assert.deepEqual(d.targetFiles, [gamma.file]);
+
+  d = wakeW.decideAutoWake({
+    event: wkwWakeEvent({ ...base, previousPending: null }),
+    previousHasRecord: true,
+    now,
+  });
+  assert.equal(d.decision, 'push');
+  assert.deepEqual(d.targetFiles, [gamma.file]);
+
+  d = wakeW.decideAutoWake({
+    event: wkwWakeEvent({ ...base, previousPending: wkwNf('b1') }),
+    now,
+  });
+  assert.equal(d.decision, 'skip', 'previousHasRecord 缺省为 true');
+
+  const a = wkwAssign('alpha');
+  const b = wkwAssign('beta');
+  const archivedA = wkwEvent('task_archived', 'alpha');
+  d = wakeW.decideAutoWake({
+    event: wkwWakeEvent({
+      previousPending: wkwNf('b2'),
+      isRetry: true,
+      freshEvents: [],
+      events: [archivedA],
+      actionableTasks: [bFile],
+      currentAssignments: [a, b],
+    }),
+    suppressionEntries: [{ chain: 'beta', blockingChains: ['alpha'], suppressedAt: 3 }],
+    previousHasRecord: false,
+    now,
+  });
+  assert.equal(d.decision, 'push');
+  assert.equal(d.reason, 'handoff');
+  assert.deepEqual(d.targetFiles, [b.file]);
+  assert.deepEqual(d.nextSuppressionEntries, []);
+});
+
+test('acquirePushMutex：基础互斥、损坏锁不删、陈旧接管、ABA 归位与释放 token 不符', (t) => {
+  const root = wkwTemp(t);
+  const stateDir = path.join(root, 'state');
+  const lockPath = wakeW.wakePushLockPathFor(stateDir, 'task', 'codex');
+  const wakeDir = path.dirname(lockPath);
+  const leftovers = () => fs.readdirSync(wakeDir).filter((name) => name.includes('.tmp.') || name.includes('.stale.') || name.includes('.release.'));
+
+  const first = wakeW.acquirePushMutex(stateDir, 'task', 'codex');
+  assert.equal(first.ok, true);
+  assert.equal(first.lockPath, lockPath);
+  assert.equal(typeof first.release, 'function');
+  const lockJson = wkwReadJson(lockPath);
+  assert.equal(lockJson.token, first.token);
+  assert.equal(typeof lockJson.at, 'number');
+
+  const busy = wakeW.acquirePushMutex(stateDir, 'task', 'codex', { maxWaitMs: 0 });
+  assert.equal(busy.ok, false);
+  assert.equal(busy.reason, 'lock_busy');
+
+  first.release();
+  assert.equal(fs.existsSync(lockPath), false);
+  first.release();
+  assert.equal(fs.existsSync(lockPath), false);
+
+  const again = wakeW.acquirePushMutex(stateDir, 'task', 'codex');
+  assert.equal(again.ok, true);
+  again.release();
+  assert.equal(fs.existsSync(lockPath), false);
+
+  fs.writeFileSync(lockPath, '{half', 'utf8');
+  const corrupt = wakeW.acquirePushMutex(stateDir, 'task', 'codex', { maxWaitMs: 50 });
+  assert.equal(corrupt.ok, false);
+  assert.equal(corrupt.reason, 'lock_corrupt');
+  assert.equal(fs.readFileSync(lockPath, 'utf8'), '{half');
+  wkwWriteJson(lockPath, { at: 123 });
+  const missingToken = wakeW.acquirePushMutex(stateDir, 'task', 'codex', { maxWaitMs: 50 });
+  assert.equal(missingToken.ok, false);
+  assert.equal(missingToken.reason, 'lock_corrupt');
+  assert.deepEqual(wkwReadJson(lockPath), { at: 123 });
+  fs.rmSync(lockPath, { force: true });
+
+  const fixedNow = 10_000_000;
+  wkwWriteJson(lockPath, { pid: 1, token: 'T0', at: fixedNow - 60_000 });
+  const taken = wakeW.acquirePushMutex(stateDir, 'task', 'codex', { hooks: { now: () => fixedNow } });
+  assert.equal(taken.ok, true);
+  assert.notEqual(taken.token, 'T0');
+  assert.equal(wkwReadJson(lockPath).token, taken.token);
+  assert.deepEqual(leftovers(), []);
+  taken.release();
+  assert.equal(fs.existsSync(lockPath), false);
+
+  wkwWriteJson(lockPath, { pid: 1, token: 'T0', at: fixedNow - 60_000 });
+  let observed = null;
+  const aba = wakeW.acquirePushMutex(stateDir, 'task', 'codex', {
+    maxWaitMs: 0,
+    hooks: {
+      now: () => fixedNow,
+      beforeStaleTakeover(lockFile, token) {
+        observed = token;
+        wkwWriteJson(lockFile, { pid: 2, token: 'T1', at: fixedNow });
+      },
+    },
+  });
+  assert.equal(observed, 'T0');
+  assert.equal(aba.ok, false);
+  assert.equal(aba.reason, 'lock_busy');
+  const afterAba = wkwReadJson(lockPath);
+  assert.equal(afterAba.token, 'T1');
+  assert.deepEqual(leftovers(), []);
+  fs.rmSync(lockPath, { force: true });
+
+  const holder = wakeW.acquirePushMutex(stateDir, 'task', 'codex');
+  assert.equal(holder.ok, true);
+  wkwWriteJson(lockPath, { pid: 99, token: 'T1-other', at: Date.now() });
+  holder.release();
+  assert.equal(fs.existsSync(lockPath), true);
+  assert.equal(wkwReadJson(lockPath).token, 'T1-other');
+  assert.deepEqual(leftovers(), []);
+  fs.rmSync(lockPath, { force: true });
+});
+
+test('acquirePushMutex：EEXIST 无 tmp 残留、linkSync 非 EEXIST 失败标记闭环、ENOSPC never-throw', (t) => {
+  const root = wkwTemp(t);
+  const stateDir = path.join(root, 'state');
+  const lockPath = wakeW.wakePushLockPathFor(stateDir, 'task', 'codex');
+  const wakeDir = path.dirname(lockPath);
+  const tmpLeftovers = () => fs.readdirSync(wakeDir).filter((name) => name.includes('.tmp.'));
+
+  const held = wakeW.acquirePushMutex(stateDir, 'task', 'codex');
+  assert.equal(held.ok, true);
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const busy = wakeW.acquirePushMutex(stateDir, 'task', 'codex', { maxWaitMs: 0 });
+    assert.equal(busy.ok, false);
+    assert.equal(busy.reason, 'lock_busy');
+  }
+  assert.deepEqual(tmpLeftovers(), []);
+  held.release();
+
+  const errors = [];
+  const originalError = console.error;
+  console.error = (...args) => { errors.push(args.map(String).join(' ')); };
+  try {
+    for (const code of ['EPERM', 'ENOTSUP']) {
+      const agent = `codex-${code.toLowerCase()}`;
+      const injected = {
+        ...fs,
+        linkSync() {
+          const error = new Error(`injected ${code}`);
+          error.code = code;
+          throw error;
+        },
+      };
+      const res = wakeW.acquirePushMutex(stateDir, 'task', agent, { fsImpl: injected });
+      assert.equal(res.ok, false);
+      assert.equal(res.reason, 'lock_error');
+      assert.equal(res.code, code);
+      const markerPath = wakeW.wakeLockErrorPathFor(stateDir);
+      assert.equal(fs.existsSync(markerPath), true, '非 EEXIST 失败应写共享标记文件');
+      const marker = wkwReadJson(markerPath);
+      assert.equal(marker.code, code);
+      assert.equal(marker.agent, agent);
+      assert.equal(marker.mode, 'task');
+      assert.equal(typeof marker.at, 'number');
+      assert.equal(fs.existsSync(wakeW.wakePushLockPathFor(stateDir, 'task', agent)), false, '不得回退创建非原子锁');
+    }
+  } finally {
+    console.error = originalError;
+  }
+  assert.ok(errors.some((line) => line.includes('WAKE_LOCK_LINK_FAILED')), errors.join('\n'));
+  assert.deepEqual(tmpLeftovers(), []);
+
+  const recovered = wakeW.acquirePushMutex(stateDir, 'task', 'codex');
+  assert.equal(recovered.ok, true);
+  assert.equal(fs.existsSync(wakeW.wakeLockErrorPathFor(stateDir)), false, '成功取锁应清除共享标记');
+  recovered.release();
+
+  const openFail = {
+    ...fs,
+    openSync(target, ...rest) {
+      if (String(target).includes('.tmp.')) {
+        const error = new Error('disk full');
+        error.code = 'ENOSPC';
+        throw error;
+      }
+      return fs.openSync(target, ...rest);
+    },
+  };
+  const resOpen = wakeW.acquirePushMutex(stateDir, 'task', 'codex', { fsImpl: openFail });
+  assert.equal(resOpen.ok, false);
+  assert.equal(resOpen.reason, 'lock_error');
+  assert.equal(resOpen.code, 'ENOSPC');
+  assert.equal(fs.existsSync(lockPath), false);
+  assert.deepEqual(tmpLeftovers(), []);
+
+  const openedFds = [];
+  const writeFail = {
+    ...fs,
+    openSync(target, ...rest) {
+      const fd = fs.openSync(target, ...rest);
+      if (String(target).includes('.tmp.')) openedFds.push(fd);
+      return fd;
+    },
+    writeFileSync(target, ...rest) {
+      if (typeof target === 'number' && openedFds.includes(target)) {
+        const error = new Error('disk full');
+        error.code = 'ENOSPC';
+        throw error;
+      }
+      return fs.writeFileSync(target, ...rest);
+    },
+  };
+  const resWrite = wakeW.acquirePushMutex(stateDir, 'task', 'codex', { fsImpl: writeFail });
+  assert.equal(resWrite.ok, false);
+  assert.equal(resWrite.reason, 'lock_error');
+  assert.equal(resWrite.code, 'ENOSPC');
+  assert.equal(fs.existsSync(lockPath), false);
+  assert.deepEqual(tmpLeftovers(), []);
+  for (const fd of openedFds) {
+    assert.throws(() => fs.fstatSync(fd), (error) => error.code === 'EBADF');
+  }
+});
+
+test('completePushAttempt：ok/failed/timedOut/旧 attemptId 不符提交矩阵', (t) => {
+  const root = wkwTemp(t);
+  const stateDir = path.join(root, 'state');
+  const lockPathFor = () => wakeW.wakePushLockPathFor(stateDir, 'task', 'codex');
+
+  const idOk = wkwNf('a1');
+  let file = wkwPutRecord(stateDir, idOk, wkwInflight(idOk));
+  let res = wakeW.completePushAttempt({
+    watchStateDir: stateDir, mode: 'task', agent: 'codex', notificationId: idOk, attemptId: 'att-1',
+    binaryResolved: 'C:/Tools/codex.exe',
+    outcome: { rc: 0, timedOut: false, spawnError: null, durationMs: 123 },
+    now: 60_000,
+  });
+  assert.deepEqual(res, { committed: true, ok: true, errorCode: null });
+  let record = wkwReadJson(file);
+  assert.equal(record.status, 'ok');
+  assert.equal(record.rc, 0);
+  assert.equal(record.durationMs, 123);
+  assert.equal(record.at, 60_000);
+  assert.equal(record.attemptId, 'att-1');
+  assert.equal(record.lastSpawnAt, 50_000);
+  assert.equal(record.spawnAt, 50_000);
+  assert.equal(record.errorCode, null);
+  assert.equal(fs.existsSync(lockPathFor()), false, '提交后必须释放互斥锁');
+
+  const idFail = wkwNf('a2');
+  file = wkwPutRecord(stateDir, idFail, wkwInflight(idFail));
+  res = wakeW.completePushAttempt({
+    watchStateDir: stateDir, mode: 'task', agent: 'codex', notificationId: idFail, attemptId: 'att-1',
+    binaryResolved: 'C:/Tools/codex.exe',
+    outcome: { rc: 1, timedOut: false, spawnError: null, durationMs: 50 },
+    now: 61_000,
+  });
+  assert.deepEqual(res, { committed: true, ok: false, errorCode: 'WAKE_SPAWN_FAILED' });
+  record = wkwReadJson(file);
+  assert.equal(record.status, 'failed');
+  assert.equal(record.rc, 1);
+  assert.equal(record.errorCode, 'WAKE_SPAWN_FAILED');
+  assert.equal(record.attemptId, 'att-1');
+  assert.equal(record.spawnAt, 50_000);
+  assert.equal(record.lastSpawnAt, 50_000);
+  assert.equal(fs.existsSync(lockPathFor()), false);
+
+  const idTimeout = wkwNf('a3');
+  file = wkwPutRecord(stateDir, idTimeout, wkwInflight(idTimeout));
+  res = wakeW.completePushAttempt({
+    watchStateDir: stateDir, mode: 'task', agent: 'codex', notificationId: idTimeout, attemptId: 'att-1',
+    binaryResolved: 'C:/Tools/codex.exe',
+    outcome: { rc: null, timedOut: true, spawnError: null, durationMs: 15_000 },
+    now: 62_000,
+  });
+  assert.deepEqual(res, { committed: true, ok: false, errorCode: 'WAKE_TIMEOUT' });
+  record = wkwReadJson(file);
+  assert.equal(record.status, 'failed');
+  assert.equal(record.errorCode, 'WAKE_TIMEOUT');
+  assert.equal(record.rc, null);
+  assert.equal(fs.existsSync(lockPathFor()), false);
+
+  const idSpawnError = wkwNf('a4');
+  file = wkwPutRecord(stateDir, idSpawnError, wkwInflight(idSpawnError));
+  res = wakeW.completePushAttempt({
+    watchStateDir: stateDir, mode: 'task', agent: 'codex', notificationId: idSpawnError, attemptId: 'att-1',
+    binaryResolved: 'C:/Tools/codex.exe',
+    outcome: { rc: 0, timedOut: false, spawnError: 'ENOENT', durationMs: 8 },
+    now: 62_500,
+  });
+  assert.deepEqual(res, { committed: true, ok: false, errorCode: 'WAKE_SPAWN_FAILED' });
+  assert.equal(fs.existsSync(lockPathFor()), false);
+
+  const idSuperseded = wkwNf('a5');
+  file = wkwPutRecord(stateDir, idSuperseded, wkwInflight(idSuperseded, { attemptId: 'att-2', status: 'ok', at: 77_000 }));
+  const beforeBytes = fs.readFileSync(file, 'utf8');
+  res = wakeW.completePushAttempt({
+    watchStateDir: stateDir, mode: 'task', agent: 'codex', notificationId: idSuperseded, attemptId: 'att-1',
+    binaryResolved: 'C:/Tools/codex.exe',
+    outcome: { rc: 0, timedOut: false, spawnError: null, durationMs: 1 },
+    now: 63_000,
+  });
+  assert.deepEqual(res, { committed: false, reason: 'attempt_superseded', currentStatus: 'ok' });
+  assert.equal(fs.readFileSync(file, 'utf8'), beforeBytes, '被接管不得覆盖记录');
+  assert.equal(fs.existsSync(lockPathFor()), false);
+
+  const idMissing = wkwNf('a6');
+  res = wakeW.completePushAttempt({
+    watchStateDir: stateDir, mode: 'task', agent: 'codex', notificationId: idMissing, attemptId: 'att-1',
+    binaryResolved: 'C:/Tools/codex.exe',
+    outcome: { rc: 0, timedOut: false, spawnError: null, durationMs: 1 },
+    now: 64_000,
+  });
+  assert.equal(res.committed, false);
+  assert.equal(res.reason, 'attempt_superseded');
+  assert.equal(res.currentStatus, null);
+  assert.equal(fs.existsSync(wakeW.wakeRecordPathFor(stateDir, idMissing)), false);
+  assert.equal(fs.existsSync(lockPathFor()), false);
+});
+
+test('completePushAttempt：损坏记录、rename 注入 commit_error 与后继 skip 清理异常吞掉', (t) => {
+  const root = wkwTemp(t);
+  const stateDir = path.join(root, 'state');
+  const lockPathFor = () => wakeW.wakePushLockPathFor(stateDir, 'task', 'codex');
+  const leftTmp = (dir) => (fs.existsSync(dir) ? fs.readdirSync(dir).filter((name) => name.includes('.tmp.')) : []);
+
+  const idCorrupt = wkwNf('b1');
+  const corruptFile = wakeW.wakeRecordPathFor(stateDir, idCorrupt);
+  fs.mkdirSync(path.dirname(corruptFile), { recursive: true });
+  fs.writeFileSync(corruptFile, '{half', 'utf8');
+  let res = wakeW.completePushAttempt({
+    watchStateDir: stateDir, mode: 'task', agent: 'codex', notificationId: idCorrupt, attemptId: 'att-1',
+    binaryResolved: 'C:/Tools/codex.exe',
+    outcome: { rc: 0, timedOut: false, spawnError: null, durationMs: 1 },
+    now: 70_000,
+  });
+  assert.equal(res.committed, false);
+  assert.equal(res.reason, 'commit_error');
+  assert.equal(fs.readFileSync(corruptFile, 'utf8'), '{half', '损坏记录不得被覆盖');
+  assert.equal(fs.existsSync(lockPathFor()), false);
+
+  const idRename = wkwNf('b2');
+  const renameRecord = wkwPutRecord(stateDir, idRename, wkwInflight(idRename));
+  const failingFs = {
+    ...fs,
+    renameSync(from, to) {
+      if (path.resolve(String(to)) === path.resolve(renameRecord)) {
+        const error = new Error('injected rename failure');
+        error.code = 'EIO';
+        throw error;
+      }
+      return fs.renameSync(from, to);
+    },
+  };
+  res = wakeW.completePushAttempt({
+    watchStateDir: stateDir, mode: 'task', agent: 'codex', notificationId: idRename, attemptId: 'att-1',
+    binaryResolved: 'C:/Tools/codex.exe',
+    outcome: { rc: 0, timedOut: false, spawnError: null, durationMs: 1 },
+    fsImpl: failingFs,
+    now: 71_000,
+  });
+  assert.equal(res.committed, false);
+  assert.equal(res.reason, 'commit_error');
+  assert.equal(res.code, 'EIO');
+  assert.equal(wkwReadJson(renameRecord).status, 'inflight');
+  assert.equal(fs.existsSync(lockPathFor()), false, 'rename 注入抛错也必须放锁');
+  assert.deepEqual(leftTmp(path.dirname(renameRecord)), []);
+
+  const idBadState = wkwNf('b3');
+  const stateFile = path.join(stateDir, 'task-codex.json');
+  wkwPutRecord(stateDir, idBadState, wkwInflight(idBadState));
+  const badStateFile = path.join(stateDir, 'bad-state.json');
+  fs.writeFileSync(badStateFile, '{bad state', 'utf8');
+  const cleanupErrors = [];
+  const originalError = console.error;
+  console.error = (...args) => { cleanupErrors.push(args.map(String).join(' ')); };
+  try {
+    res = wakeW.completePushAttempt({
+      watchStateDir: stateDir, mode: 'task', agent: 'codex', notificationId: idBadState, attemptId: 'att-1',
+      binaryResolved: 'C:/Tools/codex.exe',
+      stateFilePath: badStateFile,
+      outcome: { rc: 1, timedOut: false, spawnError: null, durationMs: 2 },
+      now: 72_000,
+    });
+  } finally {
+    console.error = originalError;
+  }
+  assert.deepEqual(res, { committed: true, ok: false, errorCode: 'WAKE_SPAWN_FAILED' });
+  assert.equal(wkwReadJson(wakeW.wakeRecordPathFor(stateDir, idBadState)).status, 'failed');
+  assert.ok(cleanupErrors.some((line) => line.includes('WAKE_SKIP_CLEANUP_FAILED')), cleanupErrors.join('\n'));
+
+  const idNewPending = wkwNf('b4');
+  const idOldPending = wkwNf('b5');
+  wkwWriteJson(stateFile, wkwPendingState(idNewPending));
+  const skipFile = wkwPutRecord(stateDir, idNewPending, {
+    v: 1, notificationId: idNewPending, agent: 'codex', mode: 'task', status: 'skip', spawnAt: null, lastSpawnAt: null, at: 1,
+  });
+  wkwPutRecord(stateDir, idOldPending, wkwInflight(idOldPending));
+  const unlinkFs = {
+    ...fs,
+    unlinkSync(target, ...rest) {
+      if (path.resolve(String(target)) === path.resolve(skipFile)) {
+        const error = new Error('enoent');
+        error.code = 'ENOENT';
+        throw error;
+      }
+      return fs.unlinkSync(target, ...rest);
+    },
+  };
+  const silentErrors = [];
+  console.error = (...args) => { silentErrors.push(args.map(String).join(' ')); };
+  try {
+    res = wakeW.completePushAttempt({
+      watchStateDir: stateDir, mode: 'task', agent: 'codex', notificationId: idOldPending, attemptId: 'att-1',
+      binaryResolved: 'C:/Tools/codex.exe',
+      stateFilePath: stateFile,
+      outcome: { rc: 1, timedOut: false, spawnError: null, durationMs: 3 },
+      fsImpl: unlinkFs,
+      now: 73_000,
+    });
+  } finally {
+    console.error = originalError;
+  }
+  assert.deepEqual(res, { committed: true, ok: false, errorCode: 'WAKE_SPAWN_FAILED' });
+  assert.equal(wkwReadJson(wakeW.wakeRecordPathFor(stateDir, idOldPending)).status, 'failed');
+  assert.equal(fs.existsSync(skipFile), true);
+  assert.equal(silentErrors.some((line) => line.includes('WAKE_SKIP_CLEANUP_FAILED')), false);
+  assert.equal(fs.existsSync(lockPathFor()), false);
+});
+
+test('runWakeHook：confirm 落盘后 direct 推送、argv/指针文本与 ok 后 isRetry 短路', async (t) => {
+  const fx = wkwWakeFixture(t);
+  const taskFile = wkwWriteTask(fx, 'task-beta-boss@codex.md');
+  const t0 = Date.now();
+  const delivery = await fx.scan({ now: t0 });
+  assert.ok(delivery, '首次扫描应产生投递');
+  const event = delivery.event;
+  await delivery.confirm({ requireAck: true });
+
+  const calls = [];
+  const runner = async (binary, argv, options) => {
+    const pending = snapW.readPendingStateSync(path.join(fx.watchStateDir, 'task-codex.json')).pendingNotification;
+    calls.push({ binary, argv, options, pendingId: pending?.id ?? null });
+    return { rc: 0, timedOut: false, durationMs: 12 };
+  };
+  const result = await wakeW.runWakeHook(fx.hookOptions('codex', { event, now: t0, runner }));
+  assert.equal(result.result, 'pushed');
+  assert.equal(result.action, 'spawn');
+  assert.equal(result.reason, 'direct');
+  assert.deepEqual(result.targetFiles, [taskFile]);
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].binary, fx.fakeBinary);
+  assert.equal(calls[0].pendingId, event.notificationId, 'runner 被调时 pending 必须已由 confirm 落盘');
+  assert.equal(Array.isArray(calls[0].argv), true);
+  assert.deepEqual(calls[0].argv.slice(0, 4), ['queue', '--thread', wkwThreadV7, '--message']);
+  assert.equal(calls[0].argv.length, 5, '未配 extraArgs 时默认 argv 恰好 5 项（无 --resume）');
+  const text = calls[0].argv[4];
+  assert.equal(text.includes(taskFile) || text.includes(wakeW.toPosixPath(taskFile)), true, '指针文本应含任务书路径');
+  assert.equal(text.includes('task-beta-boss@codex.md'), true);
+  assert.equal(text.includes('mailbox-watch.mjs'), true);
+  assert.equal(text.includes('--work-root'), true);
+  assert.equal(text.includes('--state-dir'), true);
+  assert.equal(text.includes('lib/wake.mjs'), false, '指针脚本路径不得指向 lib/wake.mjs');
+  assert.equal(calls[0].options.timeoutMs, 15000);
+
+  const record = wkwReadJson(wakeW.wakeRecordPathFor(fx.watchStateDir, event.notificationId));
+  assert.equal(record.status, 'ok');
+  assert.equal(record.rc, 0);
+  assert.equal(record.decisionReason, 'direct');
+  assert.equal(typeof record.attemptId, 'string');
+  assert.ok(record.attemptId.length > 0);
+  assert.equal(record.spawnAt, t0);
+  assert.equal(record.lastSpawnAt, t0);
+  const audit = wkwAuditEntries(fx.watchStateDir);
+  const lastAudit = audit.at(-1);
+  assert.equal(lastAudit.result, 'pushed');
+  assert.equal(lastAudit.trigger, 'auto');
+  assert.equal(lastAudit.triggerReason, 'direct');
+  assert.equal(lastAudit.notificationId, event.notificationId);
+
+  const retryDelivery = await fx.scan({ now: t0 + 61_000, ackRetryMs: 60_000 });
+  assert.ok(retryDelivery, '超过 ackRetryMs 应产生重投');
+  assert.equal(retryDelivery.event.isRetry, true);
+  assert.equal(retryDelivery.event.notificationId, event.notificationId);
+  const retryResult = await wakeW.runWakeHook(fx.hookOptions('codex', { event: retryDelivery.event, now: t0 + 61_000, runner }));
+  assert.equal(retryResult.result, 'short_circuit');
+  assert.equal(retryResult.reason, 'retry_already_recorded');
+  assert.equal(calls.length, 1, '批次已落 ok 记录后 isRetry 不得再次 spawn');
+
+  const fxExtra = wkwWakeFixture(t, { wake: wkwPushWake({ extraArgs: ['--resume'] }) });
+  wkwWriteTask(fxExtra, 'task-beta-boss@codex.md');
+  const deliveryExtra = await fxExtra.scan({ now: Date.now() });
+  await deliveryExtra.confirm({ requireAck: true });
+  const extraCalls = [];
+  const extraRunner = async (binary, argv) => {
+    extraCalls.push(argv);
+    return { rc: 0, timedOut: false, durationMs: 3 };
+  };
+  const extraResult = await wakeW.runWakeHook(fxExtra.hookOptions('codex', { event: deliveryExtra.event, runner: extraRunner }));
+  assert.equal(extraResult.result, 'pushed');
+  assert.equal(extraCalls.length, 1);
+  assert.deepEqual(extraCalls[0].slice(0, 4), ['queue', '--thread', wkwThreadV7, '--message']);
+  assert.equal(extraCalls[0].length, 6);
+  assert.equal(extraCalls[0][5], '--resume');
+});
+
+test('runWakeHook：排队压制写 skip 记录与压制表，60s 重投 0 次 runner', async (t) => {
+  const fx = wkwWakeFixture(t);
+  wkwWriteTask(fx, 'task-alpha-boss@codex.md');
+  const t0 = Date.now();
+  const first = await fx.scan({ now: t0 });
+  assert.ok(first);
+  await first.confirm();
+
+  wkwWriteTask(fx, 'task-beta-boss@codex.md');
+  const t1 = t0 + 1000;
+  const second = await fx.scan({ now: t1 });
+  assert.ok(second);
+  assert.equal(second.event.isRetry, false);
+  assert.equal(
+    second.event.freshEvents.some((entry) => entry.action === 'task_appended' && entry.chain === 'beta'),
+    true,
+    '第二个任务应作为 task_appended 到达',
+  );
+  await second.confirm({ requireAck: true });
+
+  const calls = [];
+  const runner = async (...args) => {
+    calls.push(args);
+    return { rc: 0, timedOut: false, durationMs: 1 };
+  };
+  const result = await wakeW.runWakeHook(fx.hookOptions('codex', { event: second.event, now: t1, runner }));
+  assert.equal(result.action, 'skip');
+  assert.equal(result.result, 'skip');
+  assert.equal(result.reason, 'no_actionable_event');
+  assert.equal(calls.length, 0);
+
+  const record = wkwReadJson(wakeW.wakeRecordPathFor(fx.watchStateDir, second.event.notificationId));
+  assert.equal(record.status, 'skip');
+  assert.equal(record.spawnAt, null);
+  assert.equal(record.lastSpawnAt, null);
+  assert.equal(record.decisionReason, 'no_actionable_event');
+  assert.equal(record.attemptId, null);
+  const suppression = wakeW.readSuppressionEntries(fx.watchStateDir, 'task', 'codex');
+  assert.equal(suppression.corrupt, false);
+  assert.equal(suppression.entries.length, 1);
+  assert.equal(suppression.entries[0].chain, 'beta');
+  assert.deepEqual(suppression.entries[0].blockingChains, ['alpha']);
+  const audit = wkwAuditEntries(fx.watchStateDir);
+  assert.equal(audit.at(-1).result, 'skip');
+  assert.equal(audit.at(-1).notificationId, second.event.notificationId);
+
+  const retry = await fx.scan({ now: t1 + 61_000, ackRetryMs: 60_000 });
+  assert.ok(retry);
+  assert.equal(retry.event.isRetry, true);
+  assert.equal(retry.event.notificationId, second.event.notificationId);
+  const retryResult = await wakeW.runWakeHook(fx.hookOptions('codex', { event: retry.event, now: t1 + 61_000, runner }));
+  assert.equal(retryResult.result, 'short_circuit');
+  assert.equal(calls.length, 0, 'skip 记录存在时 60s 重投不得触发 runner');
+});
+
+test('runWakeHook：minIntervalMs 限流返回 throttled、不写本批记录且立即返回', async (t) => {
+  const fx = wkwWakeFixture(t, { wake: wkwPushWake({ minIntervalMs: 5000 }) });
+  const t0 = Date.now();
+  const otherId = wkwNf('aa');
+  wkwPutRecord(fx.watchStateDir, otherId, wkwInflight(otherId, {
+    status: 'ok', spawnAt: t0 - 1000, lastSpawnAt: t0 - 1000, at: t0 - 1000, rc: 0, durationMs: 1,
+  }));
+  wkwWriteTask(fx, 'task-beta-boss@codex.md');
+  const delivery = await fx.scan({ now: t0 });
+  await delivery.confirm({ requireAck: true });
+
+  const calls = [];
+  const runner = async (...args) => {
+    calls.push(args);
+    return { rc: 0, timedOut: false, durationMs: 1 };
+  };
+  const startedAt = Date.now();
+  const result = await wakeW.runWakeHook(fx.hookOptions('codex', { event: delivery.event, now: t0, runner }));
+  const elapsed = Date.now() - startedAt;
+  assert.equal(result.action, 'throttled');
+  assert.equal(result.result, 'throttled');
+  assert.equal(result.reason, 'direct');
+  assert.equal(result.detail, 'min_interval');
+  assert.equal(result.retryAfterMs, 4000);
+  assert.equal(calls.length, 0);
+  assert.equal(fs.existsSync(wakeW.wakeRecordPathFor(fx.watchStateDir, delivery.event.notificationId)), false, '限流不得写本批记录');
+  assert.ok(elapsed < 1000, `限流应远快于 minIntervalMs 返回，实际 ${elapsed}ms`);
+  const audit = wkwAuditEntries(fx.watchStateDir);
+  assert.equal(audit.at(-1).result, 'throttled');
+  assert.equal(audit.at(-1).detail, 'min_interval');
+  assert.equal(fs.existsSync(wakeW.wakePushLockPathFor(fx.watchStateDir, 'task', 'codex')), false);
+});
+
+test('runWakeHook：handoff 限流保留压制项，isRetry 重投补推 B 一次并清压制', async (t) => {
+  const fx = wkwWakeFixture(t, { wake: wkwPushWake({ minIntervalMs: 5000 }) });
+  wkwWriteTask(fx, 'task-alpha-boss@codex.md');
+  wkwWriteReport(fx, 'report-alpha-codex@boss.md');
+  wkwWriteTask(fx, 'task-beta-boss@codex.md');
+  const t0 = Date.now();
+  const first = await fx.scan({ now: t0 });
+  assert.ok(first);
+  await first.confirm();
+
+  wkwWriteJson(wakeW.wakeSuppressionPathFor(fx.watchStateDir, 'task', 'codex'), [
+    { chain: 'beta', blockingChains: ['alpha'], suppressedAt: t0 },
+  ]);
+  const otherId = wkwNf('bb');
+  wkwPutRecord(fx.watchStateDir, otherId, wkwInflight(otherId, {
+    status: 'ok', spawnAt: t0 - 1000, lastSpawnAt: t0 - 1000, at: t0 - 1000, rc: 0, durationMs: 1,
+  }));
+
+  wkwArchiveTask(fx, 'task-alpha-boss@codex.md');
+  fs.renameSync(
+    path.join(fx.mailboxRoot, 'report', 'report-alpha-codex@boss.md'),
+    path.join(fx.mailboxRoot, 'report', 'archive', 'report-alpha-codex@boss.md'),
+  );
+  const t1 = t0 + 1000;
+  const second = await fx.scan({ now: t1 });
+  assert.ok(second);
+  assert.equal(second.event.isRetry, false);
+  assert.equal(
+    second.event.freshEvents.some((entry) => entry.action === 'task_archived' && entry.chain === 'alpha'),
+    true,
+    '归档 A 应产生 task_archived(alpha)',
+  );
+  await second.confirm({ requireAck: true });
+
+  const calls = [];
+  const runner = async (binary, argv) => {
+    calls.push(argv);
+    return { rc: 0, timedOut: false, durationMs: 2 };
+  };
+  const throttled = await wakeW.runWakeHook(fx.hookOptions('codex', { event: second.event, now: t1, runner }));
+  assert.equal(throttled.result, 'throttled');
+  assert.equal(throttled.reason, 'handoff');
+  assert.equal(throttled.detail, 'min_interval');
+  assert.equal(calls.length, 0);
+  assert.equal(fs.existsSync(wakeW.wakeRecordPathFor(fx.watchStateDir, second.event.notificationId)), false);
+  const kept = wakeW.readSuppressionEntries(fx.watchStateDir, 'task', 'codex');
+  assert.equal(kept.entries.some((entry) => entry.chain === 'beta'), true, '限流路径不得消费 B 的压制项');
+
+  const retry = await fx.scan({ now: t1 + 61_000, ackRetryMs: 60_000 });
+  assert.ok(retry);
+  assert.equal(retry.event.isRetry, true);
+  assert.equal(retry.event.notificationId, second.event.notificationId);
+  const pushed = await wakeW.runWakeHook(fx.hookOptions('codex', { event: retry.event, now: t1 + 61_000, runner }));
+  assert.equal(pushed.result, 'pushed');
+  assert.equal(pushed.reason, 'handoff');
+  assert.deepEqual(pushed.targetFiles, [path.join(fx.mailboxRoot, 'task', 'task-beta-boss@codex.md')]);
+  assert.equal(calls.length, 1);
+  const record = wkwReadJson(wakeW.wakeRecordPathFor(fx.watchStateDir, second.event.notificationId));
+  assert.equal(record.status, 'ok');
+  assert.equal(record.decisionReason, 'handoff');
+  const cleared = wakeW.readSuppressionEntries(fx.watchStateDir, 'task', 'codex');
+  assert.deepEqual(cleared.entries, [], '成功推送后应消费并清空 B 的压制项');
+});
+
+test('runWakeHook：runner throw/rc:1/timedOut 均落 failed 记录且不代 ack', async (t) => {
+  const runCase = async (runner) => {
+    const fx = wkwWakeFixture(t);
+    wkwWriteTask(fx, 'task-beta-boss@codex.md');
+    const now = Date.now();
+    const delivery = await fx.scan({ now });
+    await delivery.confirm({ requireAck: true });
+    const result = await wakeW.runWakeHook(fx.hookOptions('codex', { event: delivery.event, now, runner }));
+    const record = wkwReadJson(wakeW.wakeRecordPathFor(fx.watchStateDir, delivery.event.notificationId));
+    const pending = snapW.readPendingStateSync(path.join(fx.watchStateDir, 'task-codex.json')).pendingNotification;
+    const audit = wkwAuditEntries(fx.watchStateDir);
+    return { fx, now, delivery, result, record, pending, audit };
+  };
+
+  const thrown = await runCase(async () => { throw new Error('runner boom'); });
+  assert.equal(thrown.result.action, 'spawn');
+  assert.equal(thrown.result.result, 'failed');
+  assert.equal(thrown.result.reason, 'direct');
+  assert.equal(thrown.result.errorCode, 'WAKE_SPAWN_FAILED');
+  assert.equal(thrown.record.status, 'failed');
+  assert.equal(thrown.record.errorCode, 'WAKE_SPAWN_FAILED');
+  assert.equal(thrown.record.rc, null);
+  assert.equal(thrown.record.spawnAt, thrown.now, '真实 spawn 后的 failed 记录必须保留 spawnAt');
+  assert.equal(typeof thrown.record.attemptId, 'string');
+  assert.equal(thrown.pending?.id, thrown.delivery.event.notificationId, '推送失败绝不代 agent ack');
+  assert.equal(thrown.audit.at(-1).result, 'failed');
+  assert.equal(thrown.audit.at(-1).errorCode, 'WAKE_SPAWN_FAILED');
+
+  const rcOne = await runCase(async () => ({ rc: 1, timedOut: false, durationMs: 4 }));
+  assert.equal(rcOne.result.result, 'failed');
+  assert.equal(rcOne.result.errorCode, 'WAKE_SPAWN_FAILED');
+  assert.equal(rcOne.record.status, 'failed');
+  assert.equal(rcOne.record.rc, 1);
+  assert.equal(rcOne.record.errorCode, 'WAKE_SPAWN_FAILED');
+  assert.equal(typeof rcOne.record.spawnAt, 'number');
+  assert.equal(rcOne.pending?.id, rcOne.delivery.event.notificationId);
+
+  const timedOut = await runCase(async () => ({ rc: null, timedOut: true, durationMs: 15_000 }));
+  assert.equal(timedOut.result.result, 'failed');
+  assert.equal(timedOut.result.errorCode, 'WAKE_TIMEOUT');
+  assert.equal(timedOut.record.status, 'failed');
+  assert.equal(timedOut.record.errorCode, 'WAKE_TIMEOUT');
+  assert.equal(typeof timedOut.record.spawnAt, 'number');
+});
+
+test('runWakeHook：限流按 (agent, mode) 隔离、skip 不计、损坏/{} 记录按 mtime 计入', async (t) => {
+  const fx = wkwWakeFixture(t, {
+    wake: wkwPushWake({ minIntervalMs: 5000 }),
+    extraExecutors: [
+      { id: 'puma', role: 'executor', wake: { kind: 'codex-queue', threadId: wkwThreadAlt, minIntervalMs: 5000 } },
+    ],
+  });
+  const tNow = Date.now();
+  wkwPutRecord(fx.watchStateDir, wkwNf('cc'), wkwInflight(wkwNf('cc'), {
+    agent: 'puma', mode: 'task', status: 'ok', spawnAt: tNow - 1000, lastSpawnAt: tNow - 1000, at: tNow - 1000, rc: 0, durationMs: 1,
+  }));
+  const calls = [];
+  const runner = async (binary, argv) => {
+    calls.push({ binary, argv });
+    return { rc: 0, timedOut: false, durationMs: 1 };
+  };
+
+  const codexPushed = await wakeW.runWakeHook(fx.hookOptions('codex', {
+    event: wkwDirectEvent('beta', wkwNf('d1')), now: tNow, runner, minIntervalMs: 5000,
+  }));
+  assert.equal(codexPushed.result, 'pushed', 'puma 的记录不得限流 codex');
+  assert.equal(calls.length, 1);
+  const codexRecord = wkwReadJson(wakeW.wakeRecordPathFor(fx.watchStateDir, wkwNf('d1')));
+  assert.equal(codexRecord.status, 'ok');
+  assert.equal(codexRecord.spawnAt, tNow);
+
+  const codexAgain = await wakeW.runWakeHook(fx.hookOptions('codex', {
+    event: wkwDirectEvent('gamma', wkwNf('d2')), now: tNow, runner, minIntervalMs: 5000,
+  }));
+  assert.equal(codexAgain.result, 'throttled');
+  assert.equal(codexAgain.detail, 'min_interval');
+  assert.equal(calls.length, 1);
+
+  const pumaThrottled = await wakeW.runWakeHook(fx.hookOptions('puma', {
+    event: wkwDirectEvent('beta', wkwNf('d3')), now: tNow, runner, minIntervalMs: 5000,
+  }));
+  assert.equal(pumaThrottled.result, 'throttled');
+  assert.equal(pumaThrottled.detail, 'min_interval');
+  assert.equal(calls.length, 1);
+
+  const fxSkip = wkwWakeFixture(t);
+  wkwPutRecord(fxSkip.watchStateDir, wkwNf('d4'), {
+    v: 1, notificationId: wkwNf('d4'), agent: 'codex', mode: 'task', status: 'skip', spawnAt: null, lastSpawnAt: null, at: 1,
+  });
+  let skipCalls = 0;
+  const skipPush = await wakeW.runWakeHook(fxSkip.hookOptions('codex', {
+    event: wkwDirectEvent('beta', wkwNf('d5')),
+    now: Date.now(),
+    minIntervalMs: 60000,
+    runner: async () => { skipCalls += 1; return { rc: 0, timedOut: false, durationMs: 1 }; },
+  }));
+  assert.equal(skipPush.result, 'pushed', '无历史 spawn 的 skip 记录不得造成限流');
+  assert.equal(skipCalls, 1);
+
+  for (const [idx, content] of [['d6', '{broken'], ['d7', '{}']]) {
+    const fxBad = wkwWakeFixture(t);
+    const badRecord = wakeW.wakeRecordPathFor(fxBad.watchStateDir, wkwNf(idx));
+    fs.mkdirSync(path.dirname(badRecord), { recursive: true });
+    fs.writeFileSync(badRecord, content, 'utf8');
+    let badCalls = 0;
+    const badResult = await wakeW.runWakeHook(fxBad.hookOptions('codex', {
+      event: wkwDirectEvent('beta', wkwNf(idx === 'd6' ? 'd8' : 'd9')),
+      now: Date.now() + 500,
+      minIntervalMs: 60000,
+      runner: async () => { badCalls += 1; return { rc: 0, timedOut: false, durationMs: 1 }; },
+    }));
+    assert.equal(badResult.result, 'throttled', `不可归属记录（${content}）应按 mtimeMs 保守计入限流`);
+    assert.equal(badResult.detail, 'min_interval');
+    assert.equal(badCalls, 0);
+  }
+});
+
+test('resolveCodexBinary：显式优先不回退、config.toml 单双引号转义、PATH 包装器跳过与 POSIX 命中', (t) => {
+  const root = wkwTemp(t);
+  const codexHome = path.join(root, 'codex-home');
+  fs.mkdirSync(codexHome, { recursive: true });
+  const realExe = path.join(root, 'real-codex.exe');
+  fs.writeFileSync(realExe, Buffer.from([0x4d, 0x5a, 0x90, 0x00]));
+  const emptyHome = path.join(root, 'empty-home');
+  const baseEnv = { CODEX_HOME: codexHome, PATH: '', ProgramFiles: path.join(root, 'pf'), LOCALAPPDATA: '' };
+
+  let res = wakeW.resolveCodexBinary({ wake: { binaryPath: realExe }, env: baseEnv, homeDir: root, platform: 'win32', arch: 'x64' });
+  assert.equal(res.ok, true);
+  assert.equal(res.path, realExe);
+  assert.equal(res.tried.length, 1);
+  assert.equal(res.tried[0].source, 'binaryPath');
+
+  fs.writeFileSync(path.join(codexHome, 'config.toml'), `CODEX_CLI_PATH = '${realExe}'\n`, 'utf8');
+  res = wakeW.resolveCodexBinary({
+    wake: { binaryPath: path.join(root, 'missing-codex.exe') }, env: baseEnv, homeDir: root, platform: 'win32', arch: 'x64',
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.path, null);
+  assert.equal(res.tried.length, 1, '显式 binaryPath 无效时不得回退其它来源');
+  assert.equal(res.tried[0].source, 'binaryPath');
+
+  res = wakeW.resolveCodexBinary({ wake: {}, env: baseEnv, homeDir: root, platform: 'win32', arch: 'x64' });
+  assert.equal(res.ok, true);
+  assert.equal(res.path, realExe);
+  assert.equal(res.tried.some((item) => item.source === 'config.toml'), true);
+
+  const winTarget = 'C:\\Tools\\codex.exe';
+  const fakeFs = {
+    ...fs,
+    statSync(target, ...rest) {
+      if (String(target).toLowerCase() === winTarget.toLowerCase()) return { isFile: () => true, size: 32 };
+      return fs.statSync(target, ...rest);
+    },
+    openSync(target, ...rest) {
+      if (String(target).toLowerCase() === winTarget.toLowerCase()) return 999;
+      return fs.openSync(target, ...rest);
+    },
+    readSync(fd, buffer, offset, length, position) {
+      if (fd === 999) {
+        buffer[0] = 0x4d;
+        buffer[1] = 0x5a;
+        return 2;
+      }
+      return fs.readSync(fd, buffer, offset, length, position);
+    },
+    closeSync(fd) {
+      if (fd === 999) return;
+      return fs.closeSync(fd);
+    },
+  };
+  const codexHome2 = path.join(root, 'codex-home2');
+  fs.mkdirSync(codexHome2, { recursive: true });
+  fs.writeFileSync(path.join(codexHome2, 'config.toml'), '# comment\nCODEX_CLI_PATH = "C:\\\\Tools\\\\codex.exe"\n', 'utf8');
+  res = wakeW.resolveCodexBinary({
+    wake: {}, env: { ...baseEnv, CODEX_HOME: codexHome2 }, homeDir: root, platform: 'win32', arch: 'x64', fsImpl: fakeFs,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.path, winTarget);
+
+  const binDir = path.join(root, 'bin');
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.writeFileSync(path.join(binDir, 'codex.cmd'), '@echo off\n', 'utf8');
+  const pf = path.join(root, 'pf');
+  fs.mkdirSync(pf, { recursive: true });
+  res = wakeW.resolveCodexBinary({
+    wake: {},
+    env: { CODEX_HOME: emptyHome, PATH: binDir, ProgramFiles: pf, LOCALAPPDATA: '' },
+    homeDir: root,
+    platform: 'win32',
+    arch: 'x64',
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.path, null);
+  assert.equal(
+    res.tried.some((item) => item.source === 'PATH'
+      && String(item.detail).includes('codex.cmd')
+      && String(item.detail).includes('wake.binaryPath')),
+    true,
+    JSON.stringify(res.tried),
+  );
+  assert.equal(res.tried.some((item) => item.source === 'config.toml'), true);
+  assert.equal(res.tried.some((item) => item.source === 'msix'), true);
+  assert.equal(res.tried.some((item) => item.source === 'localappdata'), true);
+
+  const fakePosixFs = {
+    ...fs,
+    statSync(target, ...rest) {
+      if (String(target).replace(/\\/g, '/') === '/usr/local/bin/codex') return { isFile: () => true, size: 12 };
+      return fs.statSync(target, ...rest);
+    },
+  };
+  const posixRes = wakeW.resolveCodexBinary({
+    wake: {},
+    env: { CODEX_HOME: emptyHome, PATH: '/usr/local/bin', ProgramFiles: pf, LOCALAPPDATA: '' },
+    homeDir: root,
+    platform: 'linux',
+    arch: 'x64',
+    fsImpl: fakePosixFs,
+  });
+  assert.equal(posixRes.ok, true);
+  assert.equal(String(posixRes.path).replace(/\\/g, '/'), '/usr/local/bin/codex');
+});
+
+test('resolveCodexBinary：MSIX 优先与版本/架构过滤、0 字节与非 MZ 排除、EACCES 放行、根 EPERM 落用户 bin、全失败 tried', (t) => {
+  const root = wkwTemp(t);
+  const pf = path.join(root, 'pf');
+  const winApps = path.join(pf, 'WindowsApps');
+  fs.mkdirSync(winApps, { recursive: true });
+  const makePkg = (pkgName, bytes = Buffer.from([0x4d, 0x5a, 0x90, 0x00])) => {
+    const dir = path.join(winApps, pkgName, 'app', 'resources');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'codex.exe');
+    fs.writeFileSync(file, bytes);
+    return file;
+  };
+  const pkgNew = 'OpenAI.Codex_26.1220.2.0_x64__def';
+  const pkgOld = 'OpenAI.Codex_26.1218.14179.0_x64__abc';
+  const pkgArm = 'OpenAI.Codex_26.3000.0.0_arm64__arm';
+  const pkgNeutral = 'OpenAI.Codex_26.9999.0.0_neutral__neu';
+  const pkgHash = 'OpenAI.Codex_26.9999.0.0_x64__~hash';
+  const newExe = makePkg(pkgNew);
+  makePkg(pkgOld);
+  const armExe = makePkg(pkgArm);
+  makePkg(pkgNeutral);
+  makePkg(pkgHash);
+
+  const localRoot = path.join(root, 'localappdata');
+  const binRoot = path.join(localRoot, 'OpenAI', 'Codex', 'bin');
+  const hashOld = path.join(binRoot, 'hash-old');
+  const hashNew = path.join(binRoot, 'hash-new');
+  fs.mkdirSync(hashOld, { recursive: true });
+  fs.mkdirSync(hashNew, { recursive: true });
+  fs.writeFileSync(path.join(hashOld, 'codex.exe'), Buffer.from([0x4d, 0x5a, 1, 2]));
+  const localNewExe = path.join(hashNew, 'codex.exe');
+  fs.writeFileSync(localNewExe, Buffer.from([0x4d, 0x5a, 1, 2]));
+  const oldTime = new Date(2020, 0, 1);
+  fs.utimesSync(hashOld, oldTime, oldTime);
+  const baseEnv = { CODEX_HOME: path.join(root, 'empty-home'), PATH: '', ProgramFiles: pf, LOCALAPPDATA: localRoot };
+
+  let res = wakeW.resolveCodexBinary({ wake: {}, env: baseEnv, homeDir: root, platform: 'win32', arch: 'x64' });
+  assert.equal(res.ok, true);
+  assert.equal(res.path, newExe, 'MSIX 应优先于 LOCALAPPDATA 用户 bin，且版本数值降序选新');
+  assert.equal(res.tried.some((item) => item.source === 'msix' && String(item.detail).includes(pkgNew)), true);
+
+  res = wakeW.resolveCodexBinary({ wake: {}, env: baseEnv, homeDir: root, platform: 'win32', arch: 'arm64' });
+  assert.equal(res.ok, true);
+  assert.equal(res.path, armExe, 'arch=arm64 只选 arm64 包');
+
+  const pf2 = path.join(root, 'pf2');
+  const makePkg2 = (pkgName, bytes) => {
+    const dir = path.join(pf2, 'WindowsApps', pkgName, 'app', 'resources');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'codex.exe');
+    fs.writeFileSync(file, bytes);
+    return file;
+  };
+  makePkg2('OpenAI.Codex_26.5000.0.0_x64__zero', Buffer.alloc(0));
+  makePkg2('OpenAI.Codex_26.4000.0.0_x64__nomz', Buffer.from('NOPE'));
+  const goodExe = makePkg2('OpenAI.Codex_26.3000.0.0_x64__good', Buffer.from([0x4d, 0x5a, 9]));
+  res = wakeW.resolveCodexBinary({
+    wake: {}, env: { ...baseEnv, ProgramFiles: pf2, LOCALAPPDATA: '' }, homeDir: root, platform: 'win32', arch: 'x64',
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.path, goodExe);
+  assert.equal(res.tried.some((item) => item.source === 'msix' && String(item.detail).includes('0 字节')), true);
+  assert.equal(res.tried.some((item) => item.source === 'msix' && String(item.detail).includes('MZ')), true);
+
+  const eaccesOpenFs = {
+    ...fs,
+    openSync(target, ...rest) {
+      if (path.resolve(String(target)) === path.resolve(goodExe)) {
+        const error = new Error('denied');
+        error.code = 'EACCES';
+        throw error;
+      }
+      return fs.openSync(target, ...rest);
+    },
+  };
+  res = wakeW.resolveCodexBinary({
+    wake: { binaryPath: goodExe }, env: baseEnv, homeDir: root, platform: 'win32', arch: 'x64', fsImpl: eaccesOpenFs,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.path, goodExe);
+  assert.equal(String(res.tried[0].detail).includes('EACCES') && String(res.tried[0].detail).includes('放行'), true, res.tried[0].detail);
+
+  const eaccesReadFs = {
+    ...fs,
+    openSync(target, ...rest) {
+      if (path.resolve(String(target)) === path.resolve(goodExe)) return 999;
+      return fs.openSync(target, ...rest);
+    },
+    readSync(fd, ...rest) {
+      if (fd === 999) {
+        const error = new Error('denied read');
+        error.code = 'EACCES';
+        throw error;
+      }
+      return fs.readSync(fd, ...rest);
+    },
+    closeSync(fd) {
+      if (fd === 999) return;
+      return fs.closeSync(fd);
+    },
+  };
+  res = wakeW.resolveCodexBinary({
+    wake: { binaryPath: goodExe }, env: baseEnv, homeDir: root, platform: 'win32', arch: 'x64', fsImpl: eaccesReadFs,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.path, goodExe);
+  assert.equal(String(res.tried[0].detail).includes('EACCES') && String(res.tried[0].detail).includes('放行'), true, res.tried[0].detail);
+
+  const epermFs = {
+    ...fs,
+    readdirSync(target, ...rest) {
+      if (path.resolve(String(target)) === path.resolve(winApps)) {
+        const error = new Error('denied');
+        error.code = 'EPERM';
+        throw error;
+      }
+      return fs.readdirSync(target, ...rest);
+    },
+  };
+  res = wakeW.resolveCodexBinary({ wake: {}, env: baseEnv, homeDir: root, platform: 'win32', arch: 'x64', fsImpl: epermFs });
+  assert.equal(res.ok, true);
+  assert.equal(res.path, localNewExe, 'MSIX 根 EPERM 应不抛并落用户 bin，按 mtime 选新');
+  assert.equal(res.tried.some((item) => item.source === 'msix' && String(item.detail).includes('EPERM')), true);
+
+  res = wakeW.resolveCodexBinary({
+    wake: {},
+    env: { CODEX_HOME: path.join(root, 'empty-home'), PATH: path.join(root, 'no-bin'), ProgramFiles: path.join(root, 'no-pf'), LOCALAPPDATA: '' },
+    homeDir: root,
+    platform: 'win32',
+    arch: 'x64',
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.path, null);
+  const sources = new Set(res.tried.map((item) => item.source));
+  for (const source of ['config.toml', 'PATH', 'msix', 'localappdata']) {
+    assert.equal(sources.has(source), true, `tried 应包含 ${source}：${JSON.stringify(res.tried)}`);
+  }
+});
+
+test('precheckCodexThread：索引快路径、超 16MB 降级、sessions 深度边界、archived 平铺与 guardian 诱饵', (t) => {
+  const root = wkwTemp(t);
+  const target = wkwThreadV7;
+  const other = '11111111-2222-4333-8444-555555555555';
+  const makeHome = (label) => {
+    const dir = path.join(root, label);
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  };
+
+  const homeIndex = makeHome('home-index');
+  fs.writeFileSync(path.join(homeIndex, 'session_index.jsonl'), `{broken\n${JSON.stringify({ id: target.toUpperCase() })}\n`, 'utf8');
+  let res = wakeW.precheckCodexThread({ threadId: target, env: { CODEX_HOME: homeIndex }, homeDir: root });
+  assert.equal(res.found, true);
+  assert.equal(res.via, 'index');
+  assert.equal(res.codexHome, homeIndex);
+  assert.deepEqual(res.checked, [
+    path.join(homeIndex, 'session_index.jsonl'),
+    path.join(homeIndex, 'sessions'),
+    path.join(homeIndex, 'archived_sessions'),
+  ]);
+
+  const homeSessions = makeHome('home-sessions');
+  const bigIndex = path.join(homeSessions, 'session_index.jsonl');
+  fs.writeFileSync(bigIndex, `${JSON.stringify({ id: target })}\n`, 'utf8');
+  const dayDir = path.join(homeSessions, 'sessions', '2026', '12', '31');
+  fs.mkdirSync(dayDir, { recursive: true });
+  fs.writeFileSync(path.join(dayDir, `rollout-2026-12-31T10-00-00-${target}.jsonl`), '{}\n', 'utf8');
+  const bigFs = {
+    ...fs,
+    statSync(targetPath, ...rest) {
+      if (path.resolve(String(targetPath)) === path.resolve(bigIndex)) {
+        return { isFile: () => true, size: 16 * 1024 * 1024 + 1 };
+      }
+      return fs.statSync(targetPath, ...rest);
+    },
+  };
+  res = wakeW.precheckCodexThread({ threadId: target, env: { CODEX_HOME: homeSessions }, homeDir: root, fsImpl: bigFs });
+  assert.equal(res.found, true);
+  assert.equal(res.via, 'sessions');
+  assert.equal(res.checked.some((item) => String(item).includes('index 跳过')), true, res.checked.join('\n'));
+
+  const homeDeep = makeHome('home-deep');
+  const deepDir = path.join(homeDeep, 'sessions', '2026', '12', '31', 'nested');
+  fs.mkdirSync(deepDir, { recursive: true });
+  fs.writeFileSync(path.join(deepDir, `rollout-2026-12-31T10-00-00-${target}.jsonl`), '{}\n', 'utf8');
+  res = wakeW.precheckCodexThread({ threadId: target, env: { CODEX_HOME: homeDeep }, homeDir: root });
+  assert.equal(res.found, false);
+  assert.equal(res.via, null);
+
+  const homeArchived = makeHome('home-archived');
+  fs.mkdirSync(path.join(homeArchived, 'archived_sessions'), { recursive: true });
+  fs.writeFileSync(path.join(homeArchived, 'archived_sessions', `rollout-2026-12-30T08-00-00-${target}.jsonl`), '{}\n', 'utf8');
+  res = wakeW.precheckCodexThread({ threadId: target, env: { CODEX_HOME: homeArchived }, homeDir: root });
+  assert.equal(res.found, true);
+  assert.equal(res.via, 'archived_sessions');
+
+  const homeDecoy = makeHome('home-decoy');
+  const decoyDir = path.join(homeDecoy, 'sessions', '2026', '12', '31');
+  fs.mkdirSync(decoyDir, { recursive: true });
+  const decoyFile = path.join(decoyDir, `rollout-2026-12-31T23-59-59-${other}.jsonl`);
+  fs.writeFileSync(decoyFile, '{}\n', 'utf8');
+  res = wakeW.precheckCodexThread({ threadId: target, env: { CODEX_HOME: homeDecoy }, homeDir: root });
+  assert.equal(res.found, false);
+  assert.equal(res.via, null);
+  assert.equal(res.checked.length, 3);
+  assert.deepEqual(res.checked, [
+    path.join(homeDecoy, 'session_index.jsonl'),
+    path.join(homeDecoy, 'sessions'),
+    path.join(homeDecoy, 'archived_sessions'),
+  ]);
+  assert.equal(res.checked.every((item) => path.isAbsolute(item)), true);
+});
+
+test('createDefaultRunner：spawn 参数、close、exit 提前 drain、超时 kill 后 exit drain 与 error/spawn 抛错', async () => {
+  const spawnCalls = [];
+  const runnerA = wakeW.createDefaultRunner({
+    spawnImpl: (binary, args, options) => {
+      spawnCalls.push({ binary, args, options });
+      const child = wkwFakeChild();
+      setImmediate(() => child.emit('close', 0));
+      return child;
+    },
+  });
+  const argsA = ['queue', '--thread', wkwThreadV7, '--message', 'hello $HOME; rm -rf /'];
+  const resA = await runnerA('/fake/codex.exe', argsA, { timeoutMs: 1200 });
+  assert.equal(resA.rc, 0);
+  assert.equal(resA.timedOut, false);
+  assert.equal(typeof resA.durationMs, 'number');
+  assert.equal(spawnCalls.length, 1);
+  assert.equal(spawnCalls[0].binary, '/fake/codex.exe');
+  assert.deepEqual(spawnCalls[0].args, argsA);
+  assert.equal(Array.isArray(spawnCalls[0].args), true);
+  assert.equal(spawnCalls[0].options.shell, false);
+  assert.equal(spawnCalls[0].options.windowsHide, true);
+  assert.deepEqual(spawnCalls[0].options.stdio, ['ignore', 'pipe', 'pipe']);
+
+  const runnerClose = wakeW.createDefaultRunner({
+    spawnImpl: () => {
+      const child = wkwFakeChild();
+      setImmediate(() => child.emit('close', 3));
+      return child;
+    },
+  });
+  const resClose = await runnerClose('/fake/codex.exe', ['queue'], { timeoutMs: 1200 });
+  assert.equal(resClose.rc, 3);
+  assert.equal(resClose.timedOut, false);
+
+  let childC = null;
+  const runnerC = wakeW.createDefaultRunner({
+    spawnImpl: () => {
+      childC = wkwFakeChild();
+      setTimeout(() => childC.emit('exit', 0), 1100);
+      return childC;
+    },
+  });
+  const startedC = Date.now();
+  const resC = await runnerC('/fake/codex.exe', ['queue'], { timeoutMs: 1200 });
+  const elapsedC = Date.now() - startedC;
+  assert.equal(resC.rc, 0);
+  assert.equal(resC.timedOut, false, 'exit 已观测后 timeoutMs 定时器不得误置 timedOut');
+  assert.deepEqual(childC.killSignals, [], 'exit 已观测后不得再 kill 子进程');
+  assert.ok(elapsedC >= 1500, `应在 exit 后 500ms drain 才 resolve，实际 ${elapsedC}ms`);
+  assert.ok(elapsedC < 4500, `drain 不应悬挂过久，实际 ${elapsedC}ms`);
+
+  let childD = null;
+  const runnerD = wakeW.createDefaultRunner({
+    spawnImpl: () => {
+      childD = wkwFakeChild();
+      childD.kill = (signal) => {
+        childD.killSignals.push(signal);
+        setTimeout(() => childD.emit('exit', null), 50);
+        return true;
+      };
+      return childD;
+    },
+  });
+  const resD = await runnerD('/fake/codex.exe', ['queue'], { timeoutMs: 300 });
+  assert.equal(resD.rc, null);
+  assert.equal(resD.timedOut, true);
+  assert.deepEqual(childD.killSignals, ['SIGKILL']);
+  assert.equal(childD.destroyedStdio.includes('stdout'), true);
+  assert.equal(childD.destroyedStdio.includes('stderr'), true);
+  childD.emit('close', 0);
+
+  const runnerE = wakeW.createDefaultRunner({
+    spawnImpl: () => {
+      const child = wkwFakeChild();
+      setImmediate(() => child.emit('error', Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' })));
+      return child;
+    },
+  });
+  const resE = await runnerE('/missing/codex.exe', ['queue'], { timeoutMs: 1200 });
+  assert.equal(resE.rc, null);
+  assert.equal(resE.timedOut, false);
+  assert.equal(resE.spawnError, 'ENOENT');
+
+  const runnerF = wakeW.createDefaultRunner({
+    spawnImpl: () => {
+      throw Object.assign(new Error('boom'), { code: 'EACCES' });
+    },
+  });
+  const resF = await runnerF('/x', ['queue'], { timeoutMs: 1200 });
+  assert.equal(resF.rc, null);
+  assert.equal(resF.timedOut, false);
+  assert.equal(resF.spawnError, 'EACCES');
+});
+
+test('ensureReport 默认兼容回归与 waitExpected:false 被动提示；ensurePassiveHint 有/无 pending', async (t) => {
+  const root = wkwTemp(t);
+  const stateDir = path.join(root, 'state');
+  fs.mkdirSync(path.join(stateDir, 'task-neko.notifications'), { recursive: true });
+  const statePath = path.join(stateDir, 'task-neko.json');
+  const idlePath = path.join(stateDir, 'task-neko-idle.json');
+  const baseline = {
+    version: 2,
+    scope: 'scope-a',
+    notifiedSnapshot: { chains: {}, notices: {} },
+    pendingNotification: null,
+    legacySeen: null,
+    sequence: 3,
+    notificationHistory: [],
+    acknowledgedNotifications: [],
+  };
+  fs.writeFileSync(statePath, JSON.stringify({
+    version: 2,
+    scope: 'scope-a',
+    notifiedSnapshot: { chains: {}, notices: {} },
+    pendingNotification: {
+      id: 'n-9',
+      sequence: 5,
+      events: [{ action: 'task_new', chain: 'demo' }],
+      nextRetryAt: Date.now() + 60_000,
+    },
+    sequence: 5,
+  }));
+  fs.writeFileSync(idlePath, JSON.stringify({
+    version: 2,
+    scope: 'scope-a',
+    notifiedSnapshot: { chains: {}, notices: {} },
+    pendingNotification: null,
+    sequence: 9,
+  }));
+
+  const twoArg = await watchW.ensureReport(statePath, baseline);
+  const threeArg = await watchW.ensureReport(statePath, baseline, null);
+  const fourArgTrue = await watchW.ensureReport(statePath, baseline, null, true);
+  assert.deepEqual(twoArg, threeArg);
+  assert.deepEqual(twoArg, fourArgTrue);
+  assert.equal(twoArg.sequence, 5);
+  assert.equal(twoArg.pendingNotificationId, 'n-9');
+  assert.equal(twoArg.pendingSequence, 5);
+  assert.equal(twoArg.next, watchW.ensureNextHint(5, 'n-9', 5));
+
+  const idle = await watchW.ensureReport(idlePath, baseline);
+  assert.equal(idle.sequence, 9);
+  assert.equal(idle.pendingNotificationId, null);
+  assert.equal(idle.next, watchW.ensureNextHint(9, null, null));
+
+  const passive = await watchW.ensureReport(statePath, baseline, null, false);
+  assert.equal(passive.sequence, 5);
+  assert.equal(passive.pendingNotificationId, 'n-9');
+  assert.equal(passive.pendingSequence, 5);
+  assert.equal(passive.next, watchW.ensurePassiveHint(5, 'n-9', 5));
+  assert.equal(passive.next.includes('ack --notification n-9'), true, passive.next);
+  assert.equal(passive.next.includes('不挂 wait'), true, passive.next);
+  assert.equal(passive.next.includes('WATCH_WAIT_NOT_EXPECTED'), true, passive.next);
+  assert.equal(passive.next.includes('重挂受跟踪'), false, 'push/manual 模式不得催促重挂受跟踪 wait');
+  assert.equal(passive.next.includes('wait --after-sequence'), false, passive.next);
+
+  const passiveIdle = await watchW.ensureReport(idlePath, baseline, null, false);
+  assert.equal(passiveIdle.next, watchW.ensurePassiveHint(9, null, null));
+  assert.equal(passiveIdle.pendingNotificationId, null);
+  assert.equal(passiveIdle.next.includes('不挂 wait'), true, passiveIdle.next);
+  assert.equal(passiveIdle.next.includes('wait --after-sequence'), false, passiveIdle.next);
+
+  const hintWithSeq = watchW.ensurePassiveHint(7, 'n-1', 7);
+  assert.equal(hintWithSeq.includes('ack --notification n-1'), true, hintWithSeq);
+  assert.equal(hintWithSeq.includes('（序号 7）'), true, hintWithSeq);
+  assert.equal(hintWithSeq.includes('不挂 wait'), true, hintWithSeq);
+  assert.equal(hintWithSeq.includes('WATCH_WAIT_NOT_EXPECTED'), true, hintWithSeq);
+
+  const hintNoSeq = watchW.ensurePassiveHint(7, 'n-1');
+  assert.equal(hintNoSeq.includes('ack --notification n-1'), true, hintNoSeq);
+  assert.equal(hintNoSeq.includes('（序号'), false, hintNoSeq);
+
+  const hintIdle = watchW.ensurePassiveHint(9, null, null);
+  assert.equal(hintIdle.includes('当前无未确认批次'), true, hintIdle);
+  assert.equal(hintIdle.includes('sequence=9'), true, hintIdle);
+  assert.equal(hintIdle.includes('不挂 wait'), true, hintIdle);
+  assert.equal(hintIdle.includes('push 模式'), true, hintIdle);
+  assert.equal(hintIdle.includes('manual 模式'), true, hintIdle);
+  assert.equal(hintIdle.includes('wait --after-sequence'), false, hintIdle);
+});
+
+test('status.wake：CLI 只读 status 三身份输出 wake.kind/waitExpected', (t) => {
+  const root = wkwTemp(t, 'atw-wake-status-');
+  const gitInit = spawnSync('git', ['init', '-q', root], { encoding: 'utf8', timeout: 30_000 });
+  assert.equal(gitInit.status, 0, gitInit.stderr);
+  fs.writeFileSync(path.join(root, 'teamwork.config.json'), JSON.stringify({
+    agents: [
+      { id: 'boss', role: 'coordinator', host: os.hostname(), wake: { kind: 'manual-pending' } },
+      { id: 'codex', role: 'executor', wake: { kind: 'codex-queue', threadId: wkwThreadV7 } },
+      { id: 'neko', role: 'executor' },
+    ],
+  }));
+  fs.mkdirSync(path.join(root, 'agentTeamWork', 'task', 'archive'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'agentTeamWork', 'report', 'archive'), { recursive: true });
+
+  const runStatus = (agentEnv) => {
+    const env = { ...process.env, TEAMWORK_WATCH_NO_REARM: '0' };
+    delete env.TEAMWORK_AGENT;
+    delete env.TEAMWORK_CONFIG;
+    delete env.TEAMWORK_HOST;
+    if (agentEnv) env.TEAMWORK_AGENT = agentEnv;
+    const res = spawnSync(process.execPath, [wkwWatchScript, 'status'], {
+      cwd: root, env, encoding: 'utf8', timeout: 30_000,
+    });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    return JSON.parse(res.stdout);
+  };
+
+  const codexStatus = runStatus('codex');
+  assert.equal(codexStatus.agent, 'codex');
+  assert.equal(codexStatus.mode, 'task');
+  assert.deepEqual(codexStatus.wake, { kind: 'codex-queue', waitExpected: false });
+
+  const bossStatus = runStatus(null);
+  assert.equal(bossStatus.agent, 'boss');
+  assert.equal(bossStatus.mode, 'report');
+  assert.deepEqual(bossStatus.wake, { kind: 'manual-pending', waitExpected: false });
+
+  const nekoStatus = runStatus('neko');
+  assert.equal(nekoStatus.agent, 'neko');
+  assert.equal(nekoStatus.mode, 'task');
+  assert.deepEqual(nekoStatus.wake, { kind: 'session-wait', waitExpected: true });
+});
+
+test('wake 契约补测④（N5-1）：P1 failed 后插队 notice 按全批事件重算补推 C 一次，落 ok 后 isRetry 短路', async (t) => {
+  const fx = wkwWakeFixture(t, { wake: wkwPushWake({ minIntervalMs: 0 }) });
+  const tNow = Date.now();
+  const idP1 = wkwNf('b1');
+  const idP2 = wkwNf('b2');
+  wkwPutRecord(fx.watchStateDir, idP1, wkwInflight(idP1, {
+    status: 'failed', spawnAt: tNow - 50_000, lastSpawnAt: tNow - 50_000, at: tNow - 50_000, rc: 1, errorCode: 'WAKE_SPAWN_FAILED',
+  }));
+  const taskFile = '/mailbox/task/task-gamma-boss@codex.md';
+  const taskEv = wkwEvent('new_task', 'gamma', { name: 'task-gamma-boss@codex.md' });
+  const noticeEv = { action: 'notice_new', kind: 'notice', chain: 'notice-1', name: 'notice-1-boss@codex.md' };
+  const eventP2 = {
+    ...wkwWakeEvent({
+      notificationId: idP2,
+      previousPending: idP1,
+      isRetry: false,
+      actionableTasks: ['task-gamma-boss@codex.md'],
+      currentAssignments: [wkwAssign('gamma', { file: taskFile })],
+      events: [taskEv, noticeEv],
+      freshEvents: [noticeEv],
+    }),
+    directory: '/mailbox/task',
+  };
+  const calls = [];
+  const runner = async (binary, argv) => {
+    calls.push(argv);
+    return { rc: 0, timedOut: false, durationMs: 3 };
+  };
+  const pushed = await wakeW.runWakeHook(fx.hookOptions('codex', { event: eventP2, now: tNow, runner }));
+  assert.equal(pushed.result, 'pushed', JSON.stringify(pushed));
+  assert.equal(pushed.reason, 'direct');
+  assert.equal(calls.length, 1, 'P1 failed 不算已妥善处理，插队 notice 批须从 event.events 重算补推 C');
+  assert.ok(calls[0][4].includes('task-gamma-boss@codex.md'), calls[0][4]);
+  const recP2 = wkwReadJson(wakeW.wakeRecordPathFor(fx.watchStateDir, idP2));
+  assert.equal(recP2.status, 'ok');
+
+  const retry = await wakeW.runWakeHook(fx.hookOptions('codex', {
+    event: { ...eventP2, isRetry: true }, now: tNow + 60_000, runner,
+  }));
+  assert.equal(retry.result, 'short_circuit');
+  assert.equal(calls.length, 1, '落 ok 后 60s 重投必须 0 spawn');
+});
+
+test('wake 契约补测⑤⑥：P1 陈旧 inflight 后插队 notice 补推；新鲜 inflight 后插队 notice 不重推', async (t) => {
+  const taskFile = '/mailbox/task/task-gamma-boss@codex.md';
+  const taskEv = wkwEvent('new_task', 'gamma', { name: 'task-gamma-boss@codex.md' });
+  const noticeEv = { action: 'notice_new', kind: 'notice', chain: 'notice-2', name: 'notice-2-boss@codex.md' };
+
+  const fxStale = wkwWakeFixture(t, { wake: wkwPushWake({ minIntervalMs: 0 }) });
+  const tStale = Date.now();
+  const idS1 = wkwNf('b3');
+  const idS2 = wkwNf('b4');
+  wkwPutRecord(fxStale.watchStateDir, idS1, wkwInflight(idS1, { spawnAt: tStale - 31_000, lastSpawnAt: tStale - 31_000 }));
+  const evStale = wkwWakeEvent({
+    notificationId: idS2, previousPending: idS1, actionableTasks: ['task-gamma-boss@codex.md'],
+    currentAssignments: [wkwAssign('gamma', { file: taskFile })], events: [taskEv, noticeEv], freshEvents: [noticeEv],
+  });
+  const callsStale = [];
+  const resStale = await wakeW.runWakeHook(fxStale.hookOptions('codex', {
+    event: evStale, now: tStale, runner: async (b, argv) => { callsStale.push(argv); return { rc: 0, timedOut: false, durationMs: 2 }; },
+  }));
+  assert.equal(resStale.result, 'pushed');
+  assert.equal(callsStale.length, 1, '陈旧 inflight 不可视为已处理，须重算补推');
+
+  const fxFresh = wkwWakeFixture(t, { wake: wkwPushWake({ minIntervalMs: 0 }) });
+  const tFresh = Date.now();
+  const idF1 = wkwNf('b5');
+  const idF2 = wkwNf('b6');
+  wkwPutRecord(fxFresh.watchStateDir, idF1, wkwInflight(idF1, { spawnAt: tFresh - 1000, lastSpawnAt: tFresh - 1000 }));
+  const evFresh = wkwWakeEvent({
+    notificationId: idF2, previousPending: idF1, actionableTasks: ['task-gamma-boss@codex.md'],
+    currentAssignments: [wkwAssign('gamma', { file: taskFile })], events: [taskEv, noticeEv], freshEvents: [noticeEv],
+  });
+  let freshCalls = 0;
+  const resFresh = await wakeW.runWakeHook(fxFresh.hookOptions('codex', {
+    event: evFresh, now: tFresh, runner: async () => { freshCalls += 1; return { rc: 0, timedOut: false, durationMs: 2 }; },
+  }));
+  assert.equal(resFresh.result, 'skip', '新鲜 inflight 视为在途已处理，仅看插队 freshEvents（notice）无工作事件→skip');
+  assert.equal(freshCalls, 0, 'P1 新鲜 inflight 时不得对 P1 任务重复推送');
+});
+
+test('wake 契约补测⑦与外部删档：当前记录仍在时 isRetry 短路 0 spawn；删档后补推至多 1 次并重建记录', async (t) => {
+  const fx = wkwWakeFixture(t, { wake: wkwPushWake({ minIntervalMs: 0 }) });
+  const tNow = Date.now();
+  const idP1 = wkwNf('c1');
+  wkwPutRecord(fx.watchStateDir, idP1, wkwInflight(idP1, {
+    status: 'failed', spawnAt: tNow - 70_000, lastSpawnAt: tNow - 70_000, at: tNow - 70_000, rc: 1, errorCode: 'WAKE_SPAWN_FAILED',
+  }));
+  const retryEvent = { ...wkwDirectEvent('gamma', idP1), isRetry: true, previousPending: null };
+  let calls = 0;
+  const runner = async () => { calls += 1; return { rc: 0, timedOut: false, durationMs: 2 }; };
+  const first = await wakeW.runWakeHook(fx.hookOptions('codex', { event: retryEvent, now: tNow, runner }));
+  assert.equal(first.result, 'short_circuit');
+  assert.equal(first.reason, 'retry_already_recorded');
+  assert.equal(calls, 0, 'failed 记录已落盘时 isRetry 外层短路不风暴');
+
+  fs.rmSync(wakeW.wakeRecordPathFor(fx.watchStateDir, idP1), { force: true });
+  const afterDelete = await wakeW.runWakeHook(fx.hookOptions('codex', { event: retryEvent, now: tNow + 1000, runner }));
+  assert.equal(afterDelete.result, 'pushed');
+  assert.equal(calls, 1, '外部删档后 isRetry 允许补推 1 次并重建记录');
+  const rebuilt = wkwReadJson(wakeW.wakeRecordPathFor(fx.watchStateDir, idP1));
+  assert.equal(rebuilt.status, 'ok');
+  const again = await wakeW.runWakeHook(fx.hookOptions('codex', { event: retryEvent, now: tNow + 2000, runner }));
+  assert.equal(again.result, 'short_circuit');
+  assert.equal(calls, 1, '重建记录后再次 isRetry 必须 0 spawn');
+});
+
+test('wake 契约补测⑧（N6-1）：handoff spawn rc=1 提交 failed 保留 B 压制；P2 notice 再触发 handoff 推 B 一次并清压制', async (t) => {
+  const fx = wkwWakeFixture(t, { wake: wkwPushWake({ minIntervalMs: 0 }) });
+  const t0 = Date.now();
+  const idH1 = wkwNf('c2');
+  const idH2 = wkwNf('c3');
+  const supPath = wakeW.wakeSuppressionPathFor(fx.watchStateDir, 'task', 'codex');
+  fs.mkdirSync(path.dirname(supPath), { recursive: true });
+  fs.writeFileSync(supPath, JSON.stringify([{ chain: 'beta', blockingChains: ['alpha'], suppressedAt: t0 }]), 'utf8');
+
+  const archivedAlpha = { action: 'task_archived', kind: 'task', chain: 'alpha', name: 'task-alpha-boss@codex.md' };
+  const noticeEv = { action: 'notice_new', kind: 'notice', chain: 'notice-3', name: 'notice-3-boss@codex.md' };
+  const eventH1 = wkwWakeEvent({
+    notificationId: idH1, previousPending: null, isRetry: false,
+    actionableTasks: ['task-beta-boss@codex.md'],
+    currentAssignments: [wkwAssign('alpha'), wkwAssign('beta')],
+    events: [archivedAlpha], freshEvents: [archivedAlpha],
+  });
+  const argvList = [];
+  const rcQueue = [1, 0];
+  const runner = async (b, argv) => {
+    argvList.push(argv);
+    return { rc: rcQueue.shift() ?? 0, timedOut: false, durationMs: 4 };
+  };
+  const failedPush = await wakeW.runWakeHook(fx.hookOptions('codex', { event: eventH1, now: t0, runner }));
+  assert.equal(failedPush.result, 'failed', JSON.stringify(failedPush));
+  assert.equal(failedPush.reason, 'handoff');
+  assert.equal(wkwReadJson(wakeW.wakeRecordPathFor(fx.watchStateDir, idH1)).status, 'failed');
+  const keptSup = wakeW.readSuppressionEntries(fx.watchStateDir, 'task', 'codex').entries;
+  assert.equal(keptSup.some((entry) => entry.chain === 'beta'), true, 'N6-1：handoff 推送 failed 必须 saveMergeKeep 保留 B 的压制项');
+
+  const eventH2 = wkwWakeEvent({
+    notificationId: idH2, previousPending: idH1, isRetry: false,
+    actionableTasks: ['task-beta-boss@codex.md'],
+    currentAssignments: [wkwAssign('beta')],
+    events: [archivedAlpha, noticeEv], freshEvents: [noticeEv],
+  });
+  const retriedHandoff = await wakeW.runWakeHook(fx.hookOptions('codex', { event: eventH2, now: t0 + 1000, runner }));
+  assert.equal(retriedHandoff.result, 'pushed', JSON.stringify(retriedHandoff));
+  assert.equal(retriedHandoff.reason, 'handoff');
+  assert.equal(argvList.length, 2, 'H1 failed + P2 后 handoff 恰补推 B 1 次（合计 spawn 2 次）');
+  assert.ok(argvList[1][4].includes('task-beta-boss@codex.md'));
+  assert.deepEqual(wakeW.readSuppressionEntries(fx.watchStateDir, 'task', 'codex').entries, [], '推送成功后 B 压制项应清空');
+});
+
+test('wake 契约补测⑨：completePushAttempt failed 成功删除当前新 pending 的 skip 记录，P2 isRetry 重算补推一次', async (t) => {
+  const fx = wkwWakeFixture(t, { wake: wkwPushWake({ minIntervalMs: 0 }) });
+  const tNow = Date.now();
+  const idOld = wkwNf('c4');
+  const idCur = wkwNf('c5');
+  wkwPutRecord(fx.watchStateDir, idOld, wkwInflight(idOld, { attemptId: 'att-skip-clean', agent: 'codex' }));
+  wkwPutRecord(fx.watchStateDir, idCur, {
+    v: 1, notificationId: idCur, agent: 'codex', mode: 'task', status: 'skip', decisionReason: 'no_actionable_event',
+    spawnAt: null, lastSpawnAt: null, at: tNow - 1000, attemptId: null, pid: null, rc: null, durationMs: null,
+    binaryResolved: null, errorCode: null,
+  });
+  const skipPath = wakeW.wakeRecordPathFor(fx.watchStateDir, idCur);
+  const statePath = path.join(fx.watchStateDir, 'task-codex.json');
+  wkwWriteJson(statePath, wkwPendingState(idCur));
+
+  const res = wakeW.completePushAttempt({
+    watchStateDir: fx.watchStateDir, mode: 'task', agent: 'codex',
+    notificationId: idOld, attemptId: 'att-skip-clean', stateFilePath: statePath,
+    outcome: { rc: 1, timedOut: false, spawnError: null, durationMs: 3 }, now: tNow,
+  });
+  assert.deepEqual(res, { committed: true, ok: false, errorCode: 'WAKE_SPAWN_FAILED' });
+  assert.equal(fs.existsSync(skipPath), false, '旧尝试 failed 提交后须在同锁内删除当前新 pending 的 skip 记录');
+  assert.equal(wkwReadJson(wakeW.wakeRecordPathFor(fx.watchStateDir, idOld)).status, 'failed');
+  assert.equal(fs.existsSync(wakeW.wakePushLockPathFor(fx.watchStateDir, 'task', 'codex')), false);
+
+  let calls = 0;
+  const retryRes = await wakeW.runWakeHook(fx.hookOptions('codex', {
+    event: { ...wkwDirectEvent('gamma', idCur), isRetry: true }, now: tNow + 1000,
+    runner: async () => { calls += 1; return { rc: 0, timedOut: false, durationMs: 2 }; },
+  }));
+  assert.equal(retryRes.result, 'pushed');
+  assert.equal(calls, 1, 'skip 记录被清理后 P2 的 isRetry 不再短路，重算补推 C 一次');
+});
+
+test('wake 契约补测§7.4④⑤：skip 记录写失败与压制表写失败均不抛错、落 failed 审计、释放锁', async (t) => {
+  const makeSkipEvent = (nid) => {
+    const noticeEv = { action: 'notice_new', kind: 'notice', chain: 'notice-skip', name: 'notice-skip-boss@codex.md' };
+    return wkwWakeEvent({ notificationId: nid, freshEvents: [noticeEv], events: [noticeEv] });
+  };
+  const captureStderr = () => {
+    const lines = [];
+    const orig = console.error;
+    console.error = (...args) => { lines.push(args.map(String).join(' ')); };
+    return { lines, restore: () => { console.error = orig; } };
+  };
+
+  // ④ saveReplace 成功但写 skip 记录 renameSync 抛错
+  const fxA = wkwWakeFixture(t, { wake: wkwPushWake({ minIntervalMs: 0 }) });
+  const nidA = wkwNf('d3');
+  const recPathA = wakeW.wakeRecordPathFor(fxA.watchStateDir, nidA);
+  const supPathA = wakeW.wakeSuppressionPathFor(fxA.watchStateDir, 'task', 'codex');
+  const lockPathA = wakeW.wakePushLockPathFor(fxA.watchStateDir, 'task', 'codex');
+  const fsImplA = {
+    ...fs,
+    renameSync(src, dest) {
+      if (String(dest) === recPathA) {
+        const err = new Error('injected skip record rename failure');
+        err.code = 'EIO';
+        throw err;
+      }
+      return fs.renameSync(src, dest);
+    },
+  };
+  const capA = captureStderr();
+  let resA;
+  try {
+    resA = await wakeW.runWakeHook(fxA.hookOptions('codex', {
+      event: makeSkipEvent(nidA), now: Date.now(), fsImpl: fsImplA,
+    }));
+  } finally {
+    capA.restore();
+  }
+  assert.equal(resA.result, 'failed');
+  assert.equal(resA.action, 'skip_failed');
+  assert.equal(resA.errorCode, 'WAKE_SKIP_RECORD_WRITE_FAILED');
+  assert.ok(capA.lines.some((line) => line.includes('WAKE_SKIP_RECORD_WRITE_FAILED')));
+  assert.equal(fs.existsSync(recPathA), false);
+  assert.equal(fs.existsSync(supPathA), true, 'saveReplace 已成功，压制表文件应存在');
+  assert.equal(fs.existsSync(lockPathA), false, 'skip 写失败必须释放短锁');
+  const auditA = wkwAuditEntries(fxA.watchStateDir).at(-1);
+  assert.equal(auditA.result, 'failed');
+  assert.equal(auditA.errorCode, 'WAKE_SKIP_RECORD_WRITE_FAILED');
+
+  // ⑤ saveReplace 本身写压制表失败返回 false → 不写 skip 记录 + stderr WAKE_SUPPRESSION_WRITE_FAILED
+  const fxB = wkwWakeFixture(t, { wake: wkwPushWake({ minIntervalMs: 0 }) });
+  const nidB = wkwNf('d4');
+  const recPathB = wakeW.wakeRecordPathFor(fxB.watchStateDir, nidB);
+  const supPathB = wakeW.wakeSuppressionPathFor(fxB.watchStateDir, 'task', 'codex');
+  const lockPathB = wakeW.wakePushLockPathFor(fxB.watchStateDir, 'task', 'codex');
+  const fsImplB = {
+    ...fs,
+    renameSync(src, dest) {
+      if (String(dest) === supPathB) {
+        const err = new Error('injected suppression rename ENOSPC');
+        err.code = 'ENOSPC';
+        throw err;
+      }
+      return fs.renameSync(src, dest);
+    },
+  };
+  const capB = captureStderr();
+  let resB;
+  try {
+    resB = await wakeW.runWakeHook(fxB.hookOptions('codex', {
+      event: makeSkipEvent(nidB), now: Date.now(), fsImpl: fsImplB,
+    }));
+  } finally {
+    capB.restore();
+  }
+  assert.equal(resB.action, 'skip_failed');
+  assert.equal(resB.result, 'failed');
+  assert.equal(resB.errorCode, 'WAKE_SUPPRESSION_WRITE_FAILED');
+  assert.ok(capB.lines.some((line) => line.includes('WAKE_SUPPRESSION_WRITE_FAILED')));
+  assert.equal(fs.existsSync(recPathB), false, '压制表保存失败时不得写 skip 记录');
+  assert.equal(fs.existsSync(lockPathB), false);
+  const auditB = wkwAuditEntries(fxB.watchStateDir).at(-1);
+  assert.equal(auditB.result, 'failed');
+  assert.equal(auditB.errorCode, 'WAKE_SUPPRESSION_WRITE_FAILED');
+
+  const retryOk = await wakeW.runWakeHook(fxB.hookOptions('codex', {
+    event: { ...makeSkipEvent(nidB), isRetry: true }, now: Date.now() + 1000,
+  }));
+  assert.equal(retryOk.result, 'skip', '解除故障后下次重投可正常保存 skip');
+  assert.equal(fs.existsSync(recPathB), true);
+});
+
+test('wake 契约补测§7.4e：自动 push 锁内写 inflight 抛错返回 write_failed、放锁、saveMergeKeep 保留压制并落失败审计', async (t) => {
+  const fx = wkwWakeFixture(t, { wake: wkwPushWake({ minIntervalMs: 0 }) });
+  const tNow = Date.now();
+  const nid = wkwNf('d5');
+  const recPath = wakeW.wakeRecordPathFor(fx.watchStateDir, nid);
+  const supPath = wakeW.wakeSuppressionPathFor(fx.watchStateDir, 'task', 'codex');
+  const lockPath = wakeW.wakePushLockPathFor(fx.watchStateDir, 'task', 'codex');
+  fs.mkdirSync(path.dirname(supPath), { recursive: true });
+  fs.writeFileSync(supPath, JSON.stringify([{ chain: 'keep-me', blockingChains: ['other'], suppressedAt: tNow - 1000 }]), 'utf8');
+  const fsImpl = {
+    ...fs,
+    renameSync(src, dest) {
+      if (String(dest) === recPath) {
+        const err = new Error('injected inflight write ENOSPC');
+        err.code = 'ENOSPC';
+        throw err;
+      }
+      return fs.renameSync(src, dest);
+    },
+  };
+  let calls = 0;
+  const res = await wakeW.runWakeHook(fx.hookOptions('codex', {
+    event: wkwDirectEvent('gamma', nid), now: tNow, fsImpl,
+    runner: async () => { calls += 1; return { rc: 0, timedOut: false, durationMs: 2 }; },
+  }));
+  assert.equal(res.action, 'write_failed', JSON.stringify(res));
+  assert.equal(res.result, 'failed');
+  assert.equal(res.errorCode, 'ENOSPC');
+  assert.equal(calls, 0, 'inflight 未落盘不得执行 runner');
+  assert.equal(fs.existsSync(recPath), false);
+  assert.equal(fs.existsSync(lockPath), false, 'write_failed 后短锁必须已释放');
+  const recordsDir = path.dirname(recPath);
+  if (fs.existsSync(recordsDir)) {
+    assert.deepEqual(fs.readdirSync(recordsDir).filter((name) => name.endsWith('.tmp')), [], '不得残留临时文件');
+  }
+  const supAfter = wakeW.readSuppressionEntries(fx.watchStateDir, 'task', 'codex');
+  assert.equal(supAfter.entries.some((entry) => entry.chain === 'keep-me'), true, 'saveMergeKeep 应保留原压制表项');
+  const audit = wkwAuditEntries(fx.watchStateDir).at(-1);
+  assert.equal(audit.result, 'failed');
+  assert.equal(audit.errorCode, 'ENOSPC');
+});
+
+test('wake 契约补测手动锁内①~③与清理兜底：临界区抛错归一 failed JSON 且放锁；commit_error 重调后 commit_deferred；skip 清理异常不阻断提交', async (t) => {
+  // ① 手动锁内写 inflight renameSync 抛错
+  const fx1 = wkwWakeFixture(t, { wake: wkwPushWake({ minIntervalMs: 0 }) });
+  wkwWriteTask(fx1, 'task-gamma-boss@codex.md');
+  const d1 = await fx1.scan({ now: Date.now() });
+  await d1.confirm({ requireAck: true });
+  const recPath1 = wakeW.wakeRecordPathFor(fx1.watchStateDir, d1.event.notificationId);
+  const lockPath1 = wakeW.wakePushLockPathFor(fx1.watchStateDir, 'task', 'codex');
+  const fsImpl1 = {
+    ...fs,
+    renameSync(src, dest) {
+      if (String(dest) === recPath1) {
+        const err = new Error('manual inflight rename ENOSPC');
+        err.code = 'ENOSPC';
+        throw err;
+      }
+      return fs.renameSync(src, dest);
+    },
+  };
+  let runnerCalls1 = 0;
+  const out1 = await wakeW.executeManualWake(fx1.hookOptions('codex', {
+    mailboxRoot: fx1.mailboxRoot, fsImpl: fsImpl1, now: Date.now(),
+    runner: async () => { runnerCalls1 += 1; return { rc: 0, timedOut: false, durationMs: 2 }; },
+  }));
+  assert.equal(out1.exitCode, 1);
+  assert.equal(out1.stdoutObj.status, 'failed');
+  assert.equal(out1.stdoutObj.code, 'ENOSPC');
+  assert.doesNotThrow(() => JSON.stringify(out1.stdoutObj));
+  assert.equal(fs.existsSync(lockPath1), false, '手动临界区抛错必须释放 push.lock');
+  assert.equal(runnerCalls1, 0);
+  assert.equal(wkwAuditEntries(fx1.watchStateDir).at(-1).result, 'failed');
+
+  // ② 锁内 readPendingStateSync 抛 WATCH_STATE_CORRUPT（取锁后 hook 改写坏 state）
+  const fx2 = wkwWakeFixture(t, { wake: wkwPushWake({ minIntervalMs: 0 }) });
+  wkwWriteTask(fx2, 'task-gamma-boss@codex.md');
+  const d2 = await fx2.scan({ now: Date.now() });
+  await d2.confirm({ requireAck: true });
+  const lockPath2 = wakeW.wakePushLockPathFor(fx2.watchStateDir, 'task', 'codex');
+  let corrupted = false;
+  const out2 = await wakeW.executeManualWake(fx2.hookOptions('codex', {
+    mailboxRoot: fx2.mailboxRoot, now: Date.now(),
+    hooks: {
+      afterCreateVerify() {
+        if (corrupted) return;
+        corrupted = true;
+        fs.writeFileSync(fx2.hookOptions('codex').stateFilePath, '{broken-state-json', 'utf8');
+      },
+    },
+  }));
+  assert.equal(corrupted, true);
+  assert.equal(out2.exitCode, 1);
+  assert.deepEqual(out2.stdoutObj, { status: 'failed', code: 'WATCH_STATE_CORRUPT' });
+  assert.equal(fs.existsSync(lockPath2), false);
+
+  // ③ completePushAttempt commit_error 重调一次仍失败 → commit_deferred；记录保持 inflight；短锁释放
+  const fx3 = wkwWakeFixture(t, { wake: wkwPushWake({ minIntervalMs: 0 }) });
+  wkwWriteTask(fx3, 'task-gamma-boss@codex.md');
+  const d3 = await fx3.scan({ now: Date.now() });
+  await d3.confirm({ requireAck: true });
+  const recPath3 = wakeW.wakeRecordPathFor(fx3.watchStateDir, d3.event.notificationId);
+  const lockPath3 = wakeW.wakePushLockPathFor(fx3.watchStateDir, 'task', 'codex');
+  let recordRenames = 0;
+  const fsImpl3 = {
+    ...fs,
+    renameSync(src, dest) {
+      if (String(dest) === recPath3) {
+        recordRenames += 1;
+        if (recordRenames > 1) {
+          const err = new Error('commit rename EIO');
+          err.code = 'EIO';
+          throw err;
+        }
+      }
+      return fs.renameSync(src, dest);
+    },
+  };
+  let runnerCalls3 = 0;
+  const out3 = await wakeW.executeManualWake(fx3.hookOptions('codex', {
+    mailboxRoot: fx3.mailboxRoot, fsImpl: fsImpl3, now: Date.now(),
+    runner: async () => { runnerCalls3 += 1; return { rc: 0, timedOut: false, durationMs: 2 }; },
+  }));
+  assert.equal(runnerCalls3, 1);
+  assert.ok(recordRenames >= 3, `临界区 1 次 inflight + 两次 completePushAttempt 尝试，实际 rename=${recordRenames}`);
+  assert.equal(out3.exitCode, 0);
+  assert.equal(out3.stdoutObj.status, 'in_progress');
+  assert.equal(out3.stdoutObj.reason, 'commit_deferred');
+  assert.equal(out3.auditResult, 'commit_deferred');
+  assert.equal(wkwReadJson(recPath3).status, 'inflight', 'commit_error 不得覆盖原 inflight 记录');
+  assert.equal(fs.existsSync(lockPath3), false);
+
+  // completePushAttempt 本身不抛并返回 commit_error；以及 !ok 清理 readPendingStateSync 抛错时 best-effort 吞掉仍提交 failed
+  const fx4 = wkwWakeFixture(t, { wake: wkwPushWake({ minIntervalMs: 0 }) });
+  const idCl = wkwNf('d6');
+  wkwPutRecord(fx4.watchStateDir, idCl, wkwInflight(idCl, { attemptId: 'att-clean-4', agent: 'codex' }));
+  const badState = path.join(fx4.watchStateDir, 'bad-state.json');
+  fs.writeFileSync(badState, '{bad-json', 'utf8');
+  const origErr = console.error;
+  const errLines = [];
+  console.error = (...args) => { errLines.push(args.map(String).join(' ')); };
+  let commitRes;
+  try {
+    commitRes = wakeW.completePushAttempt({
+      watchStateDir: fx4.watchStateDir, mode: 'task', agent: 'codex',
+      notificationId: idCl, attemptId: 'att-clean-4', stateFilePath: badState,
+      outcome: { rc: 1, timedOut: false, spawnError: null, durationMs: 2 }, now: Date.now(),
+    });
+  } finally {
+    console.error = origErr;
+  }
+  assert.deepEqual(commitRes, { committed: true, ok: false, errorCode: 'WAKE_SPAWN_FAILED' });
+  assert.ok(errLines.some((line) => line.includes('WAKE_SKIP_CLEANUP_FAILED')));
+  assert.equal(wkwReadJson(wakeW.wakeRecordPathFor(fx4.watchStateDir, idCl)).status, 'failed');
+  assert.equal(fs.existsSync(wakeW.wakePushLockPathFor(fx4.watchStateDir, 'task', 'codex')), false);
+});
+
+test('wake 契约补测§7.3 源码时序守卫与锁读回复核：confirm < runWakeHook(try 内) < rearm < return 0；afterCreateVerify token 不符 lock_lost 不删锁', (t) => {
+  const src = fs.readFileSync(wkwWatchScript, 'utf8').replace(/\r\n/g, '\n');
+  const start = src.indexOf('\n      if (delivery) {\n');
+  assert.ok(start >= 0);
+  const end = src.indexOf('\n      await sleepUnlessStopped(', start);
+  assert.ok(end > start);
+  const block = src.slice(start, end);
+  const iConfirm = block.indexOf('delivery.confirm');
+  const iHook = block.indexOf('runWakeHook(');
+  const iRearm = block.indexOf('rearmAfterRelease =');
+  const iReturn = block.indexOf('return 0;');
+  assert.ok(iConfirm > 0 && iHook > iConfirm && iRearm > iHook && iReturn > iRearm,
+    `源码顺序须 confirm(${iConfirm}) < runWakeHook(${iHook}) < rearm(${iRearm}) < return 0(${iReturn})`);
+  const iTry = block.indexOf('try {', iConfirm);
+  assert.ok(iTry > iConfirm && iTry < iHook, 'runWakeHook 调用必须包在 delivery.confirm 之后的 try 块内');
+
+  const root = wkwTemp(t, 'atw-wake-lock-verify-');
+  const lockRes = wakeW.acquirePushMutex(root, 'task', 'codex', {
+    maxWaitMs: 0,
+    hooks: {
+      afterCreateVerify(lockPath) {
+        fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: 'intruder-token', at: Date.now() }), 'utf8');
+      },
+    },
+  });
+  assert.equal(lockRes.ok, false);
+  assert.equal(lockRes.reason, 'lock_lost');
+  const lockFile = wakeW.wakePushLockPathFor(root, 'task', 'codex');
+  assert.equal(fs.existsSync(lockFile), true, 'lock_lost 不得误删已被替换的根锁文件');
+  assert.equal(JSON.parse(fs.readFileSync(lockFile, 'utf8')).token, 'intruder-token');
 });

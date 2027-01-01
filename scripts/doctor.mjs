@@ -27,13 +27,24 @@ import { fileURLToPath } from 'node:url';
 
 import { FRAMEWORK_VERSION, cleanSubprocessEnv } from './init.mjs';
 import {
+  WAKE_KIND_META,
   coordinatorOf,
   hostKey,
   isFederated,
   machineForHost,
+  resolveWakeKind,
   stripBom,
   validateTeamworkConfig,
 } from './lib/teamwork-config.mjs';
+import {
+  maskHome,
+  precheckCodexThread,
+  resolveCodexBinary,
+  wakeDirFor,
+  wakeLockErrorPathFor,
+  wakePushLockPathFor,
+  wakeRecordsDirFor,
+} from './lib/wake.mjs';
 
 const SELF_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SOURCE_ROOT = path.resolve(SELF_DIR, '..');
@@ -58,6 +69,7 @@ const RUNTIME_REQUIRED = [
   'scripts/lib/task-protocol.mjs',
   'scripts/lib/mailbox-snapshot.mjs',
   'scripts/lib/transport.mjs',
+  'scripts/lib/wake.mjs',
   'assets/cockpit.html',
   'assets/cockpit.css',
   'assets/cockpit.core.js',
@@ -556,6 +568,108 @@ function collectRoadmap(mainRoot, configInfo, configPath, addIssue, options = {}
   };
 }
 
+function readWakeRecordsCache(stateDir) {
+  const directory = wakeRecordsDirFor(stateDir);
+  let names;
+  try {
+    names = fs.readdirSync(directory);
+  } catch (error) {
+    if (error.code === 'ENOENT') return { unreadable: false, records: [] };
+    return { unreadable: true, records: [] };
+  }
+  const records = [];
+  for (const name of Array.isArray(names) ? names : []) {
+    if (typeof name !== 'string' || !name.endsWith('.json')) continue;
+    try {
+      const parsed = JSON.parse(stripBom(fs.readFileSync(path.join(directory, name), 'utf8')));
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) records.push(parsed);
+    } catch { /* 单条记录损坏跳过该条 */ }
+  }
+  return { unreadable: false, records };
+}
+
+function inspectWakeLockArtifacts(stateDir, addIssue) {
+  const wakeDir = wakeDirFor(stateDir);
+  const markerPath = wakeLockErrorPathFor(stateDir);
+  try {
+    const stat = fs.statSync(markerPath);
+    if (stat.isFile()) {
+      let payload = null;
+      try { payload = JSON.parse(stripBom(fs.readFileSync(markerPath, 'utf8'))); } catch { payload = null; }
+      const fields = payload !== null && typeof payload === 'object' && !Array.isArray(payload)
+        ? `code=${payload.code ?? 'unknown'}, message=${payload.message ?? 'unknown'}, agent=${payload.agent ?? 'unknown'}, mode=${payload.mode ?? 'unknown'}`
+        : '标记内容不可解析';
+      addIssue('warning', 'WAKE_LOCK_UNSUPPORTED',
+        `推送短锁硬链接创建失败标记存在：${maskHome(markerPath)}（${fields}）；`
+        + 'stateDir 须位于支持硬链接的本地卷（NTFS/ext4/APFS），修复后重跑 doctor 复核',
+        'watchers');
+    }
+  } catch { /* ENOENT 等按不存在 */ }
+  let names = [];
+  try { names = fs.readdirSync(wakeDir); } catch { names = []; }
+  const now = Date.now();
+  const orphans = [];
+  for (const name of Array.isArray(names) ? names : []) {
+    if (typeof name !== 'string') continue;
+    if (!name.includes('.stale.') && !name.includes('.release.')) continue;
+    const file = path.join(wakeDir, name);
+    try {
+      const stat = fs.statSync(file);
+      if (stat.isFile() && now - stat.mtimeMs > 30_000) orphans.push(maskHome(file));
+    } catch { /* ignore */ }
+  }
+  if (orphans.length > 0) {
+    addIssue('info', 'WAKE_LOCK_ORPHAN',
+      `wake/ 下存在超龄隔离锁副本（不自动回收，供排障）：${orphans.join(', ')}`, 'watchers');
+  }
+}
+
+function inspectPushLock(stateDir, mode, agent, addIssue) {
+  const lockPath = wakePushLockPathFor(stateDir, mode, agent);
+  let stat;
+  try { stat = fs.statSync(lockPath); } catch { return; }
+  if (!stat.isFile()) return;
+  let raw = null;
+  try { raw = fs.readFileSync(lockPath, 'utf8'); } catch (error) {
+    if (error.code === 'ENOENT') return;
+    raw = null;
+  }
+  let record = null;
+  if (raw !== null) {
+    try { record = JSON.parse(stripBom(raw)); } catch { record = null; }
+  }
+  const valid = record !== null && typeof record === 'object' && !Array.isArray(record)
+    && typeof record.token === 'string' && record.token !== ''
+    && Number.isFinite(record.at);
+  const stale = valid && Date.now() - record.at > 30_000;
+  if (!valid || stale) {
+    addIssue('warning', 'WAKE_LOCK_STALE_OR_CORRUPT',
+      `推送短锁${valid ? '陈旧' : '损坏'}：${maskHome(lockPath)}（${valid ? '锁龄超过 30s 未被接管' : '内容不可解析或缺合法 token/at'}）；`
+      + '若刚经历系统休眠唤醒/长卡顿可能为瞬时窗口，请稍后重跑 doctor 复核；确认无在跑推送临界区后再人工核查/删除该锁文件',
+      `watcher:${mode}:${agent}`);
+  }
+}
+
+function wakeNotReadyDetail(mode, agent, resolved, thread, wake) {
+  const parts = [];
+  const binaryOk = resolved?.ok === true && typeof resolved.path === 'string';
+  const threadOk = thread?.found === true;
+  if (!binaryOk) {
+    const triedSummary = (Array.isArray(resolved?.tried) ? resolved.tried : [])
+      .map((item) => `${item?.source ?? 'unknown'}:${maskHome(String(item?.detail ?? ''))}`)
+      .join('; ');
+    parts.push(`WAKE_BINARY_NOT_FOUND（tried: ${triedSummary || '无'}；请在名册设置 wake.binaryPath 指向真实 codex.exe）`);
+  }
+  if (!threadOk) {
+    const threadId = typeof wake?.threadId === 'string' ? wake.threadId : '';
+    const checked = (Array.isArray(thread?.checked) ? thread.checked : [])
+      .map((item) => maskHome(String(item)))
+      .join(', ');
+    parts.push(`WAKE_THREAD_NOT_FOUND（threadId 前缀 ${threadId.slice(0, 8)}，checked: ${checked || '无'}；请在桌面打开该会话或核对 threadId）`);
+  }
+  return `${mode}/${agent}：推送通道未就绪——${parts.join('；')}`;
+}
+
 function collectWatchers(mainRoot, configInfo, configPath, machine, addIssue) {
   const watchers = {
     stateDir: null,
@@ -581,13 +695,118 @@ function collectWatchers(mainRoot, configInfo, configPath, machine, addIssue) {
   }
   const tool = resolveToolPath(mainRoot, 'mailbox-watch.mjs');
   const hereHost = machine.host ?? os.hostname();
-  const addIdentity = (mode, agent, role) => {
+  const recordsCache = readWakeRecordsCache(stateDir);
+  let ledgerUnreadableReported = false;
+  const binaryCache = new Map();
+  const threadCache = new Map();
+  const resolveBinaryCached = (wake) => {
+    const key = JSON.stringify([
+      wake?.binaryPath ?? '',
+      process.env.ProgramFiles ?? '',
+      process.env.LOCALAPPDATA ?? '',
+      process.env.CODEX_HOME ?? '',
+      os.homedir(),
+      process.platform,
+      process.arch,
+    ]);
+    if (!binaryCache.has(key)) {
+      binaryCache.set(key, resolveCodexBinary({
+        wake: wake ?? {},
+        env: process.env,
+        homeDir: os.homedir(),
+        platform: process.platform,
+        arch: process.arch,
+        fsImpl: fs,
+      }));
+    }
+    return binaryCache.get(key);
+  };
+  const precheckThreadCached = (threadId) => {
+    const key = JSON.stringify([threadId, process.env.CODEX_HOME ?? '', os.homedir()]);
+    if (!threadCache.has(key)) {
+      threadCache.set(key, precheckCodexThread({
+        threadId, env: process.env, homeDir: os.homedir(), fsImpl: fs,
+      }));
+    }
+    return threadCache.get(key);
+  };
+  const reportLedgerUnreadable = () => {
+    if (ledgerUnreadableReported) return;
+    ledgerUnreadableReported = true;
+    addIssue('info', 'WAKE_LEDGER_UNREADABLE',
+      `wake records 目录不可读，lastWake* 无法汇总：${maskHome(wakeRecordsDirFor(stateDir))}`, 'watchers');
+  };
+  const pickRecord = (notificationId, agent, mode) => {
+    if (recordsCache.unreadable) return null;
+    const matches = recordsCache.records.filter(
+      (record) => record && record.notificationId === notificationId,
+    );
+    return matches.find((record) => record.agent === agent && record.mode === mode)
+      ?? matches[0] ?? null;
+  };
+  const buildWakeSummary = (mode, agent, agentRecord, wakeKind) => {
+    if (wakeKind === 'session-wait') return { waitExpected: true, wake: null };
+    if (wakeKind === 'manual-pending') {
+      return {
+        waitExpected: false,
+        wake: {
+          kind: 'manual-pending',
+          waitExpected: false,
+          threadIdPrefix: null,
+          binaryReady: null,
+          threadReady: null,
+          binaryResolved: null,
+          lastWakeAt: null,
+          lastWakeRc: null,
+          lastWakeStatus: null,
+        },
+      };
+    }
+    const wake = agentRecord?.wake ?? {};
+    const resolved = resolveBinaryCached(wake);
+    const thread = precheckThreadCached(String(wake.threadId ?? '').toLowerCase());
+    const binaryReady = resolved.ok === true && typeof resolved.path === 'string';
+    const threadReady = thread.found === true;
+    if (recordsCache.unreadable) reportLedgerUnreadable();
+    let last = null;
+    if (!recordsCache.unreadable) {
+      for (const record of recordsCache.records) {
+        if (!record || record.agent !== agent || record.mode !== mode) continue;
+        const currentAt = Number.isFinite(record.at) ? record.at : -Infinity;
+        const lastAt = last === null ? -Infinity : (Number.isFinite(last.at) ? last.at : -Infinity);
+        if (last === null || currentAt > lastAt) last = record;
+      }
+    }
+    return {
+      waitExpected: false,
+      resolved,
+      thread,
+      wake: {
+        kind: 'codex-queue',
+        waitExpected: false,
+        threadIdPrefix: typeof wake.threadId === 'string' ? wake.threadId.slice(0, 8) : null,
+        binaryReady,
+        threadReady,
+        binaryResolved: binaryReady ? maskHome(resolved.path) : null,
+        lastWakeAt: last?.at ?? null,
+        lastWakeRc: last?.rc ?? null,
+        lastWakeStatus: last?.status ?? null,
+      },
+    };
+  };
+  inspectWakeLockArtifacts(stateDir, addIssue);
+
+  const addIdentity = (mode, agent, role, agentRecord) => {
     const source = `watcher:${mode}:${agent}`;
+    const wakeKind = resolveWakeKind(config, mode, agent);
+    const kindMeta = WAKE_KIND_META[wakeKind] ?? WAKE_KIND_META['session-wait'];
+    if (kindMeta.category === 'push') inspectPushLock(stateDir, mode, agent, addIssue);
     const args = ['status', '--mode', mode, '--state-dir', stateDir, '--config', configPath];
     if (mode === 'task') args.push('--agent', agent);
     const result = runTool(tool, args, { cwd: mainRoot, label: `mailbox-watch.mjs status (${mode}/${agent})` });
     if (result.state === 'error') {
       addIssue('error', result.code, result.detail, source);
+      const summary = buildWakeSummary(mode, agent, agentRecord, wakeKind);
       watchers.identities.push({
         mode,
         agent,
@@ -601,6 +820,8 @@ function collectWatchers(mainRoot, configInfo, configPath, machine, addIssue) {
         error: { code: result.code, detail: result.detail },
         waitPresences: [],
         waitObservation: 'local-process-observation',
+        waitExpected: summary.waitExpected,
+        wake: summary.wake,
       });
       return;
     }
@@ -618,23 +839,94 @@ function collectWatchers(mainRoot, configInfo, configPath, machine, addIssue) {
       }));
     const workerRunning = json.running === true;
     const waitObserved = waitPresences.some((presence) => presence.alive);
-    const armed = workerRunning && waitObserved;
+    const summary = buildWakeSummary(mode, agent, agentRecord, wakeKind);
+    const pendingJson = json.pending ?? null;
+    const wake = agentRecord?.wake ?? {};
+    let armed = false;
     let status = 'stopped';
-    if (armed) status = 'armed';
-    else if (workerRunning) status = 'worker-only';
-    else if (waitObserved) status = 'wait-only';
     if (json.handoverCorrupt === true) {
       addIssue('warning', 'WATCH_HANDOVER_CORRUPT', `${mode}/${agent} 换代交接标记损坏`, source);
     }
-    if (status === 'worker-only') {
-      addIssue('warning', 'WATCH_NOT_FULLY_ARMED',
-        `${mode}/${agent}：常驻 worker 运行中，但未观测到本机 alive wait 进程——未完全布防（worker-only）`, source);
-    } else if (status === 'stopped') {
-      addIssue('warning', 'WATCH_WORKER_NOT_RUNNING',
-        `${mode}/${agent}：未观测到常驻 worker 运行${json.stopRequested === true ? '（存在 stop 请求）' : ''}`, source);
-    } else if (status === 'wait-only') {
-      addIssue('warning', 'WATCH_WORKER_NOT_RUNNING',
-        `${mode}/${agent}：观测到本机 alive wait，但常驻 worker 未运行`, source);
+    if (kindMeta.category === 'session-wait') {
+      armed = workerRunning && waitObserved;
+      if (armed) status = 'armed';
+      else if (workerRunning) status = 'worker-only';
+      else if (waitObserved) status = 'wait-only';
+      if (status === 'worker-only') {
+        addIssue('warning', 'WATCH_NOT_FULLY_ARMED',
+          `${mode}/${agent}：常驻 worker 运行中，但未观测到本机 alive wait 进程——未完全布防（worker-only）`, source);
+      } else if (status === 'stopped') {
+        addIssue('warning', 'WATCH_WORKER_NOT_RUNNING',
+          `${mode}/${agent}：未观测到常驻 worker 运行${json.stopRequested === true ? '（存在 stop 请求）' : ''}`, source);
+      } else if (status === 'wait-only') {
+        addIssue('warning', 'WATCH_WORKER_NOT_RUNNING',
+          `${mode}/${agent}：观测到本机 alive wait，但常驻 worker 未运行`, source);
+      }
+    } else if (kindMeta.category === 'manual') {
+      armed = workerRunning;
+      status = workerRunning ? 'manual-armed' : 'stopped';
+      if (!workerRunning) {
+        addIssue('warning', 'WATCH_WORKER_NOT_RUNNING',
+          `${mode}/${agent}：未观测到常驻 worker 运行${json.stopRequested === true ? '（存在 stop 请求）' : ''}`, source);
+      }
+      if (waitObserved) {
+        addIssue('warning', 'WATCH_UNEXPECTED_WAIT',
+          `${mode}/${agent}：wake 模式 manual-pending 不挂 wait，但观测到本机 alive wait 进程——请引导成员结束会话内残留 wait 并复核 waitObserved=false`, source);
+      }
+      if (workerRunning && pendingJson?.id) {
+        const firstNotified = Date.parse(pendingJson.firstNotifiedAt);
+        if (Number.isFinite(firstNotified) && Date.now() - firstNotified > 600_000) {
+          addIssue('info', 'WAKE_PENDING_UNACKED',
+            `${mode}/${agent}：pending 批次 ${pendingJson.id} 超过 10 分钟未 ack，请提醒人工成员 pending → ack 或请用户介入`, source);
+        }
+      }
+    } else {
+      const resolved = summary.resolved;
+      const thread = summary.thread;
+      const wakeReady = resolved?.ok === true && typeof resolved.path === 'string' && thread?.found === true;
+      if (recordsCache.unreadable && pendingJson?.id) reportLedgerUnreadable();
+      const record = pendingJson?.id ? pickRecord(pendingJson.id, agent, mode) : null;
+      const timeoutMs = Number.isFinite(wake.timeoutMs) ? wake.timeoutMs : 15_000;
+      const staleInflight = Boolean(record && record.status === 'inflight' && Number.isFinite(record.spawnAt)
+        && Date.now() - record.spawnAt > timeoutMs + 15_000);
+      if (!workerRunning) {
+        status = 'stopped';
+        armed = false;
+        addIssue('warning', 'WATCH_WORKER_NOT_RUNNING',
+          `${mode}/${agent}：未观测到常驻 worker 运行${json.stopRequested === true ? '（存在 stop 请求）' : ''}`, source);
+        if (!wakeReady) {
+          addIssue('warning', 'WAKE_CHANNEL_NOT_READY',
+            wakeNotReadyDetail(mode, agent, resolved, thread, wake), source);
+        }
+      } else if (!wakeReady) {
+        status = 'wake-blocked';
+        armed = false;
+        addIssue('warning', 'WAKE_CHANNEL_NOT_READY',
+          wakeNotReadyDetail(mode, agent, resolved, thread, wake), source);
+      } else if (record && (record.status === 'failed' || staleInflight)) {
+        status = 'push-failed';
+        armed = false;
+        const errorCode = staleInflight ? 'WAKE_CLAIM_STALE_INFLIGHT' : (record.errorCode ?? 'WAKE_SPAWN_FAILED');
+        addIssue('warning', 'WAKE_PUSH_FAILED',
+          `${mode}/${agent}：最近推送失败（${errorCode}）批次 ${pendingJson.id} rc=${record.rc ?? 'null'} durationMs=${record.durationMs ?? 'null'}`, source);
+      } else {
+        status = 'push-armed';
+        armed = true;
+      }
+      if (waitObserved) {
+        addIssue('warning', 'WATCH_UNEXPECTED_WAIT',
+          `${mode}/${agent}：wake 模式 codex-queue（外部推送）不挂 wait，但观测到本机 alive wait 进程——请引导成员结束会话内残留 wait 并复核 waitObserved=false`, source);
+      }
+      if (wakeReady && workerRunning && pendingJson?.id && record?.status === 'ok') {
+        const parsedNotified = Date.parse(pendingJson.firstNotifiedAt);
+        const ageBase = Number.isFinite(parsedNotified)
+          ? parsedNotified
+          : (Number.isFinite(record.at) ? record.at : null);
+        if (ageBase !== null && Date.now() - ageBase > 600_000) {
+          addIssue('info', 'WAKE_UNCONSUMED',
+            `${mode}/${agent}：批次 ${pendingJson.id} 已入队超过 10 分钟仍未被消费（可执行 wake --agent ${agent} 补推或核查成员会话）`, source);
+        }
+      }
     }
     if (json.handover?.state === 'failed') {
       addIssue('warning', 'WATCH_HANDOVER_FAILED', `${mode}/${agent}：上次换代失败`, source);
@@ -658,11 +950,13 @@ function collectWatchers(mainRoot, configInfo, configPath, machine, addIssue) {
       handoverCorrupt: json.handoverCorrupt === true,
       waitPresences,
       waitObservation: 'local-process-observation',
+      waitExpected: summary.waitExpected,
+      wake: summary.wake,
     });
   };
 
   const coordinator = coordinatorOf(config, machine);
-  addIdentity('report', coordinator.id, 'coordinator');
+  addIdentity('report', coordinator.id, 'coordinator', coordinator);
   for (const agent of machine.agents) {
     if (agent.role === 'subagent') {
       watchers.notRequired.push({
@@ -682,7 +976,7 @@ function collectWatchers(mainRoot, configInfo, configPath, machine, addIssue) {
       });
       continue;
     }
-    addIdentity('task', agent.id, 'executor');
+    addIdentity('task', agent.id, 'executor', agent);
   }
   return watchers;
 }
@@ -892,8 +1186,12 @@ function formatReport(report) {
     lines.push(`  blocked: ${report.watchers.blockedReason ?? 'unknown'}`);
   }
   for (const item of report.watchers?.identities ?? []) {
-    const suffix = item.status === 'worker-only' ? '（未完全布防）' : '';
-    lines.push(`  [${item.mode}] ${item.agent}: configured=${item.configured} workerRunning=${item.workerRunning} waitObserved=${item.waitObserved} blocked=${item.blocked} armed=${item.armed} -> ${item.status}${suffix}`);
+    const suffix = item.status === 'worker-only'
+      ? '（未完全布防）'
+      : (item.status === 'wake-blocked'
+        ? '（推送通道未就绪）'
+        : (item.status === 'push-failed' ? '（最近推送失败）' : ''));
+    lines.push(`  [${item.mode}] ${item.agent}: configured=${item.configured} workerRunning=${item.workerRunning} waitObserved=${item.waitObserved} waitExpected=${item.waitExpected === true} blocked=${item.blocked} armed=${item.armed} -> ${item.status}${suffix}`);
     if (item.waitPresences?.length > 0) {
       lines.push(`    waitPresences: ${item.waitPresences.map((presence) => `pid=${presence.pid} alive=${presence.alive} afterSequence=${presence.afterSequence}`).join('; ')}`);
     }

@@ -6,6 +6,20 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)（1.0 前为 0.x，API/协议
 不保证兼容）；版本事实源 = git tag `v<semver>`（不另设 VERSION 文件，避免漂移）。
 
+## [0.6.0] - 2027-01-01
+
+> 吸收 SGXMB G10 反馈（Codex 桌面版队列推送唤醒）；反馈原件仅在本地 `feedback/`（gitignored），不入仓。
+
+### 新增
+
+- **名册 `wake` 配置（唤醒通道分层）**：agent 新增可选 `wake` 块，`kind` 支持 `session-wait`（默认）/`codex-queue`（`push`）/`manual-pending`（`manual`），由 `teamwork-config.mjs` 导出 `WAKE_KIND_META` 作单一事实源（`category`/`waitExpected`/`backend`）并配 `resolveWakeKind`/`resolveWaitExpected`；`codex-queue` 必填全仓唯一 `threadId`（UUID 通用含 v7，规范化小写）、可选 `binaryPath`（建议留空自动解析）/`extraArgs`（安全黑名单禁注入 `--thread`/`--message`/`-t`/`-m`/`--`）/`timeoutMs`/`minIntervalMs`；`session-wait` 与 `manual-pending` 仅允许 `kind`；`subagent` 禁配 `wake`、`codex-queue` 仅允许 `executor`；未声明 `wake` 的旧名册规范化结果与 v0.5.0 完全一致（无 `wake` 键）。
+- **`codex-queue` 外部推送唤醒**：worker 在 `delivery.confirm({ requireAck: true })` 落盘后触发 `codex queue --thread <UUID> --message <短指针>`（默认不带 `--resume`，`spawn` 参数数组 `shell:false`、`windowsHide:true`，永不拼 shell 或 spawn `.cmd/.bat/.ps1`）；二进制多源只读解析（显式 `binaryPath` → `config.toml` `CODEX_CLI_PATH` → PATH 原生 exe → MSIX WindowsApps → 桌面用户 bin）并做 win32 `MZ` 校验；线程存在性预检（`session_index.jsonl` 与 `sessions/`/`archived_sessions/` 精确 `-<threadId>.jsonl`，不按 mtime 猜 guardian）；推送持久化按 `notificationId` 记录去重、压制表接棒（handoff/mixed）、真实 spawn 限流与每身份短互斥锁（`fs.linkSync` 原子发布 + 陈旧接管/释放隔离复核，不删改他人锁）；推送失败不伤信箱 `pending`，提供 `mailbox-watch.mjs wake --agent <花名> [--force]` 手动补推（判成功只认 `status==='pushed'`，`--force` 只越过 `already_pushed` 窗口）。
+- **布防分层与代码护栏**：push 会话内不挂 `wait`，`wait` 子命令对 `waitExpected:false`（push/manual）返回 `WATCH_WAIT_NOT_EXPECTED`（exit 1）；`doctor` 新增 `push-armed`/`wake-blocked`/`push-failed` 与 `manual-armed`（含 coordinator `report` 身份的 `manual-pending`），并输出 `WATCH_UNEXPECTED_WAIT`/`WAKE_CHANNEL_NOT_READY`/`WAKE_PUSH_FAILED`/`WAKE_UNCONSUMED`/`WAKE_PENDING_UNACKED`/`WAKE_LOCK_STALE_OR_CORRUPT`/`WAKE_LOCK_UNSUPPORTED`/`WAKE_LOCK_ORPHAN` 等告警/提示；`status` 与 `doctor` 的 JSON **增量**新增 `wake`/`waitExpected` 字段（旧字段与默认 `session-wait` 行为不变）；显式声明 `manual-pending` 的人工模式不再误报 `worker-only`（未声明 `wake` 的旧配置与旧「人工 pending 散文约定」仍为 `worker-only`，保持向后兼容）；`wake` 子命令白名单与 `--force` 仅限 `wake`（其它命令报 `WATCH_BAD_ARGS`），新增 `readPendingStateSync` 供手动锁内纯同步重读 `pending`，`ensure` 对 push/manual 返回不催挂 `wait` 的 `next` 提示。
+
+### 变更
+
+- **`init` 生成 AGENTS 与模板/文档分层**：`init.mjs` 新增导出 `computeWakePlan(config)` 与 `agentsSection(..., wakePlan)` 第 6 参，`wakePlan` 全 `false` 时受管段（除标题版本号外）与 `nextActions` 与 v0.5.0 逐字节相同；含 push/manual 时「监控布防」小节改为精简分层表述（跨机逐字节一致，受管段保持 ≤50 行/≤4500 字节）并保留 ack 幂等、身份/跨树命令、成员 watcher 异常主脑兜底（按模式 `armed` 闭环、CU 仅用户单独明确授权）等关键规则，`nextActions` 按模式提示（push `ensure` 后无需挂 `wait`、manual 手动 `pending`）；模板 `templates/AGENTS.teamwork.md`、协议 `docs/protocol.md`（`wake` 配置、各模式 `armed` 定义、`wake` 补推与错误码、`status.wake`）、`docs/cockpit-design.md`（登记只读 `status.wake` 增量字段）、`docs/agent-onboarding.md`（合并外部推送唤醒模式操作与排障）同步更新；`FRAMEWORK_VERSION` 升级为 `0.6.0`。
+
 ## [0.5.0] - 2026-12-29
 
 > 吸收 SGXMB v0.4.1 实战反馈及根因附录（G1–G9）的批判性全局化版本；反馈原件仅在本地 `feedback/`（gitignored），不入仓。
@@ -237,6 +251,7 @@
   设计文档默认外置（`roadmap.designDir`，默认 `../design`）
 - `init` 开箱即用：名册/信箱骨架/框架随仓分发/AGENTS 注入/设计目录惰性模板
 
+[0.6.0]: https://github.com/Zehee/agentTeamWork/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/Zehee/agentTeamWork/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/Zehee/agentTeamWork/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Zehee/agentTeamWork/compare/v0.3.1...v0.4.0

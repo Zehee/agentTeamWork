@@ -332,17 +332,7 @@ export async function removeNotificationsOf(statePath, notificationId) {
   }
 }
 
-export async function readAcknowledgement(statePath, notificationId) {
-  const file = path.join(ackDirectoryFor(statePath), `${notificationId}.json`);
-  let raw;
-  try {
-    raw = await fs.readFile(file, 'utf8');
-  } catch (error) {
-    if (error.code === 'ENOENT') return null;
-    const failure = new Error(`ack 文件不可读（${file}）：${error.message}`);
-    failure.code = 'WATCH_ACK_CORRUPT';
-    throw failure;
-  }
+function parseAckRecord(raw, file, notificationId) {
   let parsed;
   try {
     parsed = JSON.parse(stripBom(raw));
@@ -363,6 +353,53 @@ export async function readAcknowledgement(statePath, notificationId) {
     throw failure;
   }
   return parsed;
+}
+
+export async function readAcknowledgement(statePath, notificationId) {
+  const file = path.join(ackDirectoryFor(statePath), `${notificationId}.json`);
+  let raw;
+  try {
+    raw = await fs.readFile(file, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    const failure = new Error(`ack 文件不可读（${file}）：${error.message}`);
+    failure.code = 'WATCH_ACK_CORRUPT';
+    throw failure;
+  }
+  return parseAckRecord(raw, file, notificationId);
+}
+
+/**
+ * 纯同步只读 pending 读取（手动 wake 短互斥锁内使用，零 await）：
+ * 复用同一 validateState / stripBom / ack 校验规则；不修改磁盘 state 所有权。
+ * 例外：state 非 ENOENT 读错误原样抛（同 readDeliveryState）；ack 非 ENOENT 读错误抛 WATCH_ACK_CORRUPT。
+ */
+export function readPendingStateSync(statePath) {
+  const emptyState = () => ({ version: 2, pendingNotification: null, sequence: 0 });
+  let raw;
+  try {
+    raw = fsSync.readFileSync(statePath, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return emptyState();
+    throw error;
+  }
+  const parsed = JSON.parse(stripBom(raw));
+  if (parsed?.version === 1 && Array.isArray(parsed.files)) return emptyState();
+  const state = validateState(parsed, statePath);
+  const pending = state.pendingNotification;
+  if (!pending) return state;
+  const file = path.join(ackDirectoryFor(statePath), `${pending.id}.json`);
+  let ackRaw;
+  try {
+    ackRaw = fsSync.readFileSync(file, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return state;
+    const failure = new Error(`ack 文件不可读（${file}）：${error.message}`);
+    failure.code = 'WATCH_ACK_CORRUPT';
+    throw failure;
+  }
+  parseAckRecord(ackRaw, file, pending.id);
+  return { ...state, pendingNotification: null };
 }
 
 export async function hasAcknowledgement(statePath, notificationId) {

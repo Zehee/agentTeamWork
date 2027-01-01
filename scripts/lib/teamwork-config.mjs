@@ -107,6 +107,17 @@ export class TeamworkConfigError extends Error {
   }
 }
 
+/** 唤醒通道单一事实源元数据：kind 值一旦发布不改名；消费方按 category/waitExpected 分派。 */
+export const WAKE_KIND_META = Object.freeze({
+  'session-wait': Object.freeze({ category: 'session-wait', waitExpected: true, backend: null }),
+  'codex-queue': Object.freeze({ category: 'push', waitExpected: false, backend: 'codex-queue' }),
+  'manual-pending': Object.freeze({ category: 'manual', waitExpected: false, backend: null }),
+});
+
+const WAKE_KEYS = Object.freeze(['kind', 'threadId', 'binaryPath', 'extraArgs', 'timeoutMs', 'minIntervalMs']);
+const WAKE_THREAD_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const WAKE_FORBIDDEN_ARG_RE = /^(--thread|--message|-t|-m)(=|$)/i;
+
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -124,9 +135,87 @@ export function stripBom(text) {
   return typeof text === 'string' && text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text;
 }
 
+function validateWake(rawWake, role, where) {
+  const label = `${where}.wake`;
+  if (role === 'subagent') {
+    throw new TeamworkConfigError(`${where}：subagent 禁止声明 wake`);
+  }
+  if (!isPlainObject(rawWake)) throw new TeamworkConfigError(`${label} 必须是对象`);
+  assertKnownNestedKeys(rawWake, WAKE_KEYS, label);
+  const kind = rawWake.kind === undefined ? 'session-wait' : rawWake.kind;
+  if (typeof kind !== 'string' || !Object.prototype.hasOwnProperty.call(WAKE_KIND_META, kind)) {
+    throw new TeamworkConfigError(`${label}.kind 必须是 ${Object.keys(WAKE_KIND_META).join(' | ')}：${rawWake.kind}`);
+  }
+  const presentKeys = Object.keys(rawWake)
+    .filter((key) => key !== '$comment' && key !== 'kind' && rawWake[key] !== undefined);
+  if (kind !== 'codex-queue') {
+    if (role !== 'executor' && role !== 'coordinator') {
+      throw new TeamworkConfigError(`${label}：${kind} 仅允许 executor 或 coordinator`);
+    }
+    if (presentKeys.length > 0) {
+      throw new TeamworkConfigError(`${label}：kind=${kind} 仅允许 kind 字段，不允许 ${presentKeys.join(', ')}`);
+    }
+    return { kind };
+  }
+  if (role !== 'executor') {
+    throw new TeamworkConfigError(`${label}：codex-queue 仅允许 role=executor`);
+  }
+  if (typeof rawWake.threadId !== 'string' || !WAKE_THREAD_ID_RE.test(rawWake.threadId)) {
+    throw new TeamworkConfigError(`${label}.threadId 必填且必须是合法 UUID：${rawWake.threadId}`);
+  }
+  const wake = { kind, threadId: rawWake.threadId.toLowerCase() };
+  if (rawWake.binaryPath !== undefined && rawWake.binaryPath !== null) {
+    if (typeof rawWake.binaryPath !== 'string') {
+      throw new TeamworkConfigError(`${label}.binaryPath 必须是字符串`);
+    }
+    if (rawWake.binaryPath !== '') {
+      const value = rawWake.binaryPath;
+      if (/[\u0000-\u001f]/.test(value)) {
+        throw new TeamworkConfigError(`${label}.binaryPath 不得含控制字符`);
+      }
+      const absolute = value.startsWith('/') || /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\');
+      if (!absolute) {
+        throw new TeamworkConfigError(`${label}.binaryPath 必须是绝对路径（/、盘符或 UNC）：${value}`);
+      }
+      const lower = value.toLowerCase();
+      if (lower.endsWith('.cmd') || lower.endsWith('.bat') || lower.endsWith('.ps1')) {
+        throw new TeamworkConfigError(`${label}.binaryPath 不得指向脚本包装器（.cmd/.bat/.ps1）：${value}`);
+      }
+      wake.binaryPath = value;
+    }
+  }
+  if (rawWake.extraArgs !== undefined && rawWake.extraArgs !== null) {
+    if (!Array.isArray(rawWake.extraArgs)) {
+      throw new TeamworkConfigError(`${label}.extraArgs 必须是字符串数组`);
+    }
+    const args = [];
+    for (const [index, item] of rawWake.extraArgs.entries()) {
+      if (typeof item !== 'string' || item === '' || item.includes('\0')) {
+        throw new TeamworkConfigError(`${label}.extraArgs[${index}] 必须是非空且不含 \\0 的字符串`);
+      }
+      if (item === '--' || WAKE_FORBIDDEN_ARG_RE.test(item)) {
+        throw new TeamworkConfigError(`${label}.extraArgs[${index}] 不允许覆盖 thread/message 参数：${item}`);
+      }
+      args.push(item);
+    }
+    if (args.length > 0) wake.extraArgs = args;
+  }
+  const timeoutMs = rawWake.timeoutMs === undefined ? 15000 : rawWake.timeoutMs;
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 30000) {
+    throw new TeamworkConfigError(`${label}.timeoutMs 必须是 [1000, 30000] 的整数：${rawWake.timeoutMs}`);
+  }
+  const minIntervalMs = rawWake.minIntervalMs === undefined ? 10000 : rawWake.minIntervalMs;
+  if (!Number.isInteger(minIntervalMs) || minIntervalMs < 0 || minIntervalMs > 60000) {
+    throw new TeamworkConfigError(`${label}.minIntervalMs 必须是 [0, 60000] 的整数：${rawWake.minIntervalMs}`);
+  }
+  wake.timeoutMs = timeoutMs;
+  wake.minIntervalMs = minIntervalMs;
+  return wake;
+}
+
 function validateAgent(raw, where) {
   if (!isPlainObject(raw)) throw new TeamworkConfigError(`${where} 必须是对象`);
-  assertKnownNestedKeys(raw, ['id', 'role', 'worktree', 'host', 'title'], where);
+  assertKnownNestedKeys(raw, ['id', 'role', 'worktree', 'host', 'title', 'wake'], where);
   if (typeof raw.id !== 'string' || !AGENT_ID_RE.test(raw.id)) {
     throw new TeamworkConfigError(`${where}.id 必须匹配 ${AGENT_ID_RE}：${raw.id}`);
   }
@@ -157,6 +246,9 @@ function validateAgent(raw, where) {
   if (raw.title !== undefined) {
     if (typeof raw.title !== 'string') throw new TeamworkConfigError(`${where}.title 必须是字符串`);
     agent.title = raw.title;
+  }
+  if (raw.wake !== undefined) {
+    agent.wake = validateWake(raw.wake, raw.role, where);
   }
   return agent;
 }
@@ -277,6 +369,12 @@ export function validateTeamworkConfig(raw, source = '<inline>') {
   const worktreeKeys = worktrees.map((item) => process.platform === 'win32' ? item.toLowerCase() : item);
   if (new Set(worktreeKeys).size !== worktreeKeys.length) {
     throw new TeamworkConfigError(`存在重复 worktree 目录名：${worktrees.join(', ')}`);
+  }
+  const wakeThreadIds = allAgents
+    .filter((agent) => agent.wake?.kind === 'codex-queue')
+    .map((agent) => agent.wake.threadId);
+  if (new Set(wakeThreadIds).size !== wakeThreadIds.length) {
+    throw new TeamworkConfigError(`wake.threadId 全仓重复：${wakeThreadIds.join(', ')}`);
   }
   if (!isPlainObject(config.transport)) throw new TeamworkConfigError('transport 必须是对象');
   assertKnownNestedKeys(config.transport, ['mode', 'pullCommand', 'watchPaths', 'pullIntervalMs'], 'transport');
@@ -446,6 +544,31 @@ export function treeAgentMap(config, machine = null) {
 
 export function agentById(config, id) {
   return allAgentsOf(config).find((agent) => agent.id === id) ?? null;
+}
+
+/** 解析身份实际生效的 wake kind：task 查 executor 的 wake.kind；report 仅显式 manual-pending 生效。 */
+export function resolveWakeKind(config, mode, agentId) {
+  const agents = config ? allAgentsOf(config) : [];
+  const record = typeof agentId === 'string'
+    ? agents.find((agent) => agent && agent.id === agentId)
+    : null;
+  if (!record) return 'session-wait';
+  if (mode === 'task') {
+    if (record.role !== 'executor') return 'session-wait';
+    const kind = record.wake?.kind ?? 'session-wait';
+    return Object.prototype.hasOwnProperty.call(WAKE_KIND_META, kind) ? kind : 'session-wait';
+  }
+  if (mode === 'report') {
+    if (record.role !== 'coordinator') return 'session-wait';
+    return record.wake?.kind === 'manual-pending' ? 'manual-pending' : 'session-wait';
+  }
+  return 'session-wait';
+}
+
+/** 该身份是否应在会话内挂受跟踪 wait（session-wait=true，push/manual=false）。 */
+export function resolveWaitExpected(config, mode, agentId) {
+  const kind = resolveWakeKind(config, mode, agentId);
+  return WAKE_KIND_META[kind]?.waitExpected ?? true;
 }
 
 /** 信箱域目录（相对主仓根）：联邦 = <mailboxDir>/<machineId>；单机 = <mailboxDir>。 */

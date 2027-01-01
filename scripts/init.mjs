@@ -58,11 +58,12 @@ import {
   mailboxScopeDir,
   stripBom,
   validateTeamworkConfig,
+  WAKE_KIND_META,
 } from './lib/teamwork-config.mjs';
 import { resolveRoadmapPaths } from './lib/roadmap.mjs';
 
 export const FRAMEWORK_NAME = 'agentTeamWork';
-export const FRAMEWORK_VERSION = '0.5.0';
+export const FRAMEWORK_VERSION = '0.6.0';
 
 const scriptsSrc = path.dirname(fileURLToPath(import.meta.url));
 const frameworkRoot = path.resolve(scriptsSrc, '..');
@@ -677,7 +678,19 @@ function gitShowRaw(repoRoot, spec) {
   return result.ok ? result.stdout : null;
 }
 
-function agentsSection(answers, scriptRel, scopeRel, machineId, roadmap) {
+export function computeWakePlan(config) {
+  const allAgents = config?.agents ?? (config?.machines ?? []).flatMap((machine) => machine?.agents ?? []);
+  let hasPush = false;
+  let hasManual = false;
+  for (const agent of allAgents ?? []) {
+    const category = WAKE_KIND_META[agent?.wake?.kind ?? 'session-wait']?.category;
+    if (category === 'push') hasPush = true;
+    else if (category === 'manual') hasManual = true;
+  }
+  return { hasPush: Boolean(hasPush), hasManual: Boolean(hasManual) };
+}
+
+export function agentsSection(answers, scriptRel, scopeRel, machineId, roadmap, wakePlan = { hasPush: false, hasManual: false }) {
   // 仓内相对路径一律正斜杠（反斜杠在 Git Bash 中会吞字符）；脚本位于 <框架根>/scripts/。
   // 曾生成 `node scripts\agentTeamWork/mailbox-watch.mjs`（路径缺 /scripts 且反斜杠），
   // AGENTS 指令全部不可执行（R11 P1）。
@@ -697,22 +710,15 @@ function agentsSection(answers, scriptRel, scopeRel, machineId, roadmap) {
   const statusHint = machineId
     ? `（全局视图按机器域分组；--machine ${machineId} 只看本域）`
     : '（单机 flat 全局视图）';
-  return `${AGENTS_START}
-## 多 Agent 协作闭环（agentTeamWork v${FRAMEWORK_VERSION} · ${modeLabel}）
-
-> 本段由 init.mjs 更新；协议：${docsRel}/protocol.md。
-> 名册事实源 = teamwork.config.json，花名全局唯一。
-
-### 角色与信箱
-- **${answers.coordinator} 是本机主脑**：只能在 ${answers.host} 上行动，负责派单、集成与最终验收；
-  执行者不得扩面、跳验收或以自述代替证据。
-- **文件信箱**：主仓 \`${scopePosix}/{task,report}/\`，${machineId ? '按机器域分目录' : '单机 flat 布局'}；
-  只有主脑写 task/，执行者读主仓 task/ 并在主仓 report/ 交报告，执行树副本不作领取依据。
-- **版本与通知**：\`task|report-<taskname>[R<n>][-v<n>][-cancel]-<发送方>@<接收方>.md\`；更新生成新 v，
-  撤回追加 -cancel，报告记录实际版本。notice 仅主脑发执行者，不改复用/放宽验收，以最高 R/v 为准；
-  终态先归档 task/report 再按序 notices。
-
-### 监控布防
+  const layeredWake = Boolean(wakePlan?.hasPush || wakePlan?.hasManual);
+  const monitoringSection = layeredWake
+    ? `### 监控布防
+- **分层布防**：\`${run('mailbox-watch.mjs')} ensure\` 幂等，只起常驻 worker，不唤醒会话(游离 wait 不唤醒)。\`session-wait\`(默认) 闭环=worker ensure+受跟踪 wait：通知 ensure → 读批存计划 → ack → 按返回的 nextAfterSequence 重挂 wait(刚 ack 用该值，不按最大序号猜)；回合结束/交报告前查 alive wait；wait 单租约(冲突查 pid 或 --takeover-wait)。
+- **push/manual 不挂 wait**：\`codex-queue\`/\`manual-pending\` 不挂不运行 wait(会被拒 WATCH_WAIT_NOT_EXPECTED)。push 收 \`[agentTeamWork 新任务推送]\`：读任务书全文 → pending(actionableTasks/完整 id) → 保存计划 → \`ack --notification <完整id>\` → 按任务书施工 → 原子报告到主仓 report/ → 结束回合不挂 wait；manual 手动 pending → 保存计划 → ack 轮询。
+- **ack**：already_acknowledged 已确认；superseded 读 supersededBy 显式 ack 新 id；未知/伪造 id 才报 WATCH_ACK_MISMATCH，不盲循环 ack。
+- **身份与命令**：执行树 \`${run('identity.mjs')} init --agent <花名>\`；跨树用主仓绝对脚本与 --state-dir；执行者 --agent 优先、主脑不得传，执行者主仓 cwd 传 --agent/--work-root。
+- **成员 watcher 异常（主脑兜底）**：先 doctor --json/status/pending 诊断，以该成员 armed 闭环：缺 wait 仅 session-wait 触发恢复，push/manual 不触发恢复也不催挂 wait；worker 缺失无 blocker 先 ensure；push wake-blocked 修配置、push-failed 用 \`wake --agent <花名>\` 补推(只认 status==='pushed')；manual 积压提醒轮询。配置/身份/锁/状态损坏即停恢复、保留现场并上报，不反复 ensure/注入。须用户单独明确授权(全部默认不含)可用 Computer Use/桌面 GUI：每步核对花名/焦点/工作树，仅输入目标 Agent 对话区，禁止非目标 shell/编辑器；约 2 分钟或 3 次无进展退一成员一张恢复卡；已提醒不等于已恢复。`
+    : `### 监控布防
 - **自动模式（默认）闭环 = 常驻 worker（ensure）+ 当前会话受跟踪 wait。** 启动 \`${run('mailbox-watch.mjs')} ensure\`（游离不唤醒）。
   通知：ensure → 读批存计划 → ack → 按 nextAfterSequence 重挂 wait；回合结束/交报告前查 alive wait。
   wait 单租约（冲突查 pid 或 --takeover-wait）；人工 pending 模式不挂 wait（worker-only 预期）。
@@ -728,7 +734,23 @@ function agentsSection(answers, scriptRel, scopeRel, machineId, roadmap) {
   配置/身份/锁/状态损坏或原因不明即停恢复、保留现场并上报，不反复 ensure/注入；GUI 每步核对花名、
   工作树与焦点，仅输入目标 Agent 对话区，禁止非目标 shell/编辑器/不明窗口。无能力、未授权、定位失败、
   约 2 分钟或连续 3 次无进展则退为一成员一张恢复卡或请人介入。复核：自动模式 armed 才闭合，
-  人工模式核对 workerRunning 与人工 pending；已提醒不等于已恢复。
+  人工模式核对 workerRunning 与人工 pending；已提醒不等于已恢复。`;
+  return `${AGENTS_START}
+## 多 Agent 协作闭环（agentTeamWork v${FRAMEWORK_VERSION} · ${modeLabel}）
+
+> 本段由 init.mjs 更新；协议：${docsRel}/protocol.md。
+> 名册事实源 = teamwork.config.json，花名全局唯一。
+
+### 角色与信箱
+- **${answers.coordinator} 是本机主脑**：只能在 ${answers.host} 上行动，负责派单、集成与最终验收；
+  执行者不得扩面、跳验收或以自述代替证据。
+- **文件信箱**：主仓 \`${scopePosix}/{task,report}/\`，${machineId ? '按机器域分目录' : '单机 flat 布局'}；
+  只有主脑写 task/，执行者读主仓 task/ 并在主仓 report/ 交报告，执行树副本不作领取依据。
+- **版本与通知**：\`task|report-<taskname>[R<n>][-v<n>][-cancel]-<发送方>@<接收方>.md\`；更新生成新 v，
+  撤回追加 -cancel，报告记录实际版本。notice 仅主脑发执行者，不改复用/放宽验收，以最高 R/v 为准；
+  终态先归档 task/report 再按序 notices。
+
+${monitoringSection}
 
 ### 任务与交付
 - **任务与报告**：任务书/报告字段见 scripts/agentTeamWork/templates/。报告在 EV/工作目录定稿，临时文件不得入信箱，一次 os.replace 进 report/；
@@ -1546,7 +1568,7 @@ function buildInspectOutput(base) {
     if (inspectorCoordinator) {
       coreText = agentsSection({
         coordinator: inspectorCoordinator, host: localSegment.host ?? localHost,
-      }, scriptRel, mailboxScopeDir(config, localSegment), localSegment.id ?? null, config.roadmap);
+      }, scriptRel, mailboxScopeDir(config, localSegment), localSegment.id ?? null, config.roadmap, computeWakePlan(config));
     }
   }
   const agentsBlockBudget = buildAgentsBlockBudget(coreText, govText, config, Boolean(coreText));
@@ -2525,6 +2547,7 @@ function checkSharedFilesDirty({
     scopeRel,
     targetSection.id ?? null,
     finalConfig.roadmap,
+    computeWakePlan(finalConfig),
   );
   const governanceSectionText = governanceSection(finalConfig, scriptRel);
   const defaultAgentsBase = '# 仓库工作约定\n';
@@ -2702,7 +2725,7 @@ function buildPlanInternal(base, answers, options = {}) {
     ? agentsSection({
       ...answers, coordinator: initialBudgetCoordinator, host: initialBudgetSegment.host ?? answers.host,
     }, scriptRel, mailboxScopeDir(existingConfig, initialBudgetSegment),
-    initialBudgetSegment.id ?? null, existingConfig.roadmap)
+    initialBudgetSegment.id ?? null, existingConfig.roadmap, computeWakePlan(existingConfig))
     : '';
   let agentsBlockBudget = buildAgentsBlockBudget(
     initialCoreText,
@@ -2886,6 +2909,7 @@ function buildPlanInternal(base, answers, options = {}) {
       scopeRel,
       targetSection.id ?? null,
       finalConfig.roadmap,
+      computeWakePlan(finalConfig),
     );
     const budgetGov = governanceSection(finalConfig, scriptRel);
     agentsBlockBudget = buildAgentsBlockBudget(budgetCore, budgetGov, finalConfig, true);
@@ -2993,6 +3017,7 @@ function buildPlanInternal(base, answers, options = {}) {
     scopeRel,
     targetSection.id ?? null,
     finalConfig.roadmap,
+    computeWakePlan(finalConfig),
   );
   const governanceSectionText = governanceSection(finalConfig, scriptRel);
   const agentsPath = path.join(repoRoot, 'AGENTS.md');
@@ -3083,7 +3108,16 @@ function buildPlanInternal(base, answers, options = {}) {
       nextActions.push('执行树创建暂缓（no-initial-commit）：仓库尚无初始提交——待有项目基线提交后再按 worktrees 计划执行');
     }
   }
-  nextActions.push(`主脑布防：node ${scriptsRel}/mailbox-watch.mjs ensure（幂等；事件退出自动继任）——ensure 只拉起常驻 worker，还需在会话里挂受跟踪的 wait 才算布防完成`);
+  const wakePlan = computeWakePlan(finalConfig);
+  if (wakePlan.hasPush || wakePlan.hasManual) {
+    const wakeNotes = [];
+    if (wakePlan.hasPush) wakeNotes.push('push（codex-queue）成员 ensure 后无需挂 wait，走队列推送唤醒：收到推送读任务书 → pending → 保存计划 → ack → 施工 → 原子报告 → 结束回合');
+    if (wakePlan.hasManual) wakeNotes.push('manual-pending 成员 ensure 后不挂 wait，手动 pending → 保存计划 → ack 轮询');
+    wakeNotes.push('session-wait 成员仍需在会话里挂受跟踪的 wait 才算布防完成');
+    nextActions.push(`主脑布防：node ${scriptsRel}/mailbox-watch.mjs ensure（幂等；事件退出自动继任）——${wakeNotes.join('；')}`);
+  } else {
+    nextActions.push(`主脑布防：node ${scriptsRel}/mailbox-watch.mjs ensure（幂等；事件退出自动继任）——ensure 只拉起常驻 worker，还需在会话里挂受跟踪的 wait 才算布防完成`);
+  }
   if (!answers.createWorktrees || worktrees.base.ready) {
     nextActions.push(`各机入场：在每个执行树根运行 node ${scriptsRel}/identity.mjs init --agent <花名>`);
   }
