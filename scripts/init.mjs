@@ -713,11 +713,11 @@ export function agentsSection(answers, scriptRel, scopeRel, machineId, roadmap, 
   const layeredWake = Boolean(wakePlan?.hasPush || wakePlan?.hasManual);
   const monitoringSection = layeredWake
     ? `### 监控布防
-- **分层布防**：\`${run('mailbox-watch.mjs')} ensure\` 幂等，只起常驻 worker，不唤醒会话(游离 wait 不唤醒)。\`session-wait\`(默认) 闭环=worker ensure+受跟踪 wait：通知 ensure → 读批存计划 → ack → 按返回的 nextAfterSequence 重挂 wait(刚 ack 用该值，不按最大序号猜)；回合结束/交报告前查 alive wait；wait 单租约(冲突查 pid 或 --takeover-wait)。
-- **push/manual 不挂 wait**：\`codex-queue\`/\`manual-pending\` 不挂不运行 wait(会被拒 WATCH_WAIT_NOT_EXPECTED)。push 收 \`[agentTeamWork 新任务推送]\`：读任务书全文 → pending(actionableTasks/完整 id) → 保存计划 → \`ack --notification <完整id>\` → 按任务书施工 → 原子报告到主仓 report/ → 结束回合不挂 wait；manual 手动 pending → 保存计划 → ack 轮询。
-- **ack**：already_acknowledged 已确认；superseded 读 supersededBy 显式 ack 新 id；未知/伪造 id 才报 WATCH_ACK_MISMATCH，不盲循环 ack。
-- **身份与命令**：执行树 \`${run('identity.mjs')} init --agent <花名>\`；跨树用主仓绝对脚本与 --state-dir；执行者 --agent 优先、主脑不得传，执行者主仓 cwd 传 --agent/--work-root。
-- **成员 watcher 异常（主脑兜底）**：先 doctor --json/status/pending 诊断，以该成员 armed 闭环：缺 wait 仅 session-wait 触发恢复，push/manual 不触发恢复也不催挂 wait；worker 缺失无 blocker 先 ensure；push wake-blocked 修配置、push-failed 用 \`wake --agent <花名>\` 补推(只认 status==='pushed')；manual 积压提醒轮询。配置/身份/锁/状态损坏即停恢复、保留现场并上报，不反复 ensure/注入。须用户单独明确授权(全部默认不含)可用 Computer Use/桌面 GUI：每步核对花名/焦点/工作树，仅输入目标 Agent 对话区，禁止非目标 shell/编辑器；约 2 分钟或 3 次无进展退一成员一张恢复卡；已提醒不等于已恢复。`
+- **分层布防**：\`${run('mailbox-watch.mjs')} ensure\` 幂等起 worker(不唤醒)。\`session-wait\`(默认)闭环=worker+受跟踪 wait：通知 ensure → 读批存计划 → ack → 按 nextAfterSequence 重挂 wait(刚 ack 用返回值)；交报告/结束回合前查 alive wait；wait 单租约。
+- **push/manual 不挂 wait**：会话内 wait 被拒 WATCH_WAIT_NOT_EXPECTED。push 收 \`[agentTeamWork 新任务推送]\` → 读任务书 → pending(actionableTasks/完整 id) → 存计划 → \`ack --notification <完整id>\` → 施工 → 原子报告 report/ → 结束回合；manual 手动 pending → 计划 → ack 轮询。
+- **ack**：already_acknowledged 已确认；superseded 读 supersededBy 显式 ack 新 id；伪造/未知 id 报 WATCH_ACK_MISMATCH。
+- **身份与命令**：执行树 \`${run('identity.mjs')} init --agent <花名>\`；跨树用主仓脚本与 --state-dir；执行者 --agent 优先、主脑禁传，主仓 cwd 传 --agent/--work-root。
+- **成员 watcher 异常（主脑兜底）**：先 doctor/status/pending 查因，按成员 armed 闭环：缺 wait 仅 session-wait 恢复、push/manual 不催挂；无 blocker 缺 worker 先 ensure；push wake-blocked 修配置、push-failed 用 \`wake --agent <花名>\` 补推(只认 status==='pushed')；manual 提醒轮询。配置/身份/锁/状态损坏停恢复留现场上报、不盲重试。CU 桌面操作须用户单独授权(默认不含)：核花名/焦点/工作树后仅输入目标对话区，禁非目标 shell/编辑器；约 2 分钟或 3 次无进展退恢复卡；已提醒≠已恢复。`
     : `### 监控布防
 - **自动模式（默认）闭环 = 常驻 worker（ensure）+ 当前会话受跟踪 wait。** 启动 \`${run('mailbox-watch.mjs')} ensure\`（游离不唤醒）。
   通知：ensure → 读批存计划 → ack → 按 nextAfterSequence 重挂 wait；回合结束/交报告前查 alive wait。

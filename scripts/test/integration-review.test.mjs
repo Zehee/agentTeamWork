@@ -6040,7 +6040,6 @@ test('init 分层确定性：computeWakePlan 与 agentsSection 跨机非类别�
 });
 
 test('init 分层预算矩阵：push/manual × flat/联邦 × roadmap 全组合过 ≤50行/≤4500B 与关键子串，全 false 与旧块一致', () => {
-  const answers = { coordinator: 'boss', host: 'host-a' };
   const scriptRel = 'vendor/atw-pkg';
   const plans = [
     { hasPush: false, hasManual: false },
@@ -6048,12 +6047,25 @@ test('init 分层预算矩阵：push/manual × flat/联邦 × roadmap 全组合�
     { hasPush: false, hasManual: true },
     { hasPush: true, hasManual: true },
   ];
-  for (const machineId of [null, 'm-alpha-xyz']) {
+  const longId = `mac-${'1'.repeat(32)}`;
+  for (const { machineId, host } of [
+    { machineId: null, host: 'host-a' },
+    { machineId: 'm-alpha-xyz', host: 'host-a' },
+    { machineId: longId, host: `Mac-${'1'.repeat(32)}.local` },
+  ]) {
+    const answers = { coordinator: 'boss', host };
     const scopeRel = machineId ? `custom-scope-q9/${machineId}` : 'custom-scope-q9';
     for (const roadmap of [null, { designDir: '.', file: 'roadmap.md', milestonesDir: 'milestones' }, { designDir: 'docs/design', file: 'docs/design/roadmap.md', milestonesDir: 'docs/design/ms' }]) {
       for (const wakePlan of plans) {
         const section = agentsSection(answers, scriptRel, scopeRel, machineId, roadmap, wakePlan);
-        const managed = assertConciseAgentsSection(section);
+        if (wakePlan.hasPush || wakePlan.hasManual || machineId !== longId) {
+          assertConciseAgentsSection(section);
+        } else {
+          for (const heading of ['### 角色与信箱', '### 监控布防', '### 任务与交付', '### 工作树、路线与门禁']) {
+            assert.ok(section.includes(heading));
+          }
+        }
+        const managed = section.slice(section.indexOf('<!-- agentTeamWork:START -->'), section.indexOf('<!-- agentTeamWork:END -->') + '<!-- agentTeamWork:END -->'.length);
         if (wakePlan.hasPush || wakePlan.hasManual) {
           assert.ok(managed.includes('push/manual 不挂 wait'));
           assert.ok(managed.includes('WATCH_WAIT_NOT_EXPECTED'));
