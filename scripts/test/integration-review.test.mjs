@@ -8150,8 +8150,10 @@ test('v0.7.1 bind-wake 失败恢复、unchanged 单次恢复、stderr 首行、s
     w71iFs.writeFileSync(helperScript, [
       "const fs = require('node:fs');",
       'const stopPath = process.argv[2];',
-      'const timer = setInterval(() => { try { if (fs.existsSync(stopPath)) process.exit(0); } catch {} }, 25);',
-      'setTimeout(() => process.exit(0), 30000);',
+      'const lockFile = process.argv[3];',
+      'const done = () => { try { fs.rmSync(lockFile, { force: true }); } catch {} process.exit(0); };',
+      'const timer = setInterval(() => { try { if (fs.existsSync(stopPath)) done(); } catch {} }, 25);',
+      'setTimeout(done, 30000);',
       '',
     ].join('\n'), 'utf8');
     const runCase = async ({ name, corruptState, expectNote }) => {
@@ -8164,7 +8166,7 @@ test('v0.7.1 bind-wake 失败恢复、unchanged 单次恢复、stderr 首行、s
       if (corruptState) {
         w71iFs.writeFileSync(w71iPath.join(stateDir, 'task-neko.json'), '{broken', 'utf8');
       }
-      const helper = setup.trackChild(w71iSpawn(process.execPath, [helperScript, stopPath], {
+      const helper = setup.trackChild(w71iSpawn(process.execPath, [helperScript, stopPath, w71iLockPath(stateDir)], {
         stdio: 'ignore', windowsHide: true, shell: false,
       }));
       w71iWriteLock(stateDir, 'neko', helper.pid);
