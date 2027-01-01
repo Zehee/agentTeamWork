@@ -34,12 +34,15 @@
 //   node mailbox-watch.mjs ensure|status|pending|stop [相同身份参数]
 //   node mailbox-watch.mjs wait [--after-sequence <n>] [--json] [相同身份参数]
 //   node mailbox-watch.mjs ack --notification <id> [相同身份参数]
+//   node mailbox-watch.mjs probe-wake [--agent <id>] [--config <path>] [--state-dir <dir>] [--work-root <dir>] [--json]
+//   node mailbox-watch.mjs bind-wake --agent <id> --kind <kind> [push 参数] [--restart] [--host <host>] [--json]
 //   正常事件退出前默认创建继任 watcher；每代同时原子写持久通知 outbox。
 //   Agent 将 wait 作为受跟踪后台任务，下一条通知落盘时输出并退出，实现后续唤醒。
 import { randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -55,11 +58,38 @@ import {
   machineForHost,
   mailboxScopeDir,
   readLocalIdentity,
+  resolveLocalMachineScope,
   resolveWaitExpected,
   resolveWakeKind,
+  stripBom,
   treeAgentMap,
+  validateTeamworkConfig,
 } from './lib/teamwork-config.mjs';
-import { cleanupRecordsBestEffort, createDefaultRunner, executeManualWake, runWakeHook } from './lib/wake.mjs';
+import {
+  WAKE_INFLIGHT_GRACE_MS,
+  acquireConfigMutex,
+  acquirePushMutex,
+  cleanupRecordsBestEffort,
+  createDefaultRunner,
+  executeManualWake,
+  listWakeRecordsReadOnly,
+  maskHome,
+  precheckDriverTarget,
+  probeDriverCapabilities,
+  runWakeHook,
+} from './lib/wake.mjs';
+import {
+  HOST_TEXT_RE,
+  evaluateLayerSwitchBlockers,
+  getWakeDriverForKind,
+} from './lib/wake-drivers.mjs';
+import {
+  AGENTS_BLOCK_LIMITS,
+  checkAgentsMarkers,
+  cleanSubprocessEnv,
+  computeWakePlan,
+  renderFullAgentsForConfig,
+} from './init.mjs';
 import { fetchAndSyncAsync, formatSyncResult } from './lib/transport.mjs';
 import { collectChains } from './chain-status.mjs';
 import { compareTaskVersions } from './lib/task-protocol.mjs';
@@ -87,7 +117,8 @@ import {
 const DEFAULT_INTERVAL_MS = 15_000;
 
 const toPosix = (value) => String(value ?? '').replace(/\\/g, '/');
-const WATCH_SCRIPT_ABS_POSIX = toPosix(fileURLToPath(import.meta.url));
+const WATCH_SCRIPT_ABS = fileURLToPath(import.meta.url);
+const WATCH_SCRIPT_ABS_POSIX = toPosix(WATCH_SCRIPT_ABS);
 
 function fail(code, message) {
   const error = new Error(message);
@@ -96,8 +127,12 @@ function fail(code, message) {
 }
 
 function git(cwd, args) {
+  const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' };
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
   const result = spawnSync('git', args, {
     cwd,
+    env,
     encoding: 'utf8',
     windowsHide: true,
     maxBuffer: 10 * 1024 * 1024,
@@ -1065,13 +1100,14 @@ async function pruneStalePresences(stateDir, mode, agent) {
   }
 }
 
-async function readWaitPresences(stateDir) {
+async function readWaitPresences(stateDir, options = {}) {
   let names = [];
   try {
     names = await fs.readdir(stateDir);
   } catch {
     return [];
   }
+  const withPidAlive = options?.withPidAlive === true;
   const out = [];
   const now = Date.now();
   for (const name of names) {
@@ -1094,7 +1130,7 @@ async function readWaitPresences(stateDir) {
     const startedAt = Number(parsed?.startedAt);
     const skew = updatedAt - now;
     const ageMs = Math.max(0, -skew);
-    out.push({
+    const entry = {
       mode,
       agent,
       pid,
@@ -1103,7 +1139,9 @@ async function readWaitPresences(stateDir) {
       ageMs,
       // updatedAt 明显超前视为时钟异常：不能据此判活（pid 复用 + 时钟回拨会让 alive 长期误真）
       alive: skew <= PRESENCE_CLOCK_SKEW_MS && pidAlive(pid) && ageMs <= PRESENCE_STALE_MS,
-    });
+    };
+    if (withPidAlive) entry.pidAlive = pidAlive(pid);
+    out.push(entry);
   }
   return out;
 }
@@ -1740,10 +1778,34 @@ const KNOWN_FLAGS = new Set([
   '--config', '--mode', '--agent', '--mailbox-root', '--state-dir', '--interval-ms',
   '--ack-retry-ms', '--notification', '--after-sequence', '--json', '--auto-rearm', '--no-auto-rearm',
   '--work-root', '--takeover-wait', '--allow-concurrent-wait', '--force', '--apply', '--brief',
+  '--thread-id', '--kind', '--binary-path', '--argv-template', '--extra-args', '--restart', '--host',
 ]);
+
+const PROBE_WAKE_ALLOWED_FLAGS = new Set(['--config', '--state-dir', '--work-root', '--agent', '--json']);
+const BIND_WAKE_ALLOWED_FLAGS = new Set([
+  '--agent', '--kind', '--thread-id', '--binary-path', '--argv-template', '--extra-args',
+  '--state-dir', '--config', '--work-root', '--restart', '--host', '--json',
+]);
+const BIND_ONLY_VALUE_FLAGS = ['--thread-id', '--kind', '--binary-path', '--argv-template', '--extra-args', '--host'];
 
 /** 未知参数 fail-closed：拼错的身份参数曾静默回落主树身份（与红线相悖，R8 P1）。 */
 function assertKnownFlags(args, command = null) {
+  const isNewSubcommand = command === 'probe-wake' || command === 'bind-wake';
+  if (command !== 'bind-wake') {
+    for (const flag of BIND_ONLY_VALUE_FLAGS) {
+      if (args.some((item) => item === flag || item.startsWith(`${flag}=`))) {
+        fail('WATCH_BAD_ARGS', `${flag} 仅 bind-wake 子命令支持`);
+      }
+    }
+    if (args.some((item) => item === '--restart' || item.startsWith('--restart='))) {
+      fail('WATCH_BAD_ARGS', '--restart 仅 bind-wake 子命令支持');
+    }
+  } else if (args.some((item) => item.startsWith('--restart='))) {
+    fail('WATCH_BAD_ARGS', '--restart 不接受赋值参数');
+  }
+  if (isNewSubcommand && args.some((item) => item.startsWith('--json='))) {
+    fail('WATCH_BAD_ARGS', '--json 不接受赋值参数');
+  }
   if (command !== 'wake' && args.some((item) => item === '--force' || item.startsWith('--force='))) {
     fail('WATCH_BAD_ARGS', '--force 仅 wake 子命令支持');
   }
@@ -1762,6 +1824,8 @@ function assertKnownFlags(args, command = null) {
   if (args.includes('--takeover-wait') && args.includes('--allow-concurrent-wait')) {
     fail('WATCH_BAD_ARGS', '--takeover-wait 与 --allow-concurrent-wait 互斥');
   }
+  const allowed = command === 'probe-wake' ? PROBE_WAKE_ALLOWED_FLAGS
+    : command === 'bind-wake' ? BIND_WAKE_ALLOWED_FLAGS : null;
   for (const item of args) {
     if (/^--(?:takeover-wait|allow-concurrent-wait|force)=/.test(item)) {
       fail('WATCH_BAD_ARGS', `布尔参数不接受取值：${item}`);
@@ -1770,6 +1834,9 @@ function assertKnownFlags(args, command = null) {
     const name = item.includes('=') ? item.slice(0, item.indexOf('=')) : item;
     if (!KNOWN_FLAGS.has(name)) {
       fail('WATCH_BAD_ARGS', `未知参数：${item}（可用：${[...KNOWN_FLAGS].join(' ')}）`);
+    }
+    if (allowed && !allowed.has(name)) {
+      fail('WATCH_BAD_ARGS', `${command} 不接受参数：${item}`);
     }
   }
 }
@@ -2245,16 +2312,1514 @@ function runGcCommand(args) {
   return failed.length > 0 ? 1 : 0;
 }
 
+/* ============================================================================
+ * probe-wake / bind-wake（v0.7.1）：只读选层探测与显式安全换层
+ * ----------------------------------------------------------------------------
+ * 锁序：全局 config-bind.lock → 本身份 push.lock；锁内只做本地文件读写与只读
+ * 预检，绝不 spawn 子进程；预停 stop 在取锁前、写后 ensure 在释放锁后执行。
+ * ========================================================================== */
+const WAKE_PROBE_BIND_KINDS = ['session-wait', 'manual-pending', 'codex-queue', 'command-argv'];
+const AGENTS_CORE_START_MARKER = '<!-- agentTeamWork:START -->';
+const AGENTS_CORE_END_MARKER = '<!-- agentTeamWork:END -->';
+const BIND_SCRIPT_REL = path.join('scripts', 'agentTeamWork');
+
+function bindError(code, message, extra = {}) {
+  const error = new Error(message);
+  error.code = code;
+  Object.assign(error, extra);
+  return error;
+}
+
+function strictArgValue(args, flagName) {
+  let found = 0;
+  let value = null;
+  for (let index = 0; index < args.length; index += 1) {
+    const item = args[index];
+    if (item === flagName) {
+      found += 1;
+      const next = args[index + 1];
+      if (next === undefined || next.startsWith('--')) {
+        fail('WATCH_BAD_ARGS', `${flagName} 缺少取值`);
+      }
+      value = next;
+      index += 1;
+    } else if (item.startsWith(`${flagName}=`)) {
+      found += 1;
+      value = item.slice(flagName.length + 1);
+    }
+  }
+  if (found > 1) fail('WATCH_BAD_ARGS', `${flagName} 重复出现（只允许一次）`);
+  if (found === 1 && value === '') fail('WATCH_BAD_ARGS', `${flagName} 需要非空取值`);
+  return found === 0 ? null : value;
+}
+
+function resolveConfigPathFromValue(configRaw, mainRoot) {
+  if (configRaw !== null) return path.resolve(configRaw);
+  const envPath = process.env.TEAMWORK_CONFIG;
+  if (typeof envPath === 'string' && envPath) return path.resolve(envPath);
+  return path.join(mainRoot, 'teamwork.config.json');
+}
+
+function resolveProbeBindConfigPath(args, mainRoot) {
+  return resolveConfigPathFromValue(strictArgValue(args, '--config'), mainRoot);
+}
+
+function assertConfigInsideMainRoot(mainRoot, configPath) {
+  const rel = path.relative(mainRoot, configPath);
+  if (rel === '' || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    fail('WAKE_BIND_CONFIG_INVALID', `--config 必须位于主仓 ${mainRoot} 内（当前相对路径：${rel || '<mainRoot>'}）`);
+  }
+}
+
+function resolveCommandWorkRootDir(workRootRaw) {
+  const startDir = workRootRaw !== null ? path.resolve(workRootRaw) : process.cwd();
+  let stat;
+  try {
+    stat = fsSync.statSync(startDir);
+  } catch {
+    fail('WATCH_BAD_ARGS', `--work-root 目录不可访问：${startDir}`);
+  }
+  if (!stat.isDirectory()) fail('WATCH_BAD_ARGS', `--work-root 必须是目录：${startDir}`);
+  return startDir;
+}
+
+function compareAgentIds(left, right) {
+  const a = String(left ?? '');
+  const b = String(right ?? '');
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function statusFailureSummary(res, extra = null) {
+  const chunks = [];
+  if (res?.error) chunks.push(`error=${res.error.code ?? res.error.message ?? 'spawn'}`);
+  if (res?.signal) chunks.push(`signal=${res.signal}`);
+  if (!res?.error && !res?.signal && res?.status !== 0) chunks.push(`exit=${res?.status}`);
+  if (extra) chunks.push(extra);
+  const detail = `${typeof res?.stderr === 'string' ? res.stderr : ''}\n${typeof res?.stdout === 'string' ? res.stdout : ''}`;
+  const flat = detail.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (flat) chunks.push(flat);
+  const text = (chunks.join(' ').trim() || 'status failed').replace(/[\r\n]+/g, ' ');
+  return text.slice(0, 200);
+}
+
+function readProbeRuntime(spawnRes, agentId) {
+  const failure = (extra = null) => ({
+    workerRunning: null,
+    waitObserved: null,
+    aliveWaitCount: null,
+    statusOk: false,
+    error: statusFailureSummary(spawnRes, extra),
+  });
+  if (!spawnRes || spawnRes.error || spawnRes.signal || spawnRes.status !== 0) return failure();
+  let json;
+  try {
+    json = JSON.parse(String(spawnRes.stdout ?? ''));
+  } catch {
+    return failure('status 输出不是合法 JSON');
+  }
+  if (json === null || typeof json !== 'object' || Array.isArray(json)) {
+    return failure('status 输出不是 JSON 对象');
+  }
+  const presences = Array.isArray(json.waitPresences) ? json.waitPresences : [];
+  const aliveWaitCount = presences
+    .filter((item) => item && item.mode === 'task' && item.agent === agentId && item.alive === true)
+    .length;
+  return {
+    workerRunning: json.running === true,
+    waitObserved: aliveWaitCount > 0,
+    aliveWaitCount,
+    statusOk: true,
+    error: null,
+  };
+}
+
+function driverRequiresExplicitBinary(kind) {
+  const driver = getWakeDriverForKind(kind);
+  if (!driver || typeof driver.probeCapabilities !== 'function') return false;
+  try {
+    return driver.probeCapabilities()?.requiresExplicitBinaryPath === true;
+  } catch {
+    return false;
+  }
+}
+
+function targetPrecheckSummary(kind, precheck) {
+  if (WAKE_KIND_META[kind]?.category !== 'push') return { targetCheck: null, targetVerified: null };
+  const driver = getWakeDriverForKind(kind);
+  const strategy = driver?.precheckStrategy ?? null;
+  let fallbackCheck = null;
+  try {
+    fallbackCheck = driver?.probeCapabilities?.()?.targetCheck ?? null;
+  } catch {
+    fallbackCheck = null;
+  }
+  const targetCheck = precheck?.targetCheck ?? fallbackCheck;
+  const targetVerified = strategy === 'codex-thread' ? precheck?.thread?.found === true : false;
+  return { targetCheck, targetVerified };
+}
+
+function lockedPrecheckSnapshot(kind, wakeView, fsIO) {
+  if (WAKE_KIND_META[kind]?.category !== 'push') {
+    return { targetCheck: null, targetVerified: null, warnings: [] };
+  }
+  let precheck = null;
+  try {
+    precheck = precheckDriverTarget({ kind, wake: wakeView ?? {}, env: process.env, fsImpl: fsIO });
+  } catch {
+    precheck = null;
+  }
+  const summary = targetPrecheckSummary(kind, precheck);
+  const warnings = [];
+  const failed = !precheck || !(precheck.binaryOk && precheck.threadOk) || precheck.errorCode !== null;
+  if (failed) {
+    warnings.push(`只读预检未通过（${precheck?.errorCode ?? 'WAKE_NOT_READY'}）；配置未变更，修复后重试 bind-wake 或在名册中调整`);
+  }
+  return { targetCheck: summary.targetCheck, targetVerified: summary.targetVerified, warnings };
+}
+
+function parseProbeWakeArgs(args) {
+  return {
+    configRaw: strictArgValue(args, '--config'),
+    stateDirRaw: strictArgValue(args, '--state-dir'),
+    workRootRaw: strictArgValue(args, '--work-root'),
+    agentRaw: strictArgValue(args, '--agent'),
+  };
+}
+
+function parseBindWakeArgs(args) {
+  const agentRaw = strictArgValue(args, '--agent');
+  if (agentRaw === null) fail('WATCH_BAD_ARGS', 'bind-wake 需要 --agent <本机 executor>');
+  const kind = strictArgValue(args, '--kind');
+  if (kind === null) fail('WATCH_BAD_ARGS', 'bind-wake 需要 --kind <wake kind>');
+  if (!WAKE_PROBE_BIND_KINDS.includes(kind) || !Object.prototype.hasOwnProperty.call(WAKE_KIND_META, kind)) {
+    fail('WATCH_BAD_ARGS', `--kind 必须是 ${WAKE_PROBE_BIND_KINDS.join(' | ')}：${kind}`);
+  }
+  const configRaw = strictArgValue(args, '--config');
+  const stateDirRaw = strictArgValue(args, '--state-dir');
+  const workRootRaw = strictArgValue(args, '--work-root');
+  const hostRaw = strictArgValue(args, '--host');
+  const threadId = strictArgValue(args, '--thread-id');
+  const binaryPath = strictArgValue(args, '--binary-path');
+  const argvTemplateRaw = strictArgValue(args, '--argv-template');
+  const extraArgsRaw = strictArgValue(args, '--extra-args');
+  const restartFlag = args.includes('--restart');
+  const isPush = WAKE_KIND_META[kind].category === 'push';
+  if (isPush) {
+    if (threadId === null) fail('WATCH_BAD_ARGS', `kind=${kind} 需要 --thread-id <成员自报端点>`);
+  } else {
+    for (const [flag, value] of [
+      ['--thread-id', threadId],
+      ['--binary-path', binaryPath],
+      ['--argv-template', argvTemplateRaw],
+      ['--extra-args', extraArgsRaw],
+    ]) {
+      if (value !== null) fail('WATCH_BAD_ARGS', `kind=${kind} 不支持 ${flag}（仅 push 驱动可用）`);
+    }
+  }
+  if (binaryPath === 'auto' && kind !== 'codex-queue') {
+    fail('WATCH_BAD_ARGS', '--binary-path auto 仅 codex-queue 支持（用于回到五源自动解析）');
+  }
+  if (argvTemplateRaw !== null && kind !== 'command-argv') {
+    fail('WATCH_BAD_ARGS', '--argv-template 仅 command-argv 支持');
+  }
+  if (hostRaw !== null && !HOST_TEXT_RE.test(hostRaw)) {
+    fail('WATCH_BAD_ARGS', '--host 含非法字符（不允许空白/控制字符/U+2028/U+2029/*）');
+  }
+  let argvTemplate = null;
+  if (argvTemplateRaw !== null) {
+    try {
+      argvTemplate = JSON.parse(argvTemplateRaw);
+    } catch {
+      fail('WATCH_BAD_ARGS', '--argv-template 必须是合法 JSON 数组');
+    }
+    if (!Array.isArray(argvTemplate)) fail('WATCH_BAD_ARGS', '--argv-template 必须是 JSON 数组');
+  }
+  let extraArgs = null;
+  if (extraArgsRaw !== null) {
+    try {
+      extraArgs = JSON.parse(extraArgsRaw);
+    } catch {
+      fail('WATCH_BAD_ARGS', '--extra-args 必须是合法 JSON 数组');
+    }
+    if (!Array.isArray(extraArgs)) fail('WATCH_BAD_ARGS', '--extra-args 必须是 JSON 数组');
+  }
+  return {
+    agentId: agentRaw, kind, configRaw, stateDirRaw, workRootRaw, hostRaw,
+    threadId, binaryPath, argvTemplate, extraArgs, restartFlag,
+  };
+}
+
+function buildProbeItem({
+  agent, config, mainRoot, configPath, stateDir, recordsInfo, waitPresencesForBlockers,
+}) {
+  const currentKind = resolveWakeKind(config, 'task', agent.id);
+  const currentMeta = WAKE_KIND_META[currentKind] ?? { category: 'session-wait', waitExpected: true, backend: null };
+  const explicit = Boolean(agent.wake);
+  const currentThreadId = typeof agent.wake?.threadId === 'string' && agent.wake.threadId !== ''
+    ? agent.wake.threadId : null;
+  const current = {
+    kind: currentKind,
+    category: currentMeta.category,
+    backend: currentMeta.backend ?? null,
+    waitExpected: currentMeta.waitExpected,
+    explicit,
+    threadIdPrefix: currentThreadId ? currentThreadId.slice(0, 8) : null,
+  };
+
+  const statusRes = spawnSync(process.execPath, [
+    WATCH_SCRIPT_ABS, 'status', '--mode', 'task', '--state-dir', stateDir,
+    '--config', configPath, '--agent', agent.id,
+  ], {
+    cwd: mainRoot,
+    env: cleanSubprocessEnv({
+      GIT_OPTIONAL_LOCKS: '0',
+      GIT_TERMINAL_PROMPT: '0',
+      TEAMWORK_WATCH_NO_REARM: '1',
+    }),
+    encoding: 'utf8',
+    timeout: 30_000,
+    maxBuffer: 64 * 1024 * 1024,
+    shell: false,
+    windowsHide: true,
+  });
+  const runtime = readProbeRuntime(statusRes, agent.id);
+
+  const envView = { ...process.env };
+  let health = null;
+  if (currentMeta.category === 'push') {
+    let healthProbe = null;
+    try {
+      healthProbe = probeDriverCapabilities(currentKind, { wake: agent.wake ?? {}, env: envView });
+    } catch {
+      healthProbe = null;
+    }
+    health = {
+      binaryReady: healthProbe?.binaryReady === true,
+      binaryPath: typeof healthProbe?.binaryPath === 'string' && healthProbe.binaryPath !== ''
+        ? maskHome(healthProbe.binaryPath) : null,
+      threadIdPrefix: typeof healthProbe?.threadIdPrefix === 'string' && healthProbe.threadIdPrefix !== ''
+        ? healthProbe.threadIdPrefix : current.threadIdPrefix,
+      targetCheck: healthProbe?.targetCheck ?? null,
+      targetReady: healthProbe?.targetReady === true,
+      targetVerified: healthProbe?.targetVerified === true,
+    };
+  }
+
+  const now = Date.now();
+  const switchPreview = {};
+  for (const targetKind of WAKE_PROBE_BIND_KINDS) {
+    const targetMeta = WAKE_KIND_META[targetKind];
+    const blockers = evaluateLayerSwitchBlockers({
+      currentKind,
+      targetKind,
+      currentCategory: currentMeta.category,
+      targetCategory: targetMeta.category,
+      targetWaitExpected: targetMeta.waitExpected,
+      wakeRecords: recordsInfo.records,
+      recordsUnreadableCount: recordsInfo.unreadableCount,
+      waitPresences: waitPresencesForBlockers,
+      agent: agent.id,
+      mode: 'task',
+      timeoutMs: agent.wake?.timeoutMs ?? 15000,
+      inflightGraceMs: WAKE_INFLIGHT_GRACE_MS,
+      now,
+    });
+    switchPreview[targetKind] = { allowed: blockers.length === 0, blockers };
+  }
+
+  let codexProbe = null;
+  try {
+    const codexWakeView = currentKind === 'codex-queue'
+      && typeof agent.wake?.binaryPath === 'string' && agent.wake.binaryPath !== ''
+      ? { binaryPath: agent.wake.binaryPath } : {};
+    codexProbe = probeDriverCapabilities('codex-queue', { wake: codexWakeView, env: envView });
+  } catch {
+    codexProbe = null;
+  }
+  const codexHostCapable = codexProbe?.binaryReady === true;
+
+  const commandConfigured = agent.wake?.kind === 'command-argv';
+  let commandHostCapable = false;
+  if (commandConfigured && typeof agent.wake?.binaryPath === 'string' && agent.wake.binaryPath !== '') {
+    try {
+      const commandProbe = probeDriverCapabilities('command-argv', { wake: { ...agent.wake }, env: envView });
+      commandHostCapable = commandProbe?.binaryReady === true;
+    } catch {
+      commandHostCapable = false;
+    }
+  }
+  const codexDriver = getWakeDriverForKind('codex-queue');
+  const commandDriver = getWakeDriverForKind('command-argv');
+
+  let commandDetail;
+  if (!commandConfigured) {
+    commandDetail = '需在名册提供显式绝对 binaryPath 与 argvTemplate，框架不扫 PATH 猜任意工具';
+  } else if (commandHostCapable) {
+    commandDetail = '已配置显式 binaryPath 且二进制可用；会话端点仅格式预检（targetVerified=false），需成员自报 threadId 经 bind-wake 绑定';
+  } else {
+    commandDetail = '已配置 command-argv 但 binaryPath 不可用；请检查名册中的显式绝对 binaryPath';
+  }
+
+  const capabilities = [
+    {
+      kind: 'session-wait',
+      category: 'session-wait',
+      driver: null,
+      hostCapable: true,
+      needsEndpointSelfReport: false,
+      requiresExplicitBinaryPath: false,
+      currentlyBound: currentKind === 'session-wait',
+      detail: '框架内置默认层：会话内挂受跟踪 wait 接收通知后再 ack 重挂',
+    },
+    {
+      kind: 'manual-pending',
+      category: 'manual',
+      driver: null,
+      hostCapable: true,
+      needsEndpointSelfReport: false,
+      requiresExplicitBinaryPath: false,
+      currentlyBound: currentKind === 'manual-pending',
+      detail: '框架内置手动层：不挂 wait，由成员手动执行 pending 轮询',
+    },
+    {
+      kind: 'codex-queue',
+      category: 'push',
+      driver: codexDriver?.id ?? 'codex-queue',
+      hostCapable: codexHostCapable,
+      needsEndpointSelfReport: true,
+      requiresExplicitBinaryPath: driverRequiresExplicitBinary('codex-queue'),
+      currentlyBound: currentKind === 'codex-queue',
+      detail: codexHostCapable
+        ? '宿主二进制可用；仍需成员自报 threadId 经 bind-wake 绑定'
+        : '宿主二进制五源解析未命中；需安装/配置 codex 二进制后再由成员自报 threadId 经 bind-wake 绑定',
+    },
+    {
+      kind: 'command-argv',
+      category: 'push',
+      driver: commandDriver?.id ?? 'command-argv',
+      hostCapable: commandHostCapable,
+      needsEndpointSelfReport: true,
+      requiresExplicitBinaryPath: driverRequiresExplicitBinary('command-argv'),
+      currentlyBound: currentKind === 'command-argv',
+      detail: commandDetail,
+    },
+  ];
+
+  const codexCapability = capabilities.find((item) => item.kind === 'codex-queue');
+  const codexBlockers = switchPreview['codex-queue'].blockers;
+  const upgradeOptions = (currentKind !== 'codex-queue' && codexCapability?.hostCapable === true)
+    ? [{
+      kind: 'codex-queue',
+      driver: 'codex-queue',
+      binaryReady: true,
+      blockedBy: [...codexBlockers],
+      prerequisite: '成员会话自报 threadId，并用 bind-wake --kind codex-queue --thread-id <THREAD_ID> 绑定',
+    }]
+    : [];
+
+  let recommendedKind;
+  let recommendedCategory;
+  let reasonCode;
+  let reason;
+  let fallbackKind;
+  if (explicit) {
+    recommendedKind = current.kind;
+    recommendedCategory = current.category;
+    if (current.category === 'push' && !(health?.binaryReady === true && health?.targetReady === true)) {
+      reasonCode = 'explicit-push-not-ready';
+      fallbackKind = 'session-wait';
+      reason = `名册显式配置为 push（${current.kind}），框架优先名册且不自动换层；当前 push 预检未通过（binaryReady=${health?.binaryReady === true}，targetReady=${health?.targetReady === true}），请修复后重试或显式 bind-wake 回退 session-wait`;
+    } else {
+      if (current.category === 'push') {
+        reasonCode = 'explicit-push-ready';
+        reason = `名册显式配置为 push（${current.kind}），预检通过，保持当前层`;
+      } else if (current.category === 'manual') {
+        reasonCode = 'explicit-manual-pending';
+        reason = '名册显式配置为 manual-pending，保持手动 pending 轮询、不挂 wait';
+      } else {
+        reasonCode = 'explicit-session-wait';
+        reason = '名册显式配置为 session-wait，保持会话内受跟踪 wait 闭环';
+      }
+      fallbackKind = current.kind;
+    }
+  } else {
+    recommendedKind = 'session-wait';
+    recommendedCategory = 'session-wait';
+    reasonCode = 'unconfigured-default-session-wait';
+    fallbackKind = 'session-wait';
+    reason = '未显式配置 wake，按名册默认 session-wait 运行；框架不自动改层';
+  }
+
+  const scriptQuoted = `"${WATCH_SCRIPT_ABS}"`;
+  const configQuoted = `"${configPath}"`;
+  const stateQuoted = `"${stateDir}"`;
+  const mainRootQuoted = `"${mainRoot}"`;
+  const nextCommands = [];
+  let nextCommandCount = 0;
+  if (upgradeOptions.length > 0 && codexBlockers.length > 0) {
+    nextCommands.push(`升级 codex-queue 前仍有阻断项 ${codexBlockers.join(', ')}：请先结束会话内 wait 进程（或等其退出）、等待在途 push 完结并清理损坏账本后重试`);
+  }
+  if (upgradeOptions.length > 0) {
+    nextCommands.push(`node ${scriptQuoted} bind-wake --agent ${agent.id} --kind codex-queue --thread-id <THREAD_ID> --config ${configQuoted} --state-dir ${stateQuoted} --work-root ${mainRootQuoted} --restart`);
+    nextCommandCount += 1;
+  }
+  if (fallbackKind !== current.kind) {
+    nextCommands.push(`node ${scriptQuoted} bind-wake --agent ${agent.id} --kind session-wait --config ${configQuoted} --state-dir ${stateQuoted} --work-root ${mainRootQuoted} --restart`);
+    nextCommandCount += 1;
+  }
+  if (nextCommandCount === 0) {
+    nextCommands.push(`node ${scriptQuoted} status --mode task --agent ${agent.id} --state-dir ${stateQuoted} --config ${configQuoted} --work-root ${mainRootQuoted}`);
+  }
+
+  return {
+    agent: agent.id,
+    mode: 'task',
+    current,
+    runtime,
+    health,
+    switchPreview,
+    capabilities,
+    advisory: {
+      recommendedKind,
+      recommendedCategory,
+      keepCurrent: true,
+      reasonCode,
+      reason,
+      fallbackKind,
+      upgradeOptions,
+      nextCommands,
+    },
+  };
+}
+
+export async function runProbeWakeCommand(args) {
+  assertKnownFlags(args, 'probe-wake');
+  const { stateDirRaw, workRootRaw, agentRaw } = parseProbeWakeArgs(args);
+  const startDir = resolveCommandWorkRootDir(workRootRaw);
+  const { mainRoot } = locateMainRoot(startDir);
+  const configPath = resolveProbeBindConfigPath(args, mainRoot);
+  let config;
+  try {
+    config = loadTeamworkConfig({ mainRoot, explicitPath: configPath });
+  } catch (error) {
+    fail('WAKE_PROBE_CONFIG_INVALID', String(error?.message ?? error));
+  }
+  const stateDir = stateDirRaw !== null
+    ? path.resolve(stateDirRaw)
+    : path.resolve(mainRoot, config.stateDir, 'mailbox-watch');
+  const localScope = resolveLocalMachineScope(config, { host: os.hostname() });
+  let itemAgents;
+  if (agentRaw !== null) {
+    if (localScope.localMachine === null) {
+      fail('WATCH_BAD_ARGS', '本机 host 未在 machines 中登记，无法确定本机机器域');
+    }
+    const localAgents = Array.isArray(localScope.localAgents) ? localScope.localAgents : [];
+    const found = localAgents.find((item) => item && item.id === agentRaw);
+    if (!found) fail('WATCH_BAD_ARGS', `--agent ${agentRaw} 不在本机机器域名册中`);
+    if (found.role !== 'executor') fail('WATCH_BAD_ARGS', `--agent ${agentRaw} 不是 executor（角色=${found.role ?? 'unknown'}）`);
+    const localExecutors = Array.isArray(localScope.localExecutors) ? localScope.localExecutors : [];
+    if (!localExecutors.some((item) => item && item.id === agentRaw)) {
+      fail('WATCH_BAD_ARGS', `--agent ${agentRaw} 不是本机 executor（本机域远端执行者不计入本机探测）`);
+    }
+    itemAgents = [found];
+  } else {
+    if (localScope.localMachine === null) {
+      fail('WAKE_PROBE_CONFIG_INVALID', '本机 host 未在 machines 中登记，无法确定本机机器域');
+    }
+    itemAgents = [...(Array.isArray(localScope.localExecutors) ? localScope.localExecutors : [])]
+      .sort((left, right) => compareAgentIds(left.id, right.id));
+  }
+  const skipped = [...(Array.isArray(localScope.remoteExecutorsInLocalScope) ? localScope.remoteExecutorsInLocalScope : [])]
+    .map((item) => ({ agent: item.id, reason: 'non-local-executor' }))
+    .sort((left, right) => compareAgentIds(left.agent, right.agent));
+  const recordsInfo = listWakeRecordsReadOnly(stateDir);
+  const waitPresencesForBlockers = await readWaitPresences(stateDir, { withPidAlive: true });
+  const items = [];
+  for (const agent of itemAgents) {
+    items.push(buildProbeItem({
+      agent, config, mainRoot, configPath, stateDir, recordsInfo, waitPresencesForBlockers,
+    }));
+  }
+  const result = {
+    status: 'ok',
+    readOnly: true,
+    mainRoot,
+    configPath,
+    stateDir,
+    probed: items.length,
+    items,
+    skipped,
+  };
+  process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+  return 0;
+}
+
+function locateRawWriteSlot(raw, validatedConfig, localScope, agentId) {
+  if (!localScope || localScope.localMachine === null) {
+    fail('WATCH_BAD_ARGS', '本机 host 未在 machines 中登记，无法确定本机机器域');
+  }
+  let rawList;
+  let machineIndex = -1;
+  if (localScope.federated) {
+    const machines = raw && Array.isArray(raw.machines) ? raw.machines : null;
+    if (!machines) fail('WAKE_BIND_CONFIG_INVALID', '联邦名册缺少 machines 数组');
+    const targetMachineId = localScope.localMachine.id;
+    const indices = [];
+    for (let i = 0; i < machines.length; i += 1) {
+      if (machines[i] && typeof machines[i] === 'object' && machines[i].id === targetMachineId) indices.push(i);
+    }
+    if (indices.length !== 1) {
+      fail('WAKE_BIND_CONFIG_INVALID', `machines 中本机机器域 id=${targetMachineId} 匹配到 ${indices.length} 个（应恰 1 个）`);
+    }
+    machineIndex = indices[0];
+    if (!Array.isArray(machines[machineIndex].agents)) {
+      fail('WAKE_BIND_CONFIG_INVALID', `machines[${machineIndex}].agents 不是数组`);
+    }
+    rawList = machines[machineIndex].agents;
+  } else {
+    if (!raw || !Array.isArray(raw.agents)) fail('WAKE_BIND_CONFIG_INVALID', 'flat 名册缺少 agents 数组');
+    rawList = raw.agents;
+  }
+  const matches = [];
+  for (let i = 0; i < rawList.length; i += 1) {
+    const item = rawList[i];
+    if (item && typeof item === 'object' && item.id === agentId) matches.push(i);
+  }
+  if (matches.length === 0) fail('WATCH_BAD_ARGS', `目标 agent ${agentId} 不在本机机器域名册中`);
+  if (matches.length > 1) {
+    fail('WAKE_BIND_CONFIG_INVALID', `本机机器域名册中 agent id 重复（${agentId} 共 ${matches.length} 条），无法确定写回目标`);
+  }
+  const index = matches[0];
+  const slot = rawList[index];
+  if (slot.role !== 'executor') {
+    fail('WATCH_BAD_ARGS', `目标 ${agentId} 角色为 ${slot.role ?? 'unknown'}，仅允许本机 executor`);
+  }
+  const localExecutors = Array.isArray(localScope.localExecutors) ? localScope.localExecutors : [];
+  if (!localExecutors.some((item) => item && item.id === agentId)) {
+    fail('WATCH_BAD_ARGS', `目标 ${agentId} 不是本机 executor（远端执行者不可在本机绑定）`);
+  }
+  return { rawList, index, slot, machineIndex };
+}
+
+function buildBindCandidateRawWake(oldRawWake, input) {
+  const { kind, threadId, binaryPath, argvTemplate, extraArgs } = input;
+  const meta = WAKE_KIND_META[kind];
+  if (!meta || meta.category !== 'push') return { kind };
+  const rawWake = { kind, threadId };
+  if (binaryPath !== null) {
+    if (binaryPath !== 'auto') rawWake.binaryPath = binaryPath;
+  } else if (oldRawWake && oldRawWake.kind === kind
+      && typeof oldRawWake.binaryPath === 'string' && oldRawWake.binaryPath !== '') {
+    rawWake.binaryPath = oldRawWake.binaryPath;
+  }
+  if (kind === 'command-argv') {
+    if (argvTemplate !== null) {
+      rawWake.argvTemplate = argvTemplate;
+    } else if (oldRawWake && oldRawWake.kind === kind && oldRawWake.argvTemplate !== undefined) {
+      rawWake.argvTemplate = oldRawWake.argvTemplate;
+    }
+  }
+  if (extraArgs !== null) {
+    if (Array.isArray(extraArgs) && extraArgs.length > 0) rawWake.extraArgs = extraArgs;
+  } else if (oldRawWake && oldRawWake.kind === kind
+      && Array.isArray(oldRawWake.extraArgs) && oldRawWake.extraArgs.length > 0) {
+    rawWake.extraArgs = oldRawWake.extraArgs;
+  }
+  if (oldRawWake && oldRawWake.kind === kind) {
+    if (oldRawWake.timeoutMs !== undefined) rawWake.timeoutMs = oldRawWake.timeoutMs;
+    if (oldRawWake.minIntervalMs !== undefined) rawWake.minIntervalMs = oldRawWake.minIntervalMs;
+  }
+  return rawWake;
+}
+
+function resolveBindAgentsHost({ config, scope, hostArg, oldAgentsText, oldAgentsExists }) {
+  let declaredHost = null;
+  if (scope?.federated) {
+    declaredHost = scope.localMachine?.host ?? null;
+  } else {
+    declaredHost = coordinatorOf(config)?.host ?? null;
+  }
+  if (typeof declaredHost === 'string' && declaredHost !== '') {
+    if (!HOST_TEXT_RE.test(declaredHost)) {
+      fail('WAKE_BIND_CONFIG_INVALID', '名册主脑/机器域 host 含空白/控制字符/* 等非法字符，拒绝写入 AGENTS');
+    }
+    return declaredHost;
+  }
+  if (hostArg !== null) return hostArg;
+  if (oldAgentsExists && typeof oldAgentsText === 'string') {
+    const start = oldAgentsText.indexOf(AGENTS_CORE_START_MARKER);
+    const end = oldAgentsText.indexOf(AGENTS_CORE_END_MARKER);
+    if (start >= 0 && end > start) {
+      const core = oldAgentsText.slice(start, end + AGENTS_CORE_END_MARKER.length);
+      const hosts = [];
+      const hostRe = /只能在 ([^\s*]+) 上行动/g;
+      let match;
+      while ((match = hostRe.exec(core)) !== null) {
+        if (!hosts.includes(match[1])) hosts.push(match[1]);
+      }
+      if (hosts.length === 1 && HOST_TEXT_RE.test(hosts[0])) return hosts[0];
+    }
+  }
+  const fallbackHost = os.hostname();
+  if (typeof fallbackHost !== 'string' || !HOST_TEXT_RE.test(fallbackHost)) {
+    fail('WAKE_BIND_CONFIG_INVALID', '无法确定合法 host（os.hostname() 不匹配 HOST_TEXT_RE）；请用 --host 显式指定或修复 AGENTS');
+  }
+  return fallbackHost;
+}
+
+function safeReadWorkerRunning(stateDir, agentId, fsIO = fsSync) {
+  try {
+    const lock = readWorkerLock(stateDir, 'task', agentId);
+    return lock.running === true;
+  } catch {
+    try {
+      return fsIO.existsSync(lockPathFor(stateDir, 'task', agentId)) === true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+function pollWorkerStopped(stateDir, agentId, budgetMs, fsIO = fsSync) {
+  const deadline = Date.now() + Math.max(0, budgetMs);
+  const waitCell = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    if (safeReadWorkerRunning(stateDir, agentId, fsIO) === false) return true;
+    if (Date.now() >= deadline) return false;
+    Atomics.wait(waitCell, 0, 0, 100);
+  }
+}
+
+function buildRestartEnv() {
+  const env = { ...process.env };
+  delete env.TEAMWORK_AGENT;
+  delete env.TEAMWORK_CONFIG;
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  return env;
+}
+
+function summarizeSpawnFailure(res) {
+  if (!res) return '无子进程结果';
+  const parts = [];
+  if (res.error) parts.push(`error=${res.error.code ?? res.error.message ?? 'spawn'}`);
+  if (res.signal) parts.push(`signal=${res.signal}`);
+  if (!res.error && !res.signal && res.status !== 0) parts.push(`exit=${res.status}`);
+  const detail = `${typeof res.stderr === 'string' ? res.stderr : ''}\n${typeof res.stdout === 'string' ? res.stdout : ''}`
+    .replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (detail) parts.push(detail);
+  return (parts.join(' ').trim() || 'spawn failed').slice(0, 300);
+}
+
+function runEnsureForRestart(spawnImpl, { watchScriptAbs, agentId, stateDir, configPath, mainRoot, restartEnv }) {
+  const res = spawnImpl(process.execPath, [
+    watchScriptAbs, 'ensure', '--mode', 'task', '--state-dir', stateDir,
+    '--config', configPath, '--work-root', mainRoot, '--agent', agentId,
+  ], {
+    cwd: mainRoot,
+    env: restartEnv,
+    encoding: 'utf8',
+    timeout: 30_000,
+    maxBuffer: 64 * 1024 * 1024,
+    shell: false,
+    windowsHide: true,
+  });
+  if (!res || res.error || res.signal || res.status !== 0) {
+    let parsedStatus = null;
+    try {
+      const parsed = JSON.parse(String(res?.stdout ?? ''));
+      if (parsed && typeof parsed === 'object' && typeof parsed.status === 'string') parsedStatus = parsed.status;
+    } catch { /* 非 JSON 输出 */ }
+    return { ok: false, status: parsedStatus, detail: summarizeSpawnFailure(res) };
+  }
+  let json;
+  try {
+    json = JSON.parse(String(res.stdout ?? ''));
+  } catch {
+    return { ok: false, status: null, detail: 'ensure 输出不是合法 JSON' };
+  }
+  if (!json || typeof json !== 'object' || Array.isArray(json)) {
+    return { ok: false, status: null, detail: 'ensure 输出不是 JSON 对象' };
+  }
+  const status = typeof json.status === 'string' ? json.status : null;
+  const ok = status === 'started' || status === 'delivered'
+    || (status === 'already_running' && json.spawned === true);
+  if (!ok) {
+    const spawnedNote = json.spawned === undefined ? '' : ` spawned=${json.spawned === true}`;
+    return { ok: false, status, detail: `ensure status=${status ?? 'null'}${spawnedNote} 非成功状态` };
+  }
+  return { ok: true, status, json };
+}
+
+function resolveStopBudgetMs(options) {
+  const di = options?.stopWaitMs;
+  if (Number.isInteger(di) && di >= 50 && di <= 15000) return di;
+  const raw = process.env.TEAMWORK_BIND_STOP_WAIT_MS;
+  if (typeof raw === 'string' && /^[0-9]+$/.test(raw)) {
+    const parsed = Number(raw);
+    if (Number.isInteger(parsed) && parsed >= 200 && parsed <= 15000) return parsed;
+  }
+  return 15000;
+}
+
+function renameBindWakeFileSync(from, to, fsImpl = fsSync) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      fsImpl.renameSync(from, to);
+      return;
+    } catch (error) {
+      if (attempt >= 5 || !['EPERM', 'EBUSY', 'EACCES'].includes(error?.code)) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    }
+  }
+}
+
+function bindFileIsSymlink(filePath, fsImpl = fsSync) {
+  try {
+    const stat = fsImpl.lstatSync(filePath);
+    return Boolean(stat && typeof stat.isSymbolicLink === 'function' && stat.isSymbolicLink());
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return false;
+    throw error;
+  }
+}
+
+export function commitBindWakeFiles({ configPath, configText, agentsPath, agentsText = null, fsImpl = fsSync } = {}) {
+  const writeAgents = agentsText !== null && agentsPath !== null && agentsPath !== undefined;
+  try {
+    if (bindFileIsSymlink(configPath, fsImpl)) {
+      throw bindError('WAKE_BIND_CONFIG_INVALID', '不支持符号链接形式的 config/AGENTS 文件，请先替换为普通文件');
+    }
+    if (writeAgents && bindFileIsSymlink(agentsPath, fsImpl)) {
+      throw bindError('WAKE_BIND_CONFIG_INVALID', '不支持符号链接形式的 config/AGENTS 文件，请先替换为普通文件');
+    }
+  } catch (error) {
+    if (error?.code === 'WAKE_BIND_CONFIG_INVALID') throw error;
+    throw bindError('WAKE_BIND_WRITE_FAILED', `检查目标文件符号链接失败：${error?.message ?? error}`, {
+      configWritten: false,
+      agentsRestored: true,
+    });
+  }
+
+  const payloadTag = `${process.pid}.${randomUUID()}`;
+  const configTmp = `${configPath}.${payloadTag}.tmp`;
+  const agentsTmp = writeAgents ? `${agentsPath}.${payloadTag}.tmp` : null;
+
+  let agentsExisted = false;
+  let agentsOldText = null;
+  try {
+    if (writeAgents && fsImpl.existsSync(agentsPath)) {
+      agentsExisted = true;
+      agentsOldText = fsImpl.readFileSync(agentsPath, 'utf8');
+    }
+    if (fsImpl.existsSync(configPath)) fsImpl.readFileSync(configPath, 'utf8');
+  } catch (error) {
+    throw bindError('WAKE_BIND_WRITE_FAILED', `读取写盘基线失败：${error?.message ?? error}`, {
+      configWritten: false,
+      agentsRestored: true,
+    });
+  }
+
+  const agentsChanged = writeAgents && (!agentsExisted || agentsText !== agentsOldText);
+  const writeTemp = (tmpPath, targetPath, content) => {
+    fsImpl.writeFileSync(tmpPath, content, 'utf8');
+    try {
+      if (process.platform !== 'win32' && fsImpl.existsSync(targetPath)) {
+        const stat = fsImpl.statSync(targetPath);
+        if (stat && typeof stat.isFile === 'function' && stat.isFile()) {
+          try { fsImpl.chmodSync(tmpPath, stat.mode); } catch { /* 权限位保留非致命 */ }
+        }
+      }
+    } catch { /* 权限位保留非致命 */ }
+  };
+
+  let agentsRenamed = false;
+  let configRenamed = false;
+  const removeTmpBestEffort = (filePath) => {
+    if (!filePath) return;
+    try { fsImpl.rmSync(filePath, { force: true }); } catch { /* ignore */ }
+  };
+  const rollbackAgents = () => {
+    if (!agentsRenamed) return true;
+    try {
+      if (agentsExisted) {
+        const rollbackTmp = `${agentsPath}.${process.pid}.${randomUUID()}.tmp`;
+        try {
+          fsImpl.writeFileSync(rollbackTmp, agentsOldText, 'utf8');
+          renameBindWakeFileSync(rollbackTmp, agentsPath, fsImpl);
+          return true;
+        } catch {
+          removeTmpBestEffort(rollbackTmp);
+          return false;
+        }
+      }
+      let currentText = null;
+      try {
+        currentText = fsImpl.readFileSync(agentsPath, 'utf8');
+      } catch {
+        currentText = null;
+      }
+      if (currentText !== null && currentText === agentsText) {
+        try {
+          fsImpl.rmSync(agentsPath, { force: true });
+          return true;
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  };
+
+  try {
+    if (agentsChanged) writeTemp(agentsTmp, agentsPath, agentsText);
+    writeTemp(configTmp, configPath, configText);
+    if (agentsChanged) {
+      renameBindWakeFileSync(agentsTmp, agentsPath, fsImpl);
+      agentsRenamed = true;
+    }
+    renameBindWakeFileSync(configTmp, configPath, fsImpl);
+    configRenamed = true;
+    return { configWritten: true, agentsWritten: agentsRenamed };
+  } catch (mainError) {
+    if (!agentsRenamed) removeTmpBestEffort(agentsTmp);
+    if (!configRenamed) removeTmpBestEffort(configTmp);
+    let agentsRestored = true;
+    let rollbackNote = 'AGENTS 未改动';
+    if (agentsRenamed) {
+      agentsRestored = rollbackAgents();
+      rollbackNote = agentsRestored ? 'AGENTS 回滚成功' : 'AGENTS 回滚失败（请运行 init 或手工恢复 AGENTS）';
+    }
+    throw bindError(
+      'WAKE_BIND_WRITE_FAILED',
+      `写盘失败：${mainError?.message ?? mainError}（${rollbackNote}）`,
+      { configWritten: false, agentsRestored },
+    );
+  }
+}
+
+export function restoreAfterPreStopIfNeeded(err, ctx = {}) {
+  const stateDir = ctx.stateDir;
+  const agentId = ctx.agentId;
+  const workerRunningAtStart = ctx.workerRunningAtStart === true;
+  const fsIO = ctx.fsIO ?? fsSync;
+  const ensureOnce = ctx.ensureOnce;
+  const stopPath = stopPathFor(stateDir, 'task', agentId);
+  const agentsRestored = err?.agentsRestored !== false;
+  if (!agentsRestored) {
+    return 'AGENTS 回滚失败：worker 被刻意保持停止以防双通道；请先用 init 或手工恢复 AGENTS 与名册一致后再执行 ensure';
+  }
+  const workerNowRunning = safeReadWorkerRunning(stateDir, agentId, fsIO);
+  if (workerNowRunning === true) {
+    try {
+      if (fsIO.existsSync(stopPath)) fsIO.rmSync(stopPath, { force: true });
+    } catch { /* ignore */ }
+    return '当前已有运行中的 worker（非本次预停恢复），未重复启动；请核对运行中 worker 的配置版本，必要时 stop 后手工 ensure';
+  }
+  if (workerRunningAtStart) {
+    let ensureRes = null;
+    try {
+      ensureRes = typeof ensureOnce === 'function' ? ensureOnce() : { ok: false, status: null };
+    } catch (error) {
+      ensureRes = { ok: false, status: null, detail: String(error?.message ?? error) };
+    }
+    if (ensureRes?.ok === true) return '已执行 ensure 恢复预停前的 worker';
+    return `预停恢复 ensure 未成功（status=${ensureRes?.status ?? 'null'}）；请手工执行 ensure --mode task --agent ${agentId} 恢复 worker`;
+  }
+  try {
+    fsIO.rmSync(stopPath, { force: true });
+  } catch { /* ignore */ }
+  return '未重启 worker（原本未运行），已清理预停 stop 标记';
+}
+
+export async function runBindWakeCommand(args, options = {}) {
+  assertKnownFlags(args, 'bind-wake');
+  const fsIO = options.fsImpl ?? fsSync;
+  const spawnImpl = options.spawnSyncImpl ?? spawnSync;
+  const writeOut = options.stdoutWrite ?? ((text) => process.stdout.write(text));
+  const finishOk = (obj) => {
+    writeOut(`${JSON.stringify(obj, null, 2)}\n`);
+    return 0;
+  };
+  const params = parseBindWakeArgs(args);
+  const {
+    agentId, kind, configRaw, stateDirRaw, workRootRaw, hostRaw,
+    threadId, binaryPath, argvTemplate, extraArgs, restartFlag,
+  } = params;
+
+  const startDir = resolveCommandWorkRootDir(workRootRaw);
+  const { mainRoot } = locateMainRoot(startDir);
+  const configPath = resolveConfigPathFromValue(configRaw, mainRoot);
+  assertConfigInsideMainRoot(mainRoot, configPath);
+
+  let raw;
+  try {
+    raw = JSON.parse(stripBom(fsIO.readFileSync(configPath, 'utf8')));
+  } catch (error) {
+    fail('WAKE_BIND_CONFIG_INVALID', `读取或解析配置失败（${configPath}）：${error?.message ?? error}`);
+  }
+  let config;
+  try {
+    config = loadTeamworkConfig({ mainRoot, explicitPath: configPath });
+  } catch (error) {
+    fail('WAKE_BIND_CONFIG_INVALID', String(error?.message ?? error));
+  }
+  const localScope = resolveLocalMachineScope(config, { host: os.hostname() });
+  if (localScope.localMachine === null) {
+    fail('WATCH_BAD_ARGS', '本机 host 未在 machines 中登记，无法确定本机机器域；请在该 executor 所属机器上本地操作');
+  }
+  const initialSlot = locateRawWriteSlot(raw, config, localScope, agentId);
+  const stateDir = stateDirRaw !== null
+    ? path.resolve(stateDirRaw)
+    : path.resolve(mainRoot, config.stateDir, 'mailbox-watch');
+  const workerRunningAtStart = safeReadWorkerRunning(stateDir, agentId, fsIO);
+
+  const prefixOfWake = (wakeValue) => (typeof wakeValue?.threadId === 'string' && wakeValue.threadId !== ''
+    ? wakeValue.threadId.slice(0, 8) : null);
+  const isChanged = (baseAgent, nextAgent) => JSON.stringify(baseAgent?.wake ?? { kind: 'session-wait' })
+    !== JSON.stringify(nextAgent?.wake ?? { kind: 'session-wait' });
+
+  const oldRawWakeInit = initialSlot.slot.wake;
+  const rawWakeInit = buildBindCandidateRawWake(oldRawWakeInit, {
+    kind, threadId, binaryPath, argvTemplate, extraArgs,
+  });
+  const prospectiveRawInit = JSON.parse(JSON.stringify(raw));
+  const prospectiveSlotInit = locateRawWriteSlot(prospectiveRawInit, config, localScope, agentId);
+  prospectiveSlotInit.slot.wake = rawWakeInit;
+  let prospectiveConfigInit;
+  try {
+    prospectiveConfigInit = validateTeamworkConfig(prospectiveRawInit, configPath);
+  } catch (error) {
+    fail('WAKE_BIND_CONFIG_INVALID', String(error?.message ?? error));
+  }
+  const currentValidatedAgentInit = agentById(config, agentId);
+  const prospectiveValidatedAgentInit = agentById(prospectiveConfigInit, agentId);
+  const prospectiveWakeInit = prospectiveValidatedAgentInit?.wake ?? null;
+  const previousKindInit = resolveWakeKind(config, 'task', agentId);
+  const nextKindInit = resolveWakeKind(prospectiveConfigInit, 'task', agentId);
+  if (nextKindInit !== rawWakeInit.kind) {
+    fail('WAKE_BIND_CONFIG_INVALID', `内部不一致：解析 wake kind=${nextKindInit} 与请求 kind=${rawWakeInit.kind} 不符`);
+  }
+  const nextMetaInit = WAKE_KIND_META[nextKindInit];
+  if (!nextMetaInit) fail('WAKE_BIND_CONFIG_INVALID', `未知 wake kind：${nextKindInit}`);
+  if (resolveWaitExpected(prospectiveConfigInit, 'task', agentId) !== nextMetaInit.waitExpected) {
+    fail('WAKE_BIND_CONFIG_INVALID', `内部不一致：kind=${nextKindInit} 的 waitExpected 与元数据不符`);
+  }
+  if (nextMetaInit.category === 'push' && prospectiveWakeInit) {
+    rawWakeInit.threadId = prospectiveWakeInit.threadId;
+  }
+  if (oldRawWakeInit && oldRawWakeInit.kind === rawWakeInit.kind
+      && typeof oldRawWakeInit.$comment === 'string' && oldRawWakeInit.$comment !== '') {
+    rawWakeInit.$comment = oldRawWakeInit.$comment;
+  }
+  const wakePlanBeforeInit = computeWakePlan(config);
+  const wakePlanAfterInit = computeWakePlan(prospectiveConfigInit);
+  const changedInit = isChanged(currentValidatedAgentInit, prospectiveValidatedAgentInit);
+  const previousPrefixInit = prefixOfWake(currentValidatedAgentInit?.wake);
+  const nextPrefixInit = prefixOfWake(prospectiveWakeInit);
+
+  if (!changedInit && !restartFlag) {
+    let targetCheck = null;
+    let targetVerified = null;
+    if (nextMetaInit.category === 'push') {
+      let precheck = null;
+      try {
+        precheck = precheckDriverTarget({
+          kind: nextKindInit, wake: prospectiveWakeInit ?? {}, env: process.env, fsImpl: fsIO,
+        });
+      } catch {
+        precheck = null;
+      }
+      const summary = targetPrecheckSummary(nextKindInit, precheck);
+      targetCheck = summary.targetCheck;
+      targetVerified = summary.targetVerified;
+    }
+    return finishOk({
+      status: 'unchanged',
+      agent: agentId,
+      mode: 'task',
+      previousKind: previousKindInit,
+      kind: nextKindInit,
+      category: nextMetaInit.category,
+      waitExpected: nextMetaInit.waitExpected,
+      previousThreadIdPrefix: previousPrefixInit,
+      threadIdPrefix: nextPrefixInit,
+      targetCheck,
+      targetVerified,
+      changed: false,
+      configPath,
+      agentsUpdated: false,
+      wakePlanBefore: { hasPush: wakePlanBeforeInit.hasPush === true, hasManual: wakePlanBeforeInit.hasManual === true },
+      wakePlanAfter: { hasPush: wakePlanAfterInit.hasPush === true, hasManual: wakePlanAfterInit.hasManual === true },
+      workerRunningBefore: workerRunningAtStart,
+      workerRestartRequired: false,
+      restart: null,
+      nextCommands: [],
+      warnings: [],
+    });
+  }
+
+  const restartEnv = buildRestartEnv();
+  const stopBudgetMs = resolveStopBudgetMs(options);
+  const ensureOnce = () => runEnsureForRestart(spawnImpl, {
+    watchScriptAbs: WATCH_SCRIPT_ABS, agentId, stateDir, configPath, mainRoot, restartEnv,
+  });
+  const restoreCtx = { stateDir, agentId, workerRunningAtStart, fsIO, ensureOnce };
+
+  let configLock = null;
+  let pushLock = null;
+  let preStoppedForRestore = false;
+  let configWritten = false;
+  let restoreRan = false;
+  const releaseLocks = () => {
+    if (pushLock) {
+      try { pushLock.release?.(); } catch { /* ignore */ }
+      pushLock = null;
+    }
+    if (configLock) {
+      try { configLock.release?.(); } catch { /* ignore */ }
+      configLock = null;
+    }
+  };
+
+  try {
+    if (restartFlag) {
+      const stopRes = spawnImpl(process.execPath, [
+        WATCH_SCRIPT_ABS, 'stop', '--mode', 'task', '--state-dir', stateDir,
+        '--config', configPath, '--work-root', mainRoot, '--agent', agentId,
+      ], {
+        cwd: mainRoot,
+        env: restartEnv,
+        encoding: 'utf8',
+        timeout: 15_000,
+        maxBuffer: 16 * 1024 * 1024,
+        shell: false,
+        windowsHide: true,
+      });
+      const stopOk = Boolean(stopRes && !stopRes.error && !stopRes.signal && stopRes.status === 0);
+      const stopPath = stopPathFor(stateDir, 'task', agentId);
+      if (!stopOk) {
+        const nowStopped = safeReadWorkerRunning(stateDir, agentId, fsIO) === false;
+        if (workerRunningAtStart === true && nowStopped) preStoppedForRestore = true;
+        if (workerRunningAtStart !== true) {
+          try { fsIO.rmSync(stopPath, { force: true }); } catch { /* ignore */ }
+        }
+        fail('WAKE_BIND_RESTART_FAILED', `预停 stop 失败，配置未变更、未写入：${summarizeSpawnFailure(stopRes)}`);
+      }
+      const stopped = pollWorkerStopped(stateDir, agentId, stopBudgetMs, fsIO);
+      if (!stopped) {
+        const nowStopped = safeReadWorkerRunning(stateDir, agentId, fsIO) === false;
+        if (workerRunningAtStart === true && nowStopped) preStoppedForRestore = true;
+        fail('WAKE_BIND_RESTART_FAILED', '预停等待 worker 退出超时，配置未变更、未写入（stop 标记已写入，旧 worker 可能稍后自行退出，重试前请查 status）');
+      }
+      preStoppedForRestore = true;
+    }
+
+    const configLockRes = acquireConfigMutex(stateDir, { maxWaitMs: 5000 });
+    if (!configLockRes?.ok) {
+      const reason = configLockRes?.reason ?? 'lock_error';
+      if (reason === 'lock_busy' || reason === 'lock_lost') {
+        fail('WAKE_LAYER_SWITCH_BLOCKED', 'WAKE_SWITCH_CONFIG_LOCK_BUSY：全局配置锁 wake/config-bind.lock 被占用或竞争丢失，请稍后重试');
+      }
+      if (reason === 'lock_corrupt') {
+        fail('WAKE_BIND_WRITE_FAILED', 'WAKE_SWITCH_CONFIG_LOCK_CORRUPT：全局配置锁 wake/config-bind.lock 损坏，请人工核处后重试');
+      }
+      fail('WAKE_BIND_WRITE_FAILED', 'WAKE_SWITCH_CONFIG_LOCK_ERROR：全局配置锁获取失败');
+    }
+    configLock = configLockRes;
+
+    const pushLockRes = acquirePushMutex(stateDir, 'task', agentId, { maxWaitMs: 2000 });
+    if (!pushLockRes?.ok) {
+      const reason = pushLockRes?.reason ?? 'lock_error';
+      if (reason === 'lock_busy' || reason === 'lock_lost') {
+        fail('WAKE_LAYER_SWITCH_BLOCKED', 'WAKE_SWITCH_PUSH_LOCK_BUSY：本身份 push.lock 被占用或竞争丢失，请稍后重试');
+      }
+      if (reason === 'lock_corrupt') {
+        fail('WAKE_BIND_WRITE_FAILED', 'WAKE_SWITCH_PUSH_LOCK_CORRUPT：本身份 push.lock 损坏，请人工核处后重试');
+      }
+      fail('WAKE_BIND_WRITE_FAILED', 'WAKE_SWITCH_PUSH_LOCK_ERROR：本身份 push.lock 获取失败');
+    }
+    pushLock = pushLockRes;
+
+    let configRawText;
+    try {
+      configRawText = fsIO.readFileSync(configPath, 'utf8');
+    } catch (error) {
+      fail('WAKE_BIND_CONFIG_INVALID', `锁内重读配置失败（${configPath}）：${error?.message ?? error}`);
+    }
+    let freshRaw;
+    try {
+      freshRaw = JSON.parse(stripBom(configRawText));
+    } catch (error) {
+      fail('WAKE_BIND_CONFIG_INVALID', `锁内配置 JSON 不可解析（${configPath}）：${error?.message ?? error}`);
+    }
+    let freshCurrentConfig;
+    try {
+      freshCurrentConfig = validateTeamworkConfig(freshRaw, configPath);
+    } catch (error) {
+      fail('WAKE_BIND_CONFIG_INVALID', String(error?.message ?? error));
+    }
+    const freshScope = resolveLocalMachineScope(freshCurrentConfig, { host: os.hostname() });
+    if (freshScope.localMachine === null) {
+      fail('WATCH_BAD_ARGS', '本机 host 未在 machines 中登记，无法确定本机机器域');
+    }
+    const freshSlot = locateRawWriteSlot(freshRaw, freshCurrentConfig, freshScope, agentId);
+    const freshOldRawWake = freshSlot.slot.wake;
+    const freshRawWake = buildBindCandidateRawWake(freshOldRawWake, {
+      kind, threadId, binaryPath, argvTemplate, extraArgs,
+    });
+    const freshProspectiveRaw = JSON.parse(JSON.stringify(freshRaw));
+    const freshProspectiveSlot = locateRawWriteSlot(freshProspectiveRaw, freshCurrentConfig, freshScope, agentId);
+    freshProspectiveSlot.slot.wake = freshRawWake;
+    let freshProspectiveConfig;
+    try {
+      freshProspectiveConfig = validateTeamworkConfig(freshProspectiveRaw, configPath);
+    } catch (error) {
+      fail('WAKE_BIND_CONFIG_INVALID', String(error?.message ?? error));
+    }
+    const freshCurrentAgent = agentById(freshCurrentConfig, agentId);
+    const freshProspectiveAgent = agentById(freshProspectiveConfig, agentId);
+    const freshProspectiveWake = freshProspectiveAgent?.wake ?? null;
+    const previousKindLocked = resolveWakeKind(freshCurrentConfig, 'task', agentId);
+    const nextKindLocked = resolveWakeKind(freshProspectiveConfig, 'task', agentId);
+    if (nextKindLocked !== freshRawWake.kind) {
+      fail('WAKE_BIND_CONFIG_INVALID', `内部不一致：解析 wake kind=${nextKindLocked} 与请求 kind=${freshRawWake.kind} 不符`);
+    }
+    const nextMetaLocked = WAKE_KIND_META[nextKindLocked];
+    if (!nextMetaLocked) fail('WAKE_BIND_CONFIG_INVALID', `未知 wake kind：${nextKindLocked}`);
+    if (resolveWaitExpected(freshProspectiveConfig, 'task', agentId) !== nextMetaLocked.waitExpected) {
+      fail('WAKE_BIND_CONFIG_INVALID', `内部不一致：kind=${nextKindLocked} 的 waitExpected 与元数据不符`);
+    }
+    if (nextMetaLocked.category === 'push' && freshProspectiveWake) {
+      freshRawWake.threadId = freshProspectiveWake.threadId;
+    }
+    if (freshOldRawWake && freshOldRawWake.kind === freshRawWake.kind
+        && typeof freshOldRawWake.$comment === 'string' && freshOldRawWake.$comment !== '') {
+      freshRawWake.$comment = freshOldRawWake.$comment;
+    }
+    const previousMetaLocked = WAKE_KIND_META[previousKindLocked] ?? { category: 'session-wait', waitExpected: true, backend: null };
+    const machineId = freshScope.federated ? freshScope.localMachine.id : null;
+    const wakePlanBeforeLocked = computeWakePlan(freshCurrentConfig);
+    const wakePlanAfterLocked = computeWakePlan(freshProspectiveConfig);
+    const changedLocked = isChanged(freshCurrentAgent, freshProspectiveAgent);
+    const preservedBefore = prefixOfWake(freshCurrentAgent?.wake);
+    const preservedAfter = prefixOfWake(freshProspectiveWake);
+
+    if (!changedLocked) {
+      const snapshot = lockedPrecheckSnapshot(nextKindLocked, freshProspectiveWake, fsIO);
+      releaseLocks();
+      if (!restartFlag) {
+        return finishOk({
+          status: 'unchanged',
+          agent: agentId,
+          mode: 'task',
+          previousKind: previousKindLocked,
+          kind: nextKindLocked,
+          category: nextMetaLocked.category,
+          waitExpected: nextMetaLocked.waitExpected,
+          previousThreadIdPrefix: preservedBefore,
+          threadIdPrefix: preservedAfter,
+          targetCheck: snapshot.targetCheck,
+          targetVerified: snapshot.targetVerified,
+          changed: false,
+          configPath,
+          agentsUpdated: false,
+          wakePlanBefore: { hasPush: wakePlanBeforeLocked.hasPush === true, hasManual: wakePlanBeforeLocked.hasManual === true },
+          wakePlanAfter: { hasPush: wakePlanAfterLocked.hasPush === true, hasManual: wakePlanAfterLocked.hasManual === true },
+          workerRunningBefore: workerRunningAtStart,
+          workerRestartRequired: false,
+          restart: null,
+          nextCommands: [],
+          warnings: snapshot.warnings,
+        });
+      }
+      const ensureRes = runEnsureForRestart(spawnImpl, {
+        watchScriptAbs: WATCH_SCRIPT_ABS, agentId, stateDir, configPath, mainRoot, restartEnv,
+      });
+      if (ensureRes.ok !== true) {
+        const hint = ensureRes.status === 'already_running'
+          ? '；检测到已有非本次拉起的 worker（status=already_running, spawned!==true），请 stop 后手工 ensure'
+          : '';
+        throw bindError(
+          'WAKE_BIND_RESTART_FAILED',
+          `配置未变更（unchanged），但 worker 重启/恢复 ensure 失败（status=${ensureRes.status ?? 'null'}）：${ensureRes.detail ?? 'ensure 失败'}${hint}；请手工执行 ensure --mode task --agent ${agentId} 恢复 worker`,
+          { skipWorkerRestore: true },
+        );
+      }
+      preStoppedForRestore = false;
+      return finishOk({
+        status: 'unchanged',
+        agent: agentId,
+        mode: 'task',
+        previousKind: previousKindLocked,
+        kind: nextKindLocked,
+        category: nextMetaLocked.category,
+        waitExpected: nextMetaLocked.waitExpected,
+        previousThreadIdPrefix: preservedBefore,
+        threadIdPrefix: preservedAfter,
+        targetCheck: snapshot.targetCheck,
+        targetVerified: snapshot.targetVerified,
+        changed: false,
+        configPath,
+        agentsUpdated: false,
+        wakePlanBefore: { hasPush: wakePlanBeforeLocked.hasPush === true, hasManual: wakePlanBeforeLocked.hasManual === true },
+        wakePlanAfter: { hasPush: wakePlanAfterLocked.hasPush === true, hasManual: wakePlanAfterLocked.hasManual === true },
+        workerRunningBefore: workerRunningAtStart,
+        workerRestartRequired: false,
+        restart: { ran: true, stopped: workerRunningAtStart, ensured: true, ensureStatus: ensureRes.status ?? null },
+        nextCommands: [],
+        warnings: snapshot.warnings,
+      });
+    }
+
+    const workerRunningNow = safeReadWorkerRunning(stateDir, agentId, fsIO);
+    if ((previousMetaLocked.category === 'push' || nextMetaLocked.category === 'push')
+        && workerRunningNow === true) {
+      let message = 'WAKE_SWITCH_WORKER_STALE：worker 正在运行且持旧配置；涉及 push 的切换须加 --restart（或先手工 stop 待退出后再 bind-wake）';
+      if (restartFlag) message += '；已执行 --restart 预停但检测到 worker 被外部重新拉起，请先核对/停止后再重试';
+      fail('WAKE_LAYER_SWITCH_BLOCKED', message);
+    }
+
+    const recordsInfo = listWakeRecordsReadOnly(stateDir);
+    const waitPresencesForBlockers = await readWaitPresences(stateDir, { withPidAlive: true });
+    const blockers = evaluateLayerSwitchBlockers({
+      currentKind: previousKindLocked,
+      targetKind: nextKindLocked,
+      currentCategory: previousMetaLocked.category,
+      targetCategory: nextMetaLocked.category,
+      targetWaitExpected: nextMetaLocked.waitExpected,
+      wakeRecords: recordsInfo.records,
+      recordsUnreadableCount: recordsInfo.unreadableCount,
+      waitPresences: waitPresencesForBlockers,
+      agent: agentId,
+      mode: 'task',
+      timeoutMs: freshCurrentAgent?.wake?.timeoutMs ?? 15000,
+      inflightGraceMs: WAKE_INFLIGHT_GRACE_MS,
+      now: Date.now(),
+    });
+    if (blockers.length > 0) {
+      fail('WAKE_LAYER_SWITCH_BLOCKED', `${blockers.join(', ')}：层切换被互锁阻断（请先结束会话 wait 进程/等待在途 push 完结/修复损坏账本后重试）`);
+    }
+
+    let targetCheck = null;
+    let targetVerified = null;
+    if (nextMetaLocked.category === 'push') {
+      const precheck = precheckDriverTarget({
+        kind: nextKindLocked, wake: freshProspectiveWake ?? {}, env: process.env, fsImpl: fsIO,
+      });
+      if (!(precheck && precheck.binaryOk && precheck.threadOk && precheck.errorCode === null)) {
+        const code = precheck?.errorCode ?? 'WAKE_NOT_CONFIGURED';
+        const detailParts = [
+          `binaryReady=${precheck?.binaryOk === true}`,
+          `targetReady=${precheck?.threadOk === true}`,
+        ];
+        if (typeof precheck?.binaryPath === 'string' && precheck.binaryPath !== '') {
+          detailParts.push(`binaryPath=${maskHome(precheck.binaryPath)}`);
+        }
+        fail(code, `push 目标预检未通过（${code}）：${detailParts.join(' ')}`);
+      }
+      const summary = targetPrecheckSummary(nextKindLocked, precheck);
+      targetCheck = summary.targetCheck;
+      targetVerified = summary.targetVerified;
+    }
+
+    const warnings = [];
+    const agentsPath = path.join(mainRoot, 'AGENTS.md');
+    let agentsTextToWrite = null;
+    const needAgentsRefresh = (wakePlanBeforeLocked.hasPush === true) !== (wakePlanAfterLocked.hasPush === true)
+      || (wakePlanBeforeLocked.hasManual === true) !== (wakePlanAfterLocked.hasManual === true);
+    if (needAgentsRefresh) {
+      let oldAgentsExists = false;
+      let oldAgentsText = '# 仓库工作约定\n';
+      let agentsFileExists = false;
+      try {
+        agentsFileExists = fsIO.existsSync(agentsPath) === true;
+      } catch {
+        agentsFileExists = false;
+      }
+      if (agentsFileExists) {
+        try {
+          oldAgentsText = fsIO.readFileSync(agentsPath, 'utf8');
+        } catch (error) {
+          fail('WAKE_BIND_WRITE_FAILED', `读取 AGENTS.md 失败（${agentsPath}）：${error?.message ?? error}`);
+        }
+        oldAgentsExists = true;
+        const markers = checkAgentsMarkers(oldAgentsText);
+        if (!markers?.ok) {
+          fail('WAKE_BIND_AGENTS_MARKERS_INVALID', `AGENTS.md 受管标记损坏（${markers?.detail ?? '未知'}），请先修复后再 bind-wake`);
+        }
+      }
+      const host = resolveBindAgentsHost({
+        config: freshProspectiveConfig,
+        scope: freshScope,
+        hostArg: hostRaw,
+        oldAgentsText,
+        oldAgentsExists,
+      });
+      let rendered;
+      try {
+        rendered = renderFullAgentsForConfig(oldAgentsText, freshProspectiveConfig, {
+          machineId,
+          host,
+          scriptRel: BIND_SCRIPT_REL,
+        });
+      } catch (error) {
+        if (error?.code === 'WAKE_BIND_AGENTS_MARKERS_INVALID') {
+          fail('WAKE_BIND_AGENTS_MARKERS_INVALID', String(error?.message ?? error));
+        }
+        fail('WAKE_BIND_WRITE_FAILED', `渲染 AGENTS 核心段失败：${error?.message ?? error}`);
+      }
+      const nextAgentsText = rendered?.content;
+      const section = typeof rendered?.section === 'string' ? rendered.section : '';
+      if (typeof nextAgentsText !== 'string') {
+        fail('WAKE_BIND_WRITE_FAILED', '渲染 AGENTS 核心段未返回内容');
+      }
+      const sectionBytes = Buffer.byteLength(section, 'utf8');
+      const sectionLines = section === '' ? 0 : section.split('\n').length;
+      if (sectionBytes > AGENTS_BLOCK_LIMITS.maxBytes || sectionLines > AGENTS_BLOCK_LIMITS.maxLines) {
+        warnings.push(`AGENTS 核心受管段超出参考预算（${sectionBytes}B/${AGENTS_BLOCK_LIMITS.maxBytes}B，${sectionLines} 行/${AGENTS_BLOCK_LIMITS.maxLines} 行）；内容未截断，请精简名册或手写段`);
+      }
+      agentsTextToWrite = nextAgentsText !== (oldAgentsExists ? oldAgentsText : null) ? nextAgentsText : null;
+    }
+
+    const assertNotSymlink = (filePath) => {
+      let isLink = false;
+      try {
+        isLink = bindFileIsSymlink(filePath, fsIO);
+      } catch (error) {
+        fail('WAKE_BIND_WRITE_FAILED', `无法检查符号链接状态（${filePath}）：${error?.message ?? error}`);
+      }
+      if (isLink) {
+        fail('WAKE_BIND_CONFIG_INVALID', '不支持符号链接形式的 config/AGENTS 文件，请先替换为普通文件');
+      }
+    };
+    assertNotSymlink(configPath);
+    if (agentsTextToWrite !== null) assertNotSymlink(agentsPath);
+
+    let rawTextNow;
+    try {
+      rawTextNow = fsIO.readFileSync(configPath, 'utf8');
+    } catch (error) {
+      fail('WAKE_BIND_WRITE_FAILED', `重读配置失败/已被外部删除（${configPath}）：${error?.message ?? error}`);
+    }
+    if (rawTextNow !== configRawText) {
+      fail('WAKE_BIND_WRITE_FAILED', '配置文件在写盘前被外部并发修改（init/手工编辑），已放弃写入，请重试');
+    }
+
+    const configText = `${JSON.stringify(freshProspectiveRaw, null, 2)}\n`;
+    const commitRes = commitBindWakeFiles({
+      configPath,
+      configText,
+      agentsPath,
+      agentsText: agentsTextToWrite,
+      fsImpl: fsIO,
+    });
+    configWritten = commitRes?.configWritten !== false;
+    const agentsUpdated = commitRes?.agentsWritten === true;
+
+    releaseLocks();
+    let restartInfo = null;
+    let workerRestartRequired = false;
+    if (restartFlag) {
+      const ensureRes = runEnsureForRestart(spawnImpl, {
+        watchScriptAbs: WATCH_SCRIPT_ABS, agentId, stateDir, configPath, mainRoot, restartEnv,
+      });
+      if (ensureRes.ok !== true) {
+        const hint = ensureRes.status === 'already_running'
+          ? '；检测到已有非本次拉起的 worker（status=already_running, spawned!==true），请 stop 后手工 ensure'
+          : '';
+        throw bindError(
+          'WAKE_BIND_RESTART_FAILED',
+          `配置已写入成功，但 --restart 的 ensure 未成功重启 worker（status=${ensureRes.status ?? 'null'}）：${ensureRes.detail ?? 'ensure 失败'}${hint}；请检查 stderr 输出并手工执行 ensure --mode task --agent ${agentId} 恢复`,
+          { skipWorkerRestore: true },
+        );
+      }
+      preStoppedForRestore = false;
+      restartInfo = { ran: true, stopped: workerRunningAtStart, ensured: true, ensureStatus: ensureRes.status ?? null };
+      workerRestartRequired = false;
+    } else {
+      restartInfo = null;
+      workerRestartRequired = safeReadWorkerRunning(stateDir, agentId, fsIO) === true;
+    }
+
+    const nextCommands = [];
+    const scriptQuoted = `"${WATCH_SCRIPT_ABS}"`;
+    const stateQuoted = `"${stateDir}"`;
+    const configQuoted = `"${configPath}"`;
+    const mainRootQuoted = `"${mainRoot}"`;
+    const stopCommand = `node ${scriptQuoted} stop --mode task --agent ${agentId} --state-dir ${stateQuoted} --config ${configQuoted} --work-root ${mainRootQuoted}`;
+    const ensureCommand = `node ${scriptQuoted} ensure --mode task --agent ${agentId} --state-dir ${stateQuoted} --config ${configQuoted} --work-root ${mainRootQuoted}`;
+    if (workerRestartRequired) {
+      nextCommands.push(stopCommand, ensureCommand);
+    } else if (restartInfo === null) {
+      nextCommands.push(ensureCommand);
+    }
+    if (nextMetaLocked.category === 'push') {
+      if (targetCheck === 'format-only') {
+        nextCommands.push('切换完成：push 模式不挂会话 wait；注意端点仅格式预检、会话存在性未核验（targetVerified=false），请首次真实派单后核对投递');
+      } else {
+        nextCommands.push('切换完成：push 模式不挂会话 wait；成员会话按新 push 通道等待推送并由主脑核对 status');
+      }
+    } else if (nextMetaLocked.category === 'manual') {
+      nextCommands.push('切换完成：manual-pending 请手动执行 pending 轮询，不挂会话 wait');
+    } else {
+      nextCommands.push('切换完成：请成员会话按 AGENTS 闭环挂受跟踪的 wait 并核对 status 的 waitObserved');
+    }
+
+    return finishOk({
+      status: previousKindLocked !== nextKindLocked ? 'switched' : 'bound',
+      agent: agentId,
+      mode: 'task',
+      previousKind: previousKindLocked,
+      kind: nextKindLocked,
+      category: nextMetaLocked.category,
+      waitExpected: nextMetaLocked.waitExpected,
+      previousThreadIdPrefix: preservedBefore,
+      threadIdPrefix: preservedAfter,
+      targetCheck,
+      targetVerified,
+      changed: true,
+      configPath,
+      agentsUpdated,
+      wakePlanBefore: { hasPush: wakePlanBeforeLocked.hasPush === true, hasManual: wakePlanBeforeLocked.hasManual === true },
+      wakePlanAfter: { hasPush: wakePlanAfterLocked.hasPush === true, hasManual: wakePlanAfterLocked.hasManual === true },
+      workerRunningBefore: workerRunningAtStart,
+      workerRestartRequired,
+      restart: restartInfo,
+      nextCommands,
+      warnings,
+    });
+  } catch (err) {
+    releaseLocks();
+    let note = '';
+    if (err && !err.skipWorkerRestore && preStoppedForRestore && !configWritten && !restoreRan) {
+      restoreRan = true;
+      preStoppedForRestore = false;
+      note = restoreAfterPreStopIfNeeded(err, restoreCtx);
+    }
+    if (note && err && typeof err === 'object') {
+      err.message = `${err.message ?? ''}\n[worker_restore] ${note}`;
+    }
+    throw err;
+  } finally {
+    releaseLocks();
+  }
+}
+
 /** worker 退出前等待在跑 pull 落定的上限：收信失败必须被观测到，不能靠 250ms 竞态。 */
 const PULL_SETTLE_MS = 2000;
 
 async function main() {
   const argv = process.argv.slice(2);
-  const commands = new Set(['run', 'ensure', 'wait', 'status', 'pending', 'ack', 'stop', 'wake', 'gc']);
+  const commands = new Set(['run', 'ensure', 'wait', 'status', 'pending', 'ack', 'stop', 'wake', 'gc', 'probe-wake', 'bind-wake']);
   const command = commands.has(argv[0]) ? argv[0] : 'run';
   const args = command === argv[0] ? argv.slice(1) : argv;
   assertKnownFlags(args, command);
   if (command === 'gc') return runGcCommand(args);
+  if (command === 'probe-wake') return await runProbeWakeCommand(args);
+  if (command === 'bind-wake') return await runBindWakeCommand(args, { spawnSyncImpl: spawnSync });
   const context = await resolveContext(args);
   const {
     mainRoot, config, automatic, mode, agent, mailboxRoot, stateDir,
@@ -2584,7 +4149,7 @@ async function main() {
     const wakeKind = resolveWakeKind(config, mode, agent);
     if (mode !== 'task' || WAKE_KIND_META[wakeKind]?.category !== 'push') {
       fail('WAKE_NOT_CONFIGURED',
-        `${agent}（mode=${mode}）未配置可推送的 wake 通道（需要 task 模式 executor 且 wake.kind=codex-queue）`);
+        `${agent}（mode=${mode}）未配置可推送的 wake 通道（需要 task 模式 executor 且 wake.kind 为已注册 push 驱动（codex-queue / command-argv））`);
     }
     const rawConfigArg = arg(args, 'config', null);
     const rawMailboxRootArg = arg(args, 'mailbox-root', null);

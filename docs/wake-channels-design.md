@@ -10,6 +10,8 @@
 >
 > **v0.7.0 演进注记**：push 指针文本、成员侧 `pending`/`--brief` 闭环、`formatMailboxEvent` 默认紧凑格式已按 `docs/anti-accumulation-design.md`（§5）升级，现行契约以 `docs/protocol.md` 为准；下文 §3/§4 中 v0.6.0 指针模板与成员闭环顺序保留作历史记录。
 >
+> **v0.7.1 演进注记**：push 后端由 Codex 专属泛化为驱动白名单注册表（新增受控白名单驱动 `command-argv`，保留 `codex-queue` 向后兼容），并新增主脑只读选层探测 `probe-wake` 与显式绑定/换层 `bind-wake`（flat + 联邦本机机器段、切换互锁、`--restart` 先停后写再启、与 `init` 同源同步 AGENTS）；§1.1 的 `WAKE_KIND_META.backend` 自 v0.7.1 起成为驱动注册表查找事实源，§6「不做 `command-argv` 通用占位符后端」在强约束受控白名单驱动下解除开放。现行契约以 `docs/protocol.md` 与 `docs/wake-backend-generalization-design.md` 为准；下文历史正文保留不动。
+>
 > **版本沿革**
 > - v1（草案）→ v2（第一轮闭合）：确立 `WAKE_KIND_META`、三模式 `doctor` 矩阵、`confirm` 后推送、按文件名与注解
 >   `schedulable` 触发、压制表接棒、`WAKE_KIND_META` 驱动 AGENTS/护栏方向。第一轮评审的字段误用、WindowsApps 路径、
@@ -842,3 +844,11 @@ decideAutoWake({ event, suppressionEntries, now = Date.now(), previousHasRecord 
 - **成员侧闭环**：由「读任务书 → `pending`」改为「先运行 `pending`（推荐 `pending --brief`，需完整字段用 `pending`）→ 读任务书全文 → 保存计划 → `ack --notification <完整id>` → 施工 → 原子报告到主仓 `report/` → 结束回合不挂 `wait`」；v0.6.0 指针里的 empty 重试（双格式）、`superseded`/`already_acknowledged`、执行顺序与「不挂 `wait`」规则已完整迁入 `docs/protocol.md` §5。
 - **默认文本紧凑化**：`formatMailboxEvent` 默认输出改为紧凑重排（异常/取消在前、去 64 位 hash、结构化 `next: ack=<id>|none wait_after=<seq>`）；`pending --brief`、`ensure.nextAction`、`status.lastAck` 为新增增量能力；`chain-status`/`doctor` 默认文本即紧凑视图，全量用 `--json`（`--json` 默认全量不变）。
 - 现行契约以 `docs/protocol.md` 与 `docs/anti-accumulation-design.md` 为准；本文档 §3/§4 的 v0.6.0 指针模板与成员闭环顺序保留作历史记录。
+
+## 附：v0.7.1 泛化推送后端与探测选层变更注记
+
+- **驱动白名单与 `backend` 事实源**：§1.1 的 `WAKE_KIND_META.backend` 自 v0.7.1 起成为驱动注册表查找事实源（`scripts/lib/wake-drivers.mjs` 的 `WAKE_DRIVERS`/`getWakeDriverForKind`，内置白名单仅 `codex-queue` 与 `command-argv`，不加载用户任意 JS）；`codex-queue` 向后兼容不变，`command-argv` 复用 `push` 全部护栏（`category:'push'`、`waitExpected:false`、`shell:false`、账本去重/限流/短锁/压制接棒与 `pending`/`ack` 流程），并受显式绝对 `binaryPath`、`argvTemplate`（`2..24` 元素、`{threadId}`/`{message}` 各恰 1 个）、`extraArgs` 仅 `-` 开头且不覆盖模板静态 flag、大小写敏感 token `threadId` 与按规范化 `binaryPath`+`threadId` 判重等强约束限制。
+- **§6 裁剪项解除**：§6「不做 `command-argv` 通用占位符后端」自 v0.7.1 起在**强约束受控白名单驱动**前提下解除开放（不做任意 argv 模板执行/任意 JS 驱动）；以下继续不做：`codex app-server` JSON-RPC、`remote-control`、Stop hook、机器级 `wake` 默认、主脑 push（push 仍仅 `task` 模式 `executor`）、`subagent` wake。
+- **探测与显式选层**：新增 `mailbox-watch.mjs probe-wake`（严格只读选层探测，不发试推、不改名册、不写任何文件/目录/锁，稳定无时间戳 JSON，输出各本机 executor 的 `current`/`runtime`/`health`/`switchPreview`/`capabilities`/`advisory`，`keepCurrent` 恒 `true`）与 `bind-wake`（主脑显式绑定/切层：只改 flat `agents` 或联邦本机机器段 `machines[i].agents`，`config-bind.lock` + 身份 `push.lock` 固定锁序、锁内重读重建防丢更新、共享切换互锁、运行 worker 涉及 push 切换须 `--restart` 先停后写再启、与 `init` 同函数同源同步 AGENTS 核心/治理段、失败回滚与恢复规则）。push 失败不自动降级挂 `wait`，worker 不自动升降层，端点须成员自报 `threadId` 不按最新文件猜。
+- **运行与可观测性增量**：`runWakeHook`/`executeManualWake` 增加磁盘 `agent.wake` 与内存规范化值一致性兜底（`config_changed`/`WAKE_CONFIG_CHANGED`，不写账本记录、不改压制、不 spawn）；`doctor --json` 的 push `wake` 摘要只增 `targetCheck`/`targetVerified` 两键、`WATCH_UNEXPECTED_WAIT` 对 push 用实际 `kind` 展示；安装运行文件新增 `scripts/lib/wake-drivers.mjs`（旧安装副本升级需重跑 `init`）。
+- 现行契约以 `docs/protocol.md` 与 `docs/wake-backend-generalization-design.md` 为准；本文档 §1.1、§6 及其余历史正文保留作 v0.6.0/v0.7.0 历史记录。

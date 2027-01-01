@@ -2958,11 +2958,12 @@ function wkwFakeChild() {
   return child;
 }
 
-test('wake 配置：三种 kind 合法、规范化与 WAKE_KIND_META 单一事实源', () => {
+test('wake 配置：四种 kind 合法、规范化与 WAKE_KIND_META 单一事实源', () => {
   assert.deepEqual(cfgW.WAKE_KIND_META, {
     'session-wait': { category: 'session-wait', waitExpected: true, backend: null },
     'codex-queue': { category: 'push', waitExpected: false, backend: 'codex-queue' },
     'manual-pending': { category: 'manual', waitExpected: false, backend: null },
+    'command-argv': { category: 'push', waitExpected: false, backend: 'command-argv' },
   });
 
   const plain = cfgW.validateTeamworkConfig({
@@ -7897,4 +7898,3115 @@ test('阶段 B §6.2 验收：deriveChain 与纯归档链 N 解耦、指针+pend
   const docChars = docDefault.stdout.trimEnd().length;
   console.log(`[sbn-budget] doctor 默认文本=${docChars} 字符（设计目标 ≤3000）`);
   assert.ok(docChars <= 3000, `doctor 默认紧凑巡检文本应 ≤3000 字符：实测 ${docChars}`);
+});
+
+import * as w71wDrv from '../lib/wake-drivers.mjs';
+import * as w71wInit from '../init.mjs';
+
+const w71wScriptsDir = scriptsDir;
+const w71wWatchScript = path.join(w71wScriptsDir, 'mailbox-watch.mjs');
+const w71wDoctorScript = path.join(w71wScriptsDir, 'doctor.mjs');
+const w71wInitScript = path.join(w71wScriptsDir, 'init.mjs');
+const w71wDriversPath = path.join(w71wScriptsDir, 'lib', 'wake-drivers.mjs');
+const w71wConfigLibPath = path.join(w71wScriptsDir, 'lib', 'teamwork-config.mjs');
+const w71wWatchSourcePath = path.join(w71wScriptsDir, 'mailbox-watch.mjs');
+const w71wUuidA = '01a2cb88-d06a-7960-8b8c-864dbeaf6afd';
+const w71wUuidB = '3f2a9c1e-5b7d-4e2f-9a1b-2c3d4e5f6a7b';
+const w71wUuidC = '4a1b2c3d-5e6f-4a7b-8c9d-0e1f2a3b4c5d';
+const w71wTemplate = ['deliver', '{threadId}', '{message}'];
+
+function w71wNf(suffix) {
+  return `nf-${String(suffix).padStart(20, '0')}`;
+}
+
+function w71wHash(text) {
+  return createHash('sha256').update(String(text)).digest('hex');
+}
+
+function w71wTemp(t, prefix = 'w71w-') {
+  const created = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const root = fs.realpathSync.native(created);
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 }));
+  return root;
+}
+
+function w71wWriteText(file, text) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, text, 'utf8');
+  return file;
+}
+
+function w71wWriteJson(file, data) {
+  return w71wWriteText(file, `${JSON.stringify(data, null, 2)}\n`);
+}
+
+function w71wReadJson(file) {
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
+let w71wGitDirCache = null;
+function w71wGitDir() {
+  if (w71wGitDirCache !== null) return w71wGitDirCache;
+  const whichCmd = process.platform === 'win32' ? 'where' : 'which';
+  const res = spawnSync(whichCmd, ['git'], { encoding: 'utf8', windowsHide: true, shell: false, timeout: 10_000 });
+  const first = String(res.stdout ?? '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean)[0] ?? '';
+  w71wGitDirCache = first ? path.dirname(first) : '';
+  return w71wGitDirCache;
+}
+
+function w71wGit(cwd, args) {
+  const res = spawnSync('git', ['-c', 'user.email=w71w@test', '-c', 'user.name=w71w', ...args], {
+    cwd,
+    encoding: 'utf8',
+    windowsHide: true,
+    shell: false,
+    timeout: 30_000,
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' },
+  });
+  assert.equal(res.status, 0, `git ${args.join(' ')} 失败：${res.stderr || res.error?.message}`);
+  return String(res.stdout ?? '').trim();
+}
+
+function w71wInitGit(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  w71wGit(dir, ['init', '-q', '-b', 'master']);
+  w71wGit(dir, ['commit', '--allow-empty', '-q', '-m', 'init']);
+  return dir;
+}
+
+function w71wAbsPath(posixLike) {
+  if (process.platform !== 'win32') return posixLike;
+  return `C:\\Tools\\${posixLike.replace(/^\/+/, '').replace(/\//g, '\\')}`;
+}
+
+function w71wExe(base) {
+  return process.platform === 'win32' ? `${base}.exe` : base;
+}
+
+/** 伪造原生可执行文件：win32 写 MZ 头（可过 inspectExecutableFile）；POSIX 写可执行 shell 脚本（若被执行则写 marker）。 */
+function w71wFakeBinary(dir, baseName = 'fake-tool', markerFile = null) {
+  fs.mkdirSync(dir, { recursive: true });
+  const exe = path.join(dir, w71wExe(baseName));
+  if (process.platform === 'win32') {
+    fs.writeFileSync(exe, Buffer.concat([Buffer.from('MZ'), Buffer.from([0x90, 0x00, 0x66, 0x61, 0x6b, 0x65])]));
+  } else {
+    const marker = markerFile
+      ? `printf executed >> '${String(markerFile).replace(/'/g, "'\\''")}'\n`
+      : '';
+    fs.writeFileSync(exe, `#!/bin/sh\n${marker}exit 0\n`, 'utf8');
+    fs.chmodSync(exe, 0o755);
+  }
+  return exe;
+}
+
+/** 隔离环境：CODEX_HOME / HOME / ProgramFiles / LOCALAPPDATA 全指向非空临时目录；PATH 仅含 git 所在目录（+可选前置）。 */
+function w71wIsoEnv(root, options = {}) {
+  const iso = path.join(root, 'iso');
+  const homeDir = options.homeDir ?? path.join(iso, 'home');
+  const codexHome = options.codexHome ?? path.join(iso, 'codex-home');
+  const programFiles = path.join(iso, 'pf');
+  const localAppData = path.join(iso, 'localappdata');
+  const emptyBin = path.join(iso, 'empty-bin');
+  for (const dir of [homeDir, codexHome, programFiles, localAppData, emptyBin]) fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(programFiles, '.keep'), '');
+  fs.writeFileSync(path.join(localAppData, '.keep'), '');
+  fs.writeFileSync(path.join(homeDir, '.keep'), '');
+  const pathParts = [];
+  if (options.prependPath) pathParts.push(options.prependPath);
+  pathParts.push(w71wGitDir(), emptyBin);
+  if (options.extraPath) pathParts.push(options.extraPath);
+  const parsedHome = path.parse(homeDir);
+  const env = {
+    ...process.env,
+    TEAMWORK_CONFIG: '',
+    TEAMWORK_AGENT: '',
+    TEAMWORK_HOST: '',
+    TEAMWORK_WATCH_NO_REARM: '1',
+    CODEX_HOME: codexHome,
+    HOME: homeDir,
+    USERPROFILE: homeDir,
+    HOMEDRIVE: parsedHome.root.replace(/[\\/]+$/, ''),
+    HOMEPATH: homeDir.slice(Math.max(0, parsedHome.root.length - 1)),
+    ProgramFiles: programFiles,
+    LOCALAPPDATA: localAppData,
+    PATH: pathParts.filter(Boolean).join(path.delimiter),
+    ...(options.env ?? {}),
+  };
+  delete env.TEAMWORK_BIND_STOP_WAIT_MS;
+  return { env, homeDir, codexHome, programFiles, localAppData, emptyBin };
+}
+
+function w71wRunCli(script, args, options = {}) {
+  return spawnSync(process.execPath, [script, ...args], {
+    cwd: options.cwd ?? path.dirname(script),
+    env: options.env ?? process.env,
+    encoding: options.encoding ?? 'utf8',
+    shell: false,
+    windowsHide: true,
+    timeout: options.timeout ?? 60_000,
+    maxBuffer: options.maxBuffer ?? 64 * 1024 * 1024,
+  });
+}
+
+function w71wStderrFirstLine(res) {
+  return String(res.stderr ?? '').split(/\r?\n/)[0];
+}
+
+function w71wRegisterThreads(codexHome, ids) {
+  fs.mkdirSync(codexHome, { recursive: true });
+  w71wWriteText(
+    path.join(codexHome, 'session_index.jsonl'),
+    `${ids.map((id) => JSON.stringify({ id })).join('\n')}\n`,
+  );
+}
+
+function w71wFlatRaw({ executors = [], coordinator = 'boss', coordinatorHost = os.hostname() } = {}) {
+  return {
+    agents: [
+      { id: coordinator, role: 'coordinator', host: coordinatorHost },
+      ...executors,
+    ],
+  };
+}
+
+function w71wCmdWake(binaryPath, extra = {}) {
+  return {
+    kind: 'command-argv',
+    threadId: 'Session_A',
+    binaryPath,
+    argvTemplate: [...w71wTemplate],
+    ...extra,
+  };
+}
+
+function w71wCodexWake(extra = {}) {
+  return { kind: 'codex-queue', threadId: w71wUuidA, ...extra };
+}
+
+function w71wRepo(t, { raw, prefix = 'w71w-repo-' } = {}) {
+  const root = w71wTemp(t, prefix);
+  w71wInitGit(root);
+  const configPath = path.join(root, 'teamwork.config.json');
+  if (raw !== undefined) w71wWriteJson(configPath, raw);
+  const mailboxRoot = path.join(root, 'agentTeamWork');
+  for (const kind of ['task', 'report']) fs.mkdirSync(path.join(mailboxRoot, kind, 'archive'), { recursive: true });
+  return { root, configPath, mailboxRoot };
+}
+
+function w71wExpectConfigError(raw, pattern) {
+  let caught = null;
+  try {
+    cfgW.validateTeamworkConfig(raw);
+  } catch (error) {
+    caught = error;
+  }
+  assert.ok(caught, `应抛配置错误：${JSON.stringify(raw)}`);
+  assert.equal(caught instanceof cfgW.TeamworkConfigError, true, `应抛 TeamworkConfigError：${caught?.message}`);
+  if (pattern) assert.match(caught.message, pattern);
+  return caught;
+}
+
+function w71wSingleExecutorCfg(wake, extra = {}) {
+  return cfgW.validateTeamworkConfig(w71wFlatRaw({
+    executors: [{ id: 'neko', role: 'executor', wake, ...extra }],
+  }));
+}
+
+function w71wFixture(t, options = {}) {
+  const root = w71wTemp(t, options.prefix ?? 'w71w-fx-');
+  const mailboxRoot = path.join(root, 'mailbox');
+  for (const kind of ['task', 'report']) fs.mkdirSync(path.join(mailboxRoot, kind, 'archive'), { recursive: true });
+  const watchStateDir = path.join(root, 'state');
+  fs.mkdirSync(watchStateDir, { recursive: true });
+  const mainRoot = path.join(root, 'repo');
+  w71wInitGit(mainRoot);
+  const workRoot = path.join(root, 'work');
+  fs.mkdirSync(workRoot, { recursive: true });
+  const iso = w71wIsoEnv(root, options.iso ?? {});
+  const fakeBinary = options.fakeBinary ?? w71wFakeBinary(path.join(root, 'bin'), 'fake-tool');
+  const wake = options.wake !== undefined
+    ? options.wake
+    : w71wCmdWake(fakeBinary);
+  if (wake?.kind === 'codex-queue' && options.registerThreads !== false) {
+    w71wRegisterThreads(iso.codexHome, [wake.threadId, ...(options.extraThreadIds ?? [])].filter(Boolean));
+  }
+  const config = {
+    agents: [
+      { id: 'boss', role: 'coordinator', host: os.hostname() },
+      { id: 'codex', role: 'executor', wake },
+      ...(options.extraAgents ?? []),
+    ],
+  };
+  const writeTask = (name = 'task-alpha-boss@codex.md', content = '# task\n') =>
+    w71wWriteText(path.join(mailboxRoot, 'task', name), content);
+  const scan = (overrides = {}) => watchW.scanMailboxOnce({
+    mode: 'task', agent: 'codex', mailboxRoot, stateDir: watchStateDir, config, ...overrides,
+  });
+  const hookOptions = (agent = 'codex', overrides = {}) => {
+    const record = config.agents.find((item) => item.id === agent);
+    return {
+      config,
+      agent,
+      mode: 'task',
+      mainRoot,
+      workRoot,
+      watchStateDir,
+      stopFilePath: path.join(watchStateDir, `task-${agent}.stop`),
+      stateFilePath: path.join(watchStateDir, `task-${agent}.json`),
+      watchScriptAbsPosix: wakeW.toPosixPath(w71wWatchScript),
+      env: iso.env,
+      homeDir: iso.homeDir,
+      platform: process.platform,
+      arch: process.arch,
+      runner: async () => ({ rc: 0, timedOut: false, durationMs: 5 }),
+      ...(record?.wake?.threadId ? { threadId: record.wake.threadId } : {}),
+      ...(record?.wake?.binaryPath ? { binaryPath: record.wake.binaryPath } : { binaryPath: fakeBinary }),
+      ...overrides,
+    };
+  };
+  const directEvent = (notificationId, overrides = {}) => {
+    const name = 'task-alpha-boss@codex.md';
+    const file = `/mailbox/task/${name}`;
+    const ev = { action: 'new_task', kind: 'task', chain: 'alpha', name };
+    return {
+      notificationId,
+      sequence: 1,
+      mode: 'task',
+      agent: 'codex',
+      directory: '/mailbox/task',
+      isRetry: false,
+      previousPending: null,
+      freshEvents: [ev],
+      fresh: [],
+      events: [ev],
+      actionableTasks: [name],
+      currentAssignments: [{ chain: 'alpha', version: 'R0v0', baseline: null, state: 'active', file }],
+      ...overrides,
+    };
+  };
+  return {
+    root, mailboxRoot, watchStateDir, mainRoot, workRoot, iso, env: iso.env, codexHome: iso.codexHome,
+    homeDir: iso.homeDir, fakeBinary, wake, config, writeTask, scan, hookOptions, directEvent,
+  };
+}
+
+async function w71wSeedPending(fx, now = Date.now()) {
+  fx.writeTask('task-alpha-boss@codex.md', '# alpha\n');
+  const delivery = await fx.scan({ now });
+  assert.ok(delivery, '夹具应产生首次投递');
+  await delivery.confirm({ requireAck: true });
+  return delivery.event;
+}
+
+function w71wRecordsDirEntries(stateDir) {
+  const dir = wakeW.wakeRecordsDirFor(stateDir);
+  try {
+    return fs.readdirSync(dir).sort();
+  } catch (error) {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  }
+}
+
+function w71wFileStamp(file) {
+  if (!fs.existsSync(file)) return null;
+  const stat = fs.statSync(file);
+  return { mtimeMs: stat.mtimeMs, bytes: fs.readFileSync(file).toString('base64') };
+}
+
+function w71wTreeSnapshot(root, { skipGit = true } = {}) {
+  const out = {};
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      const rel = path.relative(root, full).replace(/\\/g, '/');
+      if (skipGit && (rel === '.git' || rel.startsWith('.git/'))) continue;
+      if (entry.isDirectory()) {
+        out[`${rel}/`] = 'dir';
+        walk(full);
+      } else if (entry.isFile()) {
+        const stat = fs.statSync(full);
+        out[rel] = {
+          sha: w71wHash(fs.readFileSync(full)),
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+        };
+      }
+    }
+  };
+  walk(root);
+  return out;
+}
+
+function w71wKillAndWait(child) {
+  return new Promise((resolve) => {
+    if (!child || child.exitCode !== null || child.signalCode !== null) {
+      resolve();
+      return;
+    }
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      resolve();
+    };
+    child.once('exit', finish);
+    try { child.kill(); } catch { finish(); return; }
+    setTimeout(finish, 3000).unref?.();
+  });
+}
+
+function w71wTokenizeCommand(command) {
+  const tokens = [];
+  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+  let match;
+  while ((match = re.exec(command)) !== null) {
+    tokens.push(match[1] ?? match[2] ?? match[3]);
+  }
+  return tokens;
+}
+
+// ---------------------------------------------------------------------------
+// 1. WAKE_KIND_ORDER / WAKE_KIND_META 四键顺序与驱动字段一致、WAKE_KEYS 含 argvTemplate
+// ---------------------------------------------------------------------------
+test('v0.7.1 1 WAKE_KIND_ORDER 与 WAKE_KIND_META 四键顺序、push 驱动字段一致且 WAKE_KEYS 含 argvTemplate', () => {
+  assert.deepEqual([...w71wDrv.WAKE_KIND_ORDER], ['session-wait', 'codex-queue', 'manual-pending', 'command-argv']);
+  assert.equal(Object.isFrozen(w71wDrv.WAKE_KIND_ORDER), true);
+  assert.deepEqual(Object.keys(cfgW.WAKE_KIND_META), [...w71wDrv.WAKE_KIND_ORDER]);
+  assert.equal(Object.isFrozen(cfgW.WAKE_KIND_META), true);
+  assert.deepEqual(Object.keys(w71wDrv.WAKE_DRIVERS), ['codex-queue', 'command-argv']);
+  assert.equal(Object.isFrozen(w71wDrv.WAKE_DRIVERS), true);
+
+  for (const kind of w71wDrv.WAKE_KIND_ORDER) {
+    const driver = w71wDrv.getWakeDriverForKind(kind);
+    if (!driver) {
+      assert.equal(cfgW.WAKE_KIND_META[kind].backend, null);
+      continue;
+    }
+    assert.equal(driver.id, kind);
+    assert.equal(driver.kind, kind);
+    assert.equal(driver.category, 'push');
+    assert.equal(driver.waitExpected, false);
+    assert.equal(driver.backend, kind);
+    assert.equal(Object.isFrozen(driver), true);
+    assert.equal(typeof driver.precheckTarget, 'function');
+    assert.deepEqual(cfgW.WAKE_KIND_META[kind], {
+      category: driver.category,
+      waitExpected: driver.waitExpected,
+      backend: driver.backend,
+    });
+  }
+  assert.deepEqual(cfgW.WAKE_KIND_META['session-wait'], { category: 'session-wait', waitExpected: true, backend: null });
+  assert.deepEqual(cfgW.WAKE_KIND_META['manual-pending'], { category: 'manual', waitExpected: false, backend: null });
+  assert.equal(w71wDrv.getWakeDriverForKind('bogus'), null);
+  assert.equal(w71wDrv.getWakeDriverForKind('toString'), null);
+
+  assert.throws(
+    () => cfgW.validateTeamworkConfig(w71wFlatRaw({ executors: [{ id: 'neko', role: 'executor', wake: { kind: 'bogus' } }] })),
+    (error) => error instanceof cfgW.TeamworkConfigError
+      && error.message.includes('session-wait | codex-queue | manual-pending | command-argv'),
+  );
+
+  const validated = w71wSingleExecutorCfg({
+    kind: 'command-argv',
+    threadId: 'Tok_1',
+    binaryPath: w71wAbsPath('/opt/tool/tool.exe'),
+    argvTemplate: ['run', '{threadId}', '{message}'],
+  });
+  assert.deepEqual(validated.agents[1].wake.argvTemplate, ['run', '{threadId}', '{message}']);
+  const source = fs.readFileSync(w71wConfigLibPath, 'utf8');
+  const match = /const WAKE_KEYS = Object\.freeze\(\[([\s\S]*?)\]\)/.exec(source);
+  assert.ok(match, '源码应保留 WAKE_KEYS 定义');
+  for (const key of ['kind', 'threadId', 'binaryPath', 'extraArgs', 'timeoutMs', 'minIntervalMs', 'argvTemplate']) {
+    assert.ok(match[1].includes(`'${key}'`), `WAKE_KEYS 应含 ${key}`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 2. codex-queue 兼容
+// ---------------------------------------------------------------------------
+test('v0.7.1 2 codex-queue 兼容：argvTemplate 拒绝、extraArgs:[\'foo\'] 仍合法、非 push 传 argvTemplate 报仅允许 kind', () => {
+  w71wExpectConfigError(w71wFlatRaw({
+    executors: [{ id: 'neko', role: 'executor', wake: { kind: 'codex-queue', threadId: w71wUuidA, argvTemplate: ['run', '{threadId}', '{message}'] } }],
+  }), /argvTemplate/);
+  const driver = w71wDrv.getWakeDriverForKind('codex-queue');
+  let caught = null;
+  try {
+    driver.validateConfig({ kind: 'codex-queue', threadId: w71wUuidA, argvTemplate: ['x', '{threadId}', '{message}'] }, 'executor', 'agents[1].wake');
+  } catch (error) {
+    caught = error;
+  }
+  assert.ok(caught);
+  assert.equal(caught.code, 'TEAMWORK_CONFIG_INVALID');
+
+  const cfg = w71wSingleExecutorCfg({ kind: 'codex-queue', threadId: w71wUuidA, extraArgs: ['foo'] });
+  assert.deepEqual(cfg.agents[1].wake.extraArgs, ['foo']);
+  const cfgUpper = w71wSingleExecutorCfg({ kind: 'codex-queue', threadId: w71wUuidA.toUpperCase(), extraArgs: ['foo', '--resume'] });
+  assert.equal(cfgUpper.agents[1].wake.threadId, w71wUuidA);
+  assert.deepEqual(cfgUpper.agents[1].wake.extraArgs, ['foo', '--resume']);
+
+  for (const kind of ['session-wait', 'manual-pending']) {
+    w71wExpectConfigError(w71wFlatRaw({
+      executors: [{ id: 'neko', role: 'executor', wake: { kind, argvTemplate: ['x', '{threadId}', '{message}'] } }],
+    }), /仅允许 kind/);
+    w71wExpectConfigError(w71wFlatRaw({
+      executors: [{ id: 'neko', role: 'executor', wake: { kind, argvTemplate: null } }],
+    }), /仅允许 kind/);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 3. command-argv validateConfig / validateTeamworkConfig 正反矩阵
+// ---------------------------------------------------------------------------
+test('v0.7.1 3 command-argv 配置正反矩阵：角色/threadId/binaryPath/argvTemplate/extraArgs/规范化键序', () => {
+  const bin = w71wAbsPath('/opt/tools/my tool/run.exe');
+  const base = { kind: 'command-argv', threadId: 'MySession_A', binaryPath: bin, argvTemplate: ['deliver', '{threadId}', '{message}'] };
+
+  // role 非 executor
+  w71wExpectConfigError({
+    agents: [{ id: 'boss', role: 'coordinator', wake: { ...base } }],
+  }, /command-argv 仅允许 role=executor/);
+  let roleErr = null;
+  try {
+    w71wSingleExecutorCfg(base);
+  } catch (error) { roleErr = error; }
+  assert.equal(roleErr, null);
+
+  // threadId：保留大小写 + 边界 1/128 合法，129/前导 -/分隔符/空白/换行拒绝
+  const one = w71wSingleExecutorCfg({ ...base, threadId: 'A' });
+  assert.equal(one.agents[1].wake.threadId, 'A');
+  assert.equal(one.agents[1].wake.threadId, 'A', '1 字符合法');
+  const sameCase = w71wSingleExecutorCfg({ ...base, threadId: 'MySession_A' });
+  assert.equal(sameCase.agents[1].wake.threadId, 'MySession_A', 'threadId 保留原大小写');
+  const maxLen = 'A'.repeat(128);
+  assert.equal(w71wSingleExecutorCfg({ ...base, threadId: maxLen }).agents[1].wake.threadId, maxLen);
+  for (const badThread of [
+    '', 'A'.repeat(129), '-lead', 'has space', 'has/slash', 'has\\slash', 'line\nbreak', 'tab\tchar', '中文', 'a'.repeat(126) + '  ',
+  ]) {
+    w71wExpectConfigError(w71wFlatRaw({
+      executors: [{ id: 'neko', role: 'executor', wake: { ...base, threadId: badThread } }],
+    }), /threadId/);
+  }
+
+  // binaryPath：缺失/空串/相对路径/.CMD 拒绝；含空格绝对路径通过
+  w71wExpectConfigError(w71wFlatRaw({ executors: [{ id: 'neko', role: 'executor', wake: { ...base, binaryPath: undefined } }] }), /binaryPath/);
+  for (const badBinary of ['', 'relative/tool.exe', './tool', 'tools\\tool.exe', 'C:/tools/tool.CMD', '/opt/tool/tool.bat', '/opt/tool/tool.Ps1', 'C:/tools/bad\u0001name.exe', 123]) {
+    w71wExpectConfigError(w71wFlatRaw({
+      executors: [{ id: 'neko', role: 'executor', wake: { ...base, binaryPath: badBinary } }],
+    }), /binaryPath/);
+  }
+  assert.equal(w71wSingleExecutorCfg({ ...base, binaryPath: bin }).agents[1].wake.binaryPath, bin, '含空格绝对路径合法保留');
+
+  // argvTemplate 矩阵
+  const withTpl = (argvTemplate) => w71wFlatRaw({
+    executors: [{ id: 'neko', role: 'executor', wake: { ...base, argvTemplate } }],
+  });
+  const staticItems = (count) => Array.from({ length: count }, (_, i) => `arg${i}`);
+  assert.equal(w71wSingleExecutorCfg({ ...base, argvTemplate: ['{threadId}', '{message}'] }).agents[1].wake.argvTemplate.length, 2);
+  assert.equal(w71wSingleExecutorCfg({ ...base, argvTemplate: [...staticItems(22), '{threadId}', '{message}'] }).agents[1].wake.argvTemplate.length, 24);
+  for (const badTpl of [
+    ['{threadId}'],
+    ['{message}'],
+    [...staticItems(23), '{threadId}', '{message}'],
+    ['x', '{threadId}'],
+    ['x', '{message}'],
+    ['{threadId}', '{message}', '{message}'],
+    ['{threadId}', '{threadId}', '{message}'],
+    ['x{message}', '{threadId}'],
+    ['{foo}', '{threadId}', '{message}'],
+    ['--', '{threadId}', '{message}'],
+    ['', '{threadId}', '{message}'],
+    ['   ', '{threadId}', '{message}'],
+    ['line\nbreak', '{threadId}', '{message}'],
+    ['a'.repeat(1025), '{threadId}', '{message}'],
+    '{threadId}',
+    null,
+    undefined,
+    [123, '{threadId}', '{message}'],
+  ]) {
+    w71wExpectConfigError(withTpl(badTpl), /argvTemplate/);
+  }
+
+  // extraArgs 规则（command-argv 专用：requireDashPrefix + 模板静态 flag 黑名单 + 禁花括号）
+  const extraBase = { ...base, argvTemplate: ['run', '--thread', '--message', '-t', '{threadId}', '{message}'] };
+  for (const badExtra of [['foo'], ['--'], ['a\nb'], ['{threadId}'], ['--message'], ['--message=x'], ['--thread'], ['-t']]) {
+    w71wExpectConfigError(w71wFlatRaw({
+      executors: [{ id: 'neko', role: 'executor', wake: { ...extraBase, extraArgs: badExtra } }],
+    }), /extraArgs/);
+  }
+  const withExtra = w71wSingleExecutorCfg({ ...extraBase, extraArgs: ['--resume', '--flag=1'] });
+  assert.deepEqual(withExtra.agents[1].wake.extraArgs, ['--resume', '--flag=1']);
+  assert.deepEqual(
+    Object.keys(withExtra.agents[1].wake),
+    ['kind', 'threadId', 'binaryPath', 'argvTemplate', 'extraArgs', 'timeoutMs', 'minIntervalMs'],
+  );
+  const noExtra = w71wSingleExecutorCfg({ ...base, extraArgs: [] });
+  assert.equal('extraArgs' in noExtra.agents[1].wake, false, '空 extraArgs 省略写键');
+  assert.deepEqual(
+    Object.keys(noExtra.agents[1].wake),
+    ['kind', 'threadId', 'binaryPath', 'argvTemplate', 'timeoutMs', 'minIntervalMs'],
+  );
+  assert.equal(noExtra.agents[1].wake.timeoutMs, 15000);
+  assert.equal(noExtra.agents[1].wake.minIntervalMs, 10000);
+
+  // 数组深拷贝与数值范围
+  const sharedTpl = ['deliver', '{threadId}', '{message}'];
+  const sharedArgs = ['--resume'];
+  const copied = w71wSingleExecutorCfg({ ...base, argvTemplate: sharedTpl, extraArgs: sharedArgs });
+  sharedTpl.push('mutated');
+  sharedArgs.push('--mutated');
+  assert.deepEqual(copied.agents[1].wake.argvTemplate, ['deliver', '{threadId}', '{message}']);
+  assert.deepEqual(copied.agents[1].wake.extraArgs, ['--resume']);
+  for (const timeoutMs of [999, 30001, 1.5, '15000']) {
+    w71wExpectConfigError(w71wFlatRaw({ executors: [{ id: 'neko', role: 'executor', wake: { ...base, timeoutMs } }] }), /timeoutMs/);
+  }
+  for (const minIntervalMs of [-1, 60001, 1.5, '1000']) {
+    w71wExpectConfigError(w71wFlatRaw({ executors: [{ id: 'neko', role: 'executor', wake: { ...base, minIntervalMs } }] }), /minIntervalMs/);
+  }
+  // 未知字段
+  w71wExpectConfigError(w71wFlatRaw({ executors: [{ id: 'neko', role: 'executor', wake: { ...base, foo: 1 } }] }), /未知字段/);
+});
+
+// ---------------------------------------------------------------------------
+// 4. forbiddenExtraArgRe 与 buildArgv
+// ---------------------------------------------------------------------------
+test('v0.7.1 4 command-argv forbiddenExtraArgRe 去=前缀/转义/无静态flag与 buildArgv 单元素保真', () => {
+  const driver = w71wDrv.getWakeDriverForKind('command-argv');
+  const bin = w71wAbsPath('/opt/tool/tool.exe');
+  const wake = {
+    kind: 'command-argv',
+    threadId: 'MixedCase_A',
+    binaryPath: bin,
+    argvTemplate: ['run', '--thread', '{threadId}', '--message', '{message}', '--session=abc', '--a.b+', '-m', 'two words'],
+  };
+  const forbiddenRe = driver.forbiddenExtraArgRe(wake);
+  for (const hit of ['--session', '--session=other', '--session=x=y', '--message', '--message=x', '--thread', '--thread=1', '-m', '-m=x', '--a.b+', '--a.b+=1', '--aXb+']) {
+    // '--aXb+' 不应命中（见下），此处仅收集真正应命中的
+    if (hit === '--aXb+') continue;
+    assert.equal(forbiddenRe.test(hit), true, `应命中黑名单：${hit}`);
+  }
+  assert.equal(forbiddenRe.test('--aXb'), false, '正则特殊字符需转义，不得把 --a.b+ 当通配');
+  assert.equal(forbiddenRe.test('--aXb+'), false);
+  assert.equal(forbiddenRe.test('--SESSION'), false, '黑名单区分大小写');
+  assert.equal(forbiddenRe.test('--sessions'), false, '不粘连匹配前缀');
+  assert.equal(forbiddenRe.test('--other'), false);
+
+  // validateConfig 使用同一黑名单
+  const withExtra = (extraArgs, argvTemplate = wake.argvTemplate) => w71wFlatRaw({
+    executors: [{ id: 'neko', role: 'executor', wake: { kind: 'command-argv', threadId: 'Tok', binaryPath: bin, argvTemplate, extraArgs } }],
+  });
+  for (const extraArgs of [['--session'], ['--session=other'], ['--thread'], ['--thread=z'], ['--message'], ['-m'], ['--a.b+'], ['--a.b+=x']]) {
+    w71wExpectConfigError(withExtra(extraArgs), /extraArgs/);
+  }
+  assert.equal(w71wSingleExecutorCfg({
+    kind: 'command-argv', threadId: 'Tok', binaryPath: bin, argvTemplate: wake.argvTemplate, extraArgs: ['--fresh-flag'],
+  }).agents[1].wake.extraArgs[0], '--fresh-flag', '模板外新 flag 允许');
+
+  // 无 - 静态 flag 的模板：仍禁裸位置参数、--、花括号；黑名单 regex 不命中普通 flag
+  const plainWake = { kind: 'command-argv', threadId: 'Tok', binaryPath: bin, argvTemplate: ['deliver', '{threadId}', '{message}'] };
+  const plainRe = driver.forbiddenExtraArgRe(plainWake);
+  assert.equal(plainRe.test('--anything'), false);
+  assert.equal(plainRe.test('--message'), false, '无静态 flag 时不额外黑名单');
+  for (const badExtraArgs of [['bare'], ['--'], ['x{y}'], ['{threadId}'], ['--ok', 'bare']]) {
+    w71wExpectConfigError(w71wFlatRaw({
+      executors: [{ id: 'neko', role: 'executor', wake: { ...plainWake, extraArgs: badExtraArgs } }],
+    }), /extraArgs/);
+  }
+  assert.deepEqual(w71wSingleExecutorCfg({ ...plainWake, extraArgs: ['--ok'] }).agents[1].wake.extraArgs, ['--ok']);
+
+  // buildArgv：指针含空格/双引号/换行仍为单一元素；模板原样替换；大小写保留；extraArgs 末尾拼接
+  const pointer = 'line1 "quoted"  spaced\nline2';
+  const argv = driver.buildArgv({ ...wake, extraArgs: ['--resume', '--note', 'a b'] }, pointer);
+  assert.equal(argv.length, wake.argvTemplate.length + 3);
+  assert.deepEqual(argv.slice(0, 5), ['run', '--thread', 'MixedCase_A', '--message', pointer]);
+  assert.equal(argv[4], pointer, '指针文本单一 argv 元素');
+  assert.equal(argv[5], '--session=abc');
+  assert.equal(argv[6], '--a.b+');
+  assert.equal(argv[7], '-m');
+  assert.equal(argv[8], 'two words', '含空格静态参数单一元素');
+  assert.deepEqual(argv.slice(9), ['--resume', '--note', 'a b']);
+  assert.deepEqual(driver.buildArgv(plainWake, pointer), ['deliver', 'Tok', pointer]);
+  assert.deepEqual(driver.buildArgv({ ...plainWake, extraArgs: undefined }, pointer), ['deliver', 'Tok', pointer]);
+});
+
+// ---------------------------------------------------------------------------
+// 5. 唯一性矩阵
+// ---------------------------------------------------------------------------
+test('v0.7.1 5 唯一性矩阵：codex 全仓重复、command-argv 同 binary 查重与跨 codex 防串', () => {
+  const binA = w71wAbsPath('/opt/tool/a/tool.exe');
+  const binB = w71wAbsPath('/opt/tool/b/tool.exe');
+
+  const codexDup = w71wExpectConfigError(w71wFlatRaw({
+    executors: [
+      { id: 'neko', role: 'executor', wake: { kind: 'codex-queue', threadId: w71wUuidA, binaryPath: binA } },
+      { id: 'puma', role: 'executor', wake: { kind: 'codex-queue', threadId: w71wUuidA.toUpperCase(), binaryPath: binB } },
+    ],
+  }), /全仓重复/);
+  assert.ok(codexDup.message.includes('wake.threadId 全仓重复：'), 'codex 原消息前缀保持不变');
+
+  // command-argv 同 binary 同 id 拒绝（win32 下大小写归一也判重）
+  const dupSameBin = w71wExpectConfigError(w71wFlatRaw({
+    executors: [
+      { id: 'neko', role: 'executor', wake: w71wCmdWake(binA, { threadId: 'SameTok' }) },
+      { id: 'puma', role: 'executor', wake: w71wCmdWake(binA, { threadId: 'SameTok' }) },
+    ],
+  }), /端点绑定重复/);
+  assert.ok(dupSameBin.message.includes('SameTok'));
+
+  // 不同 binary 同 threadId 允许
+  const okDiffBin = w71wFlatRaw({
+    executors: [
+      { id: 'neko', role: 'executor', wake: w71wCmdWake(binA, { threadId: 'SameTok' }) },
+      { id: 'puma', role: 'executor', wake: w71wCmdWake(binB, { threadId: 'SameTok' }) },
+    ],
+  });
+  assert.doesNotThrow(() => cfgW.validateTeamworkConfig(okDiffBin));
+
+  // 同 binary 不同大小写 threadId 视为不同 token（非 codex 二进制）
+  assert.doesNotThrow(() => cfgW.validateTeamworkConfig(w71wFlatRaw({
+    executors: [
+      { id: 'neko', role: 'executor', wake: w71wCmdWake(binA, { threadId: 'CaseTok' }) },
+      { id: 'puma', role: 'executor', wake: w71wCmdWake(binA, { threadId: 'casetok' }) },
+    ],
+  })));
+
+  // command-argv 指向 codex 二进制：与 codex-queue UUID 冲突（忽略大小写）
+  const codexBin = w71wAbsPath('/opt/tools/codex.exe');
+  const crossConflict = w71wExpectConfigError(w71wFlatRaw({
+    executors: [
+      { id: 'neko', role: 'executor', wake: { kind: 'codex-queue', threadId: w71wUuidA, binaryPath: binA } },
+      { id: 'puma', role: 'executor', wake: w71wCmdWake(codexBin, { threadId: w71wUuidA.toUpperCase() }) },
+    ],
+  }), /全仓重复/);
+  assert.ok(crossConflict.message.toLowerCase().includes(w71wUuidA));
+  assert.ok(crossConflict.message.includes('command-argv 指向 codex 二进制'));
+
+  // 两个指向 codex 二进制的 command-argv 同 UUID 不同大小写也判重
+  w71wExpectConfigError(w71wFlatRaw({
+    executors: [
+      { id: 'neko', role: 'executor', wake: w71wCmdWake(codexBin, { threadId: w71wUuidA }) },
+      { id: 'puma', role: 'executor', wake: w71wCmdWake(w71wAbsPath('/other/codex'), { threadId: w71wUuidA.toUpperCase() }) },
+    ],
+  }), /全仓重复/);
+
+  // 指向 codex 二进制但与 codex-queue 不冲突时允许
+  assert.doesNotThrow(() => cfgW.validateTeamworkConfig(w71wFlatRaw({
+    executors: [
+      { id: 'neko', role: 'executor', wake: { kind: 'codex-queue', threadId: w71wUuidA, binaryPath: binA } },
+      { id: 'puma', role: 'executor', wake: w71wCmdWake(codexBin, { threadId: w71wUuidB }) },
+    ],
+  })));
+});
+
+// ---------------------------------------------------------------------------
+// 6. endpointUniquenessKey / resolveEndpoint
+// ---------------------------------------------------------------------------
+test('v0.7.1 6 endpointUniquenessKey 平台大小写规则与 resolveEndpoint 纯显式取值', () => {
+  const driver = w71wDrv.getWakeDriverForKind('command-argv');
+  const upperPath = { binaryPath: 'C:\\Tools\\X.exe', threadId: 'Tok' };
+  const lowerPath = { binaryPath: 'c:/tools/x.exe', threadId: 'Tok' };
+  const keyWinUpper = driver.endpointUniquenessKey(upperPath, { platform: 'win32' });
+  const keyWinLower = driver.endpointUniquenessKey(lowerPath, { platform: 'win32' });
+  assert.equal(keyWinUpper, keyWinLower, 'win32 下路径大小写与分隔符归一后键相同');
+  assert.ok(keyWinUpper.startsWith('cmd:'));
+  assert.ok(keyWinUpper.includes('\nTok'));
+  assert.equal(keyWinUpper, 'cmd:c:/tools/x.exe\nTok');
+  const keyLinuxUpper = driver.endpointUniquenessKey(upperPath, { platform: 'linux' });
+  const keyLinuxLower = driver.endpointUniquenessKey(lowerPath, { platform: 'linux' });
+  assert.notEqual(keyLinuxUpper, keyLinuxLower, 'linux 下保留大小写区分');
+  assert.notEqual(
+    driver.endpointUniquenessKey({ binaryPath: '/opt/Tool', threadId: 'Tok' }, { platform: 'linux' }),
+    driver.endpointUniquenessKey({ binaryPath: '/opt/tool', threadId: 'Tok' }, { platform: 'linux' }),
+  );
+  assert.notEqual(
+    driver.endpointUniquenessKey({ binaryPath: '/opt/tool', threadId: 'Tok' }, { platform: 'linux' }),
+    driver.endpointUniquenessKey({ binaryPath: '/opt/tool', threadId: 'tok' }, { platform: 'linux' }),
+  );
+  const codexDriver = w71wDrv.getWakeDriverForKind('codex-queue');
+  assert.equal(codexDriver.endpointUniquenessKey({ threadId: w71wUuidA }), `codex:${w71wUuidA}`);
+  assert.equal(codexDriver.endpointUniquenessKey(null), 'codex:undefined');
+
+  const envBackup = { CODEX_HOME: process.env.CODEX_HOME, TEAMWORK_AGENT: process.env.TEAMWORK_AGENT };
+  try {
+    process.env.CODEX_HOME = path.join(os.tmpdir(), 'w71w-never-read-codex-home');
+    process.env.TEAMWORK_AGENT = 'puma';
+    for (const d of [driver, codexDriver]) {
+      assert.deepEqual(d.resolveEndpoint({ threadId: 'ExplicitTok' }), { endpoint: 'ExplicitTok', source: 'config' });
+      assert.deepEqual(d.resolveEndpoint({}), { endpoint: null, source: 'none' });
+      assert.deepEqual(d.resolveEndpoint(null), { endpoint: null, source: 'none' });
+      assert.deepEqual(d.resolveEndpoint({ threadId: '' }), { endpoint: '', source: 'none' });
+    }
+    assert.equal(fs.existsSync(path.join(process.env.CODEX_HOME, 'sessions')), false);
+  } finally {
+    if (envBackup.CODEX_HOME === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = envBackup.CODEX_HOME;
+    if (envBackup.TEAMWORK_AGENT === undefined) delete process.env.TEAMWORK_AGENT;
+    else process.env.TEAMWORK_AGENT = envBackup.TEAMWORK_AGENT;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 7. precheckDriverTarget 契约与不变式
+// ---------------------------------------------------------------------------
+test('v0.7.1 7 precheckDriverTarget 契约：不变式、command-argv 形态失败、正交布尔、tried 形状与未知驱动防御', (t) => {
+  const root = w71wTemp(t, 'w71w-pre-');
+  const iso = w71wIsoEnv(root);
+  const fakeBinary = w71wFakeBinary(path.join(root, 'bin'), 'fake-tool');
+  const missingBin = path.join(root, 'bin', w71wExe('missing-tool'));
+  w71wRegisterThreads(iso.codexHome, [w71wUuidA]);
+  const baseOpts = {
+    env: iso.env,
+    homeDir: iso.homeDir,
+    platform: process.platform,
+    arch: process.arch,
+  };
+  const cases = [
+    { label: 'codex ok', kind: 'codex-queue', wake: { kind: 'codex-queue', threadId: w71wUuidA.toUpperCase(), binaryPath: fakeBinary }, binaryOk: true, threadOk: true, errorCode: null, targetCheck: 'filesystem-exact' },
+    { label: 'codex binary missing', kind: 'codex-queue', wake: { kind: 'codex-queue', threadId: w71wUuidA, binaryPath: missingBin }, binaryOk: false, threadOk: true, errorCode: 'WAKE_BINARY_NOT_FOUND', targetCheck: 'filesystem-exact' },
+    { label: 'codex thread missing', kind: 'codex-queue', wake: { kind: 'codex-queue', threadId: w71wUuidC, binaryPath: fakeBinary }, binaryOk: true, threadOk: false, errorCode: 'WAKE_THREAD_NOT_FOUND', targetCheck: 'filesystem-exact' },
+    { label: 'cmd ok', kind: 'command-argv', wake: w71wCmdWake(fakeBinary), binaryOk: true, threadOk: true, errorCode: null, targetCheck: 'format-only' },
+    { label: 'cmd missing template', kind: 'command-argv', wake: { kind: 'command-argv', threadId: 'GoodToken', binaryPath: fakeBinary }, binaryOk: true, threadOk: false, errorCode: 'WAKE_NOT_CONFIGURED', targetCheck: 'format-only' },
+    { label: 'cmd bad template dup message', kind: 'command-argv', wake: w71wCmdWake(fakeBinary, { argvTemplate: ['x', '{threadId}', '{message}', '{message}'] }), binaryOk: true, threadOk: false, errorCode: 'WAKE_NOT_CONFIGURED', targetCheck: 'format-only' },
+    { label: 'cmd bad extraArgs non-dash', kind: 'command-argv', wake: w71wCmdWake(fakeBinary, { extraArgs: ['bare'] }), binaryOk: true, threadOk: false, errorCode: 'WAKE_NOT_CONFIGURED', targetCheck: 'format-only' },
+    { label: 'cmd bad extraArgs forbidden static flag', kind: 'command-argv', wake: { kind: 'command-argv', threadId: 'GoodToken', binaryPath: fakeBinary, argvTemplate: ['run', '--session', '{threadId}', '{message}'], extraArgs: ['--session'] }, binaryOk: true, threadOk: false, errorCode: 'WAKE_NOT_CONFIGURED', targetCheck: 'format-only' },
+    { label: 'cmd binary missing format ok', kind: 'command-argv', wake: { kind: 'command-argv', threadId: 'GoodToken', binaryPath: missingBin, argvTemplate: [...w71wTemplate] }, binaryOk: false, threadOk: true, errorCode: 'WAKE_BINARY_NOT_FOUND', targetCheck: 'format-only' },
+    { label: 'cmd invalid threadId', kind: 'command-argv', wake: { kind: 'command-argv', threadId: '-bad id', binaryPath: fakeBinary, argvTemplate: [...w71wTemplate] }, binaryOk: true, threadOk: false, errorCode: 'WAKE_THREAD_NOT_FOUND', targetCheck: 'format-only' },
+    { label: 'cmd binary missing + invalid threadId priority', kind: 'command-argv', wake: { kind: 'command-argv', threadId: '-bad', binaryPath: missingBin, argvTemplate: [...w71wTemplate] }, binaryOk: false, threadOk: false, errorCode: 'WAKE_BINARY_NOT_FOUND', targetCheck: 'format-only' },
+  ];
+
+  for (const item of cases) {
+    const result = wakeW.precheckDriverTarget({ kind: item.kind, wake: item.wake, ...baseOpts });
+    assert.equal(result.binaryOk, item.binaryOk, `${item.label}: binaryOk`);
+    assert.equal(result.threadOk, item.threadOk, `${item.label}: threadOk`);
+    assert.equal(result.errorCode, item.errorCode, `${item.label}: errorCode`);
+    assert.equal(result.driverId, item.kind, `${item.label}: driverId`);
+    assert.equal(result.targetCheck, item.targetCheck, `${item.label}: targetCheck`);
+    assert.equal(result.binaryOk && result.threadOk, result.errorCode === null, `${item.label}: 不变式 binaryOk&&threadOk ⟺ errorCode===null`);
+    if (result.errorCode !== null) assert.ok(!(result.binaryOk && result.threadOk), `${item.label}: 非 null errorCode 必伴随 false`);
+    if (result.binaryOk) assert.equal(result.binaryPath, item.wake.binaryPath);
+    else assert.equal(result.binaryPath, null);
+    assert.equal(Array.isArray(result.resolved?.tried), true);
+    for (const tried of result.resolved.tried) {
+      assert.equal(tried !== null && typeof tried === 'object' && !Array.isArray(tried), true);
+      assert.equal(typeof tried.source, 'string');
+      assert.equal(typeof tried.detail, 'string');
+    }
+    assert.equal(typeof result.thread, 'object');
+    assert.equal(Object.prototype.hasOwnProperty.call(result, 'thread'), true);
+  }
+
+  // 形态非法时 thread 字段约定
+  const shapeBad = wakeW.precheckDriverTarget({ kind: 'command-argv', wake: { kind: 'command-argv', threadId: 'GoodToken', binaryPath: fakeBinary }, ...baseOpts });
+  assert.equal(shapeBad.thread.found, false);
+  assert.equal(shapeBad.thread.via, null);
+  assert.equal(shapeBad.thread.targetCheck, 'format-only');
+  assert.equal(shapeBad.thread.reason, 'config-shape-invalid');
+  assert.deepEqual(shapeBad.thread.checked, []);
+  const threadBad = wakeW.precheckDriverTarget({ kind: 'command-argv', wake: { kind: 'command-argv', threadId: '-bad', binaryPath: fakeBinary, argvTemplate: [...w71wTemplate] }, ...baseOpts });
+  assert.equal(threadBad.thread.reason, 'threadId-invalid');
+  const formatOk = wakeW.precheckDriverTarget({ kind: 'command-argv', wake: w71wCmdWake(fakeBinary), ...baseOpts });
+  assert.deepEqual(formatOk.thread, { found: true, via: 'format-only', targetCheck: 'format-only', checked: [] });
+
+  // driver.precheckTarget 与 precheckDriverTarget 结果逐键一致（runtime 注入）
+  const runtime = {
+    resolveCodexBinary: wakeW.resolveCodexBinary,
+    precheckCodexThread: wakeW.precheckCodexThread,
+    resolveExplicitBinary: wakeW.resolveExplicitBinary,
+  };
+  for (const item of [cases[0], cases[3], cases[8]]) {
+    const direct = w71wDrv.getWakeDriverForKind(item.kind).precheckTarget(item.wake, baseOpts, runtime);
+    const viaWrapper = wakeW.precheckDriverTarget({ kind: item.kind, wake: item.wake, ...baseOpts });
+    assert.deepEqual(direct, viaWrapper, `${item.label}: driver.precheckTarget 与包装一致`);
+  }
+
+  // 未知驱动防御返回
+  const unknown = wakeW.precheckDriverTarget({ kind: 'bogus-driver', wake: {}, ...baseOpts });
+  assert.deepEqual(unknown, {
+    binaryOk: false,
+    threadOk: false,
+    binaryPath: null,
+    resolved: { ok: false, path: null, tried: [] },
+    thread: { found: false, via: null, checked: [] },
+    errorCode: 'WAKE_NOT_CONFIGURED',
+    driverId: null,
+    targetCheck: null,
+  });
+  // 空入参也不抛
+  const empty = wakeW.precheckDriverTarget();
+  assert.equal(empty.errorCode, 'WAKE_NOT_CONFIGURED');
+});
+
+// ---------------------------------------------------------------------------
+// 8. runWakeHook / executeManualWake 注入 runner 的 command-argv 全链路
+// ---------------------------------------------------------------------------
+test('v0.7.1 8 runWakeHook/executeManualWake command-argv：runner argv、extraArgs 覆盖、坏模板预检失败无 inflight、codex 5 项与手动不碰 suppression', async (t) => {
+  // A. 自动 runWakeHook：显式 binary/argv 模板替换顺序与指针单元素
+  const fx = w71wFixture(t, { prefix: 'w71w-f8a-' });
+  const event = await w71wSeedPending(fx, Date.now());
+  const calls = [];
+  const runner = async (binary, argv, options) => {
+    calls.push({ binary, argv, options });
+    return { rc: 0, timedOut: false, durationMs: 6 };
+  };
+  const result = await wakeW.runWakeHook(fx.hookOptions('codex', { event, runner }));
+  assert.equal(result.action, 'spawn');
+  assert.equal(result.result, 'pushed');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].binary, fx.fakeBinary, 'runner 收到显式 binaryPath');
+  assert.equal(calls[0].argv.length, 3);
+  assert.deepEqual(calls[0].argv.slice(0, 2), ['deliver', 'Session_A']);
+  const pointer = calls[0].argv[2];
+  assert.equal(pointer.includes(`id=${event.notificationId}`), true, '指针含完整 id=');
+  assert.equal(pointer.includes('seq=1'), true, '指针含 seq=');
+  assert.equal(pointer.includes('\n'), true, '指针为多行文本但仍是单一 argv 元素');
+  assert.equal(calls[0].options.timeoutMs, 15000);
+  const record = w71wReadJson(wakeW.wakeRecordPathFor(fx.watchStateDir, event.notificationId));
+  assert.equal(record.status, 'ok');
+  assert.equal(record.binaryResolved, wakeW.maskHome(fx.fakeBinary, os.homedir()), 'binaryResolved 按真实 homedir 脱敏');
+  assert.equal(record.errorCode, null);
+
+  // A2. extraArgs：wake 自带生效 / options.extraArgs 覆盖优先
+  const fxWakeExtra = w71wFixture(t, { prefix: 'w71w-f8a2-', wake: w71wCmdWake(w71wFakeBinary(path.join(w71wTemp(t, 'w71w-f8a2-bin-'), 'bin'), 't'), { extraArgs: ['--from-wake'] }) });
+  const evWe = await w71wSeedPending(fxWakeExtra, Date.now());
+  const callsWe = [];
+  const resWe = await wakeW.runWakeHook(fxWakeExtra.hookOptions('codex', {
+    event: evWe,
+    runner: async (binary, argv) => { callsWe.push(argv); return { rc: 0, timedOut: false, durationMs: 2 }; },
+  }));
+  assert.equal(resWe.result, 'pushed');
+  assert.deepEqual(callsWe[0].slice(-1), ['--from-wake']);
+
+  const fxOver = w71wFixture(t, { prefix: 'w71w-f8o-', wake: w71wCmdWake(w71wFakeBinary(path.join(w71wTemp(t, 'w71w-f8o-bin-'), 'bin'), 't'), { extraArgs: ['--from-wake'] }) });
+  const evOver = await w71wSeedPending(fxOver, Date.now());
+  const callsOver = [];
+  const resOver = await wakeW.runWakeHook(fxOver.hookOptions('codex', {
+    event: evOver,
+    extraArgs: ['--from-option'],
+    runner: async (binary, argv) => { callsOver.push(argv); return { rc: 0, timedOut: false, durationMs: 2 }; },
+  }));
+  assert.equal(resOver.result, 'pushed');
+  assert.deepEqual(callsOver[0].slice(-1), ['--from-option'], 'options.extraArgs 覆盖优先');
+  assert.equal(callsOver[0].includes('--from-wake'), false);
+
+  // B. 绕过 validateTeamworkConfig 直接 API 传缺 argvTemplate → 预检失败、不 spawn、failed 记录、无 inflight 残留
+  const fxBad = w71wFixture(t, {
+    prefix: 'w71w-f8b-',
+    wake: { kind: 'command-argv', threadId: 'GoodToken', binaryPath: w71wFakeBinary(path.join(w71wTemp(t, 'w71w-f8b-bin-'), 'bin'), 't') },
+  });
+  const badEvent = fxBad.directEvent(w71wNf('b1'));
+  let badCalls = 0;
+  const badResult = await wakeW.runWakeHook(fxBad.hookOptions('codex', {
+    event: badEvent,
+    runner: async () => { badCalls += 1; return { rc: 0, timedOut: false, durationMs: 1 }; },
+  }));
+  assert.equal(badCalls, 0, '预检失败不得 spawn');
+  assert.equal(badResult.action, 'precheck_failed');
+  assert.equal(badResult.result, 'failed');
+  assert.equal(badResult.errorCode, 'WAKE_NOT_CONFIGURED');
+  const badRecords = w71wRecordsDirEntries(fxBad.watchStateDir);
+  assert.deepEqual(badRecords, [`${badEvent.notificationId}.json`], '只写 failed 记录，无 inflight 残留');
+  const badRecord = w71wReadJson(wakeW.wakeRecordPathFor(fxBad.watchStateDir, badEvent.notificationId));
+  assert.equal(badRecord.status, 'failed');
+  assert.equal(badRecord.errorCode, 'WAKE_NOT_CONFIGURED');
+  assert.equal(badRecord.spawnAt, null);
+
+  // C. codex-queue argv 长度 5、前 4 项不变
+  const fxCodex = w71wFixture(t, { prefix: 'w71w-f8c-', wake: w71wCodexWake() });
+  const evCodex = await w71wSeedPending(fxCodex, Date.now());
+  const codexCalls = [];
+  const resCodex = await wakeW.runWakeHook(fxCodex.hookOptions('codex', {
+    event: evCodex,
+    runner: async (binary, argv) => { codexCalls.push({ binary, argv }); return { rc: 0, timedOut: false, durationMs: 2 }; },
+  }));
+  assert.equal(resCodex.result, 'pushed');
+  assert.equal(codexCalls[0].argv.length, 5, 'codex-queue 未配 extraArgs 时 argv 恰 5 项');
+  assert.deepEqual(codexCalls[0].argv.slice(0, 4), ['queue', '--thread', w71wUuidA, '--message']);
+  assert.equal(codexCalls[0].binary, fxCodex.fakeBinary);
+
+  // D. 手动 executeManualWake：command-argv pushed 且 suppression 字节不变
+  const fxManual = w71wFixture(t, { prefix: 'w71w-f8d-' });
+  const manualEvent = await w71wSeedPending(fxManual, Date.now());
+  const suppressionFile = wakeW.wakeSuppressionPathFor(fxManual.watchStateDir, 'task', 'codex');
+  w71wWriteText(suppressionFile, `${JSON.stringify({ entries: [{ at: 1, reason: 'seed' }] })}\n`);
+  const suppressionBefore = w71wFileStamp(suppressionFile);
+  const manualCalls = [];
+  const manualResult = await wakeW.executeManualWake({
+    config: fxManual.config,
+    mainRoot: fxManual.mainRoot,
+    watchStateDir: fxManual.watchStateDir,
+    stateFilePath: path.join(fxManual.watchStateDir, 'task-codex.json'),
+    stopFilePath: path.join(fxManual.watchStateDir, 'task-codex.stop'),
+    watchScriptAbsPosix: wakeW.toPosixPath(w71wWatchScript),
+    workRoot: fxManual.workRoot,
+    agent: 'codex',
+    mode: 'task',
+    env: fxManual.env,
+    homeDir: fxManual.homeDir,
+    platform: process.platform,
+    arch: process.arch,
+    now: Date.now(),
+    runner: async (binary, argv) => { manualCalls.push({ binary, argv }); return { rc: 0, timedOut: false, durationMs: 3 }; },
+  });
+  assert.equal(manualResult.exitCode, 0);
+  assert.equal(manualResult.stdoutObj.status, 'pushed');
+  assert.equal(manualResult.stdoutObj.notificationId, manualEvent.notificationId);
+  assert.equal(manualResult.auditResult, 'pushed');
+  assert.equal(manualCalls.length, 1);
+  assert.deepEqual(manualCalls[0].argv.slice(0, 2), ['deliver', 'Session_A']);
+  assert.ok(manualCalls[0].argv[2].includes(`id=${manualEvent.notificationId}`));
+  assert.ok(manualCalls[0].argv[2].includes('seq=1'));
+  assert.deepEqual(w71wFileStamp(suppressionFile), suppressionBefore, '手动 push 不读写 suppression');
+  assert.equal(w71wReadJson(wakeW.wakeRecordPathFor(fxManual.watchStateDir, manualEvent.notificationId)).status, 'ok');
+
+  // E. 非 push 手动 → WAKE_NOT_CONFIGURED 文案泛化含两驱动名
+  const fxNonPush = w71wFixture(t, { prefix: 'w71w-f8e-', wake: { kind: 'session-wait' } });
+  const nonPushResult = await wakeW.executeManualWake({
+    config: fxNonPush.config,
+    mainRoot: fxNonPush.mainRoot,
+    watchStateDir: fxNonPush.watchStateDir,
+    stateFilePath: path.join(fxNonPush.watchStateDir, 'task-codex.json'),
+    stopFilePath: path.join(fxNonPush.watchStateDir, 'task-codex.stop'),
+    agent: 'codex',
+    mode: 'task',
+    env: fxNonPush.env,
+    homeDir: fxNonPush.homeDir,
+  });
+  assert.equal(nonPushResult.exitCode, 1);
+  assert.deepEqual(nonPushResult.stdoutObj, { status: 'failed', code: 'WAKE_NOT_CONFIGURED' });
+  assert.ok(nonPushResult.stderrMessage.includes('watch_error=WAKE_NOT_CONFIGURED'));
+  assert.ok(nonPushResult.stderrMessage.includes('codex-queue'));
+  assert.ok(nonPushResult.stderrMessage.includes('command-argv'));
+  assert.equal(nonPushResult.auditResult, 'failed');
+});
+
+function w71wDoctorIdentity(report, agent, mode = 'task') {
+  return (report?.watchers?.identities ?? []).find((item) => item?.mode === mode && item?.agent === agent) ?? null;
+}
+
+function w71wSeedWorkerLock(stateDir, agent, mode = 'task', pid = process.pid) {
+  return w71wWriteJson(path.join(stateDir, `${mode}-${agent}.lock`), {
+    pid,
+    startedAt: new Date().toISOString(),
+    mode,
+    agent,
+    token: `w71w-token-${agent}`,
+    hostname: '',
+  });
+}
+
+function w71wPrepareDoctorRepoFx(t, { prefix, wake }) {
+  const fx = w71wFixture(t, { prefix, wake });
+  for (const kind of ['task', 'report']) {
+    fs.mkdirSync(path.join(fx.mainRoot, 'agentTeamWork', kind, 'archive'), { recursive: true });
+  }
+  const docStateDir = path.join(fx.mainRoot, 'state', 'mailbox-watch');
+  fs.mkdirSync(docStateDir, { recursive: true });
+  const rawConfig = { ...fx.config, stateDir: 'state' };
+  const configPath = path.join(fx.mainRoot, 'teamwork.config.json');
+  w71wWriteJson(configPath, rawConfig);
+  const statePath = path.join(docStateDir, 'task-codex.json');
+  const runStatus = () => {
+    const res = w71wRunCli(w71wWatchScript, [
+      'status', '--mode', 'task', '--agent', 'codex', '--state-dir', docStateDir,
+      '--config', configPath, '--work-root', fx.mainRoot,
+    ], { cwd: fx.mainRoot, env: fx.env });
+    return { res, json: res.status === 0 ? JSON.parse(res.stdout) : null };
+  };
+  const runPending = (extraArgs = []) => {
+    const res = w71wRunCli(w71wWatchScript, [
+      'pending', ...extraArgs, '--mode', 'task', '--agent', 'codex', '--state-dir', docStateDir,
+      '--config', configPath, '--work-root', fx.mainRoot,
+    ], { cwd: fx.mainRoot, env: fx.env });
+    assert.equal(res.status, 0, `pending 应成功：${res.stderr || res.stdout}`);
+    return JSON.parse(res.stdout);
+  };
+  const runDoctor = () => {
+    const res = w71wRunCli(w71wDoctorScript, ['--dir', fx.mainRoot, '--json'], {
+      cwd: fx.mainRoot, env: fx.env, timeout: 90_000,
+    });
+    assert.ok(res.stdout && res.stdout.trim().startsWith('{'), `doctor --json 应输出 JSON：${res.stderr}`);
+    return JSON.parse(res.stdout);
+  };
+  const hookOptions = (overrides = {}) => fx.hookOptions('codex', {
+    config: rawConfig,
+    watchStateDir: docStateDir,
+    stateFilePath: statePath,
+    stopFilePath: path.join(docStateDir, 'task-codex.stop'),
+    passthrough: { configAbs: configPath },
+    ...overrides,
+  });
+  const seedPending = async (now = Date.now()) => {
+    fx.writeTask('task-alpha-boss@codex.md', '# alpha\n');
+    const delivery = await fx.scan({ now, stateDir: docStateDir, config: rawConfig });
+    assert.ok(delivery, '夹具应产生首次投递');
+    await delivery.confirm({ requireAck: true });
+    return delivery.event;
+  };
+  return { fx, docStateDir, rawConfig, configPath, statePath, runStatus, runPending, runDoctor, hookOptions, seedPending };
+}
+
+async function w71wCaptureStderr(fn) {
+  const original = console.error;
+  const lines = [];
+  console.error = (...args) => { lines.push(args.map((item) => String(item)).join(' ')); };
+  try {
+    const value = await fn();
+    return { value, lines };
+  } finally {
+    console.error = original;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 9. push 失败不自动降级挂 wait / 不改配置
+// ---------------------------------------------------------------------------
+test('v0.7.1 9 push 失败不自动降级挂 wait/不改配置：预检失败与 runner rc:1/超时两条路径', async (t) => {
+  const ref = w71wPrepareDoctorRepoFx(t, { prefix: 'w71w-f9ref-', wake: w71wCodexWake() });
+  await ref.seedPending();
+  const refPending = ref.runPending();
+  const refBrief = ref.runPending(['--brief', '--json']);
+  const refPendingKeys = Object.keys(refPending).sort();
+  const refBriefKeys = Object.keys(refBrief).sort();
+
+  const missingBinRoot = w71wTemp(t, 'w71w-miss-');
+  const missingBin = path.join(missingBinRoot, 'missing', w71wExe('tool'));
+  const scenarios = [];
+
+  {
+    const f = w71wPrepareDoctorRepoFx(t, { prefix: 'w71w-f9a-', wake: w71wCmdWake(missingBin) });
+    const event = await f.seedPending();
+    const beforeCfg = w71wFileStamp(f.configPath);
+    let calls = 0;
+    const result = await wakeW.runWakeHook(f.hookOptions({
+      event,
+      runner: async () => { calls += 1; return { rc: 0, timedOut: false, durationMs: 1 }; },
+    }));
+    assert.equal(calls, 0, '预检失败不 spawn');
+    assert.equal(result.action, 'precheck_failed');
+    assert.equal(result.result, 'failed');
+    assert.equal(result.errorCode, 'WAKE_BINARY_NOT_FOUND');
+    scenarios.push({ f, event, beforeCfg, kind: 'precheck', expectDoctor: 'wake-blocked', errorCode: 'WAKE_BINARY_NOT_FOUND' });
+  }
+
+  for (const [label, outcome, expectedCode] of [
+    ['rc1', { rc: 1, timedOut: false, durationMs: 5 }, 'WAKE_SPAWN_FAILED'],
+    ['timeout', { rc: null, timedOut: true, durationMs: 5 }, 'WAKE_TIMEOUT'],
+  ]) {
+    const goodBin = w71wFakeBinary(path.join(w71wTemp(t, `w71w-f9${label}-bin-`), 'bin'), 'tool');
+    const f = w71wPrepareDoctorRepoFx(t, { prefix: `w71w-f9${label}-`, wake: w71wCmdWake(goodBin) });
+    const event = await f.seedPending();
+    const beforeCfg = w71wFileStamp(f.configPath);
+    const result = await wakeW.runWakeHook(f.hookOptions({
+      event,
+      runner: async () => ({ ...outcome }),
+    }));
+    assert.equal(result.action, 'spawn');
+    assert.equal(result.result, 'failed');
+    assert.equal(result.errorCode, expectedCode);
+    const record = w71wReadJson(wakeW.wakeRecordPathFor(f.docStateDir, event.notificationId));
+    assert.equal(record.status, 'failed');
+    assert.equal(record.errorCode, expectedCode);
+    scenarios.push({
+      f, event, beforeCfg, kind: label, expectDoctor: label === 'rc1' ? 'push-failed' : null, errorCode: expectedCode,
+    });
+  }
+
+  for (const s of scenarios) {
+    const { f, event } = s;
+    assert.deepEqual(w71wFileStamp(f.configPath), s.beforeCfg, `${s.kind}: 磁盘 config 字节与 mtime 不变`);
+    const diskCfg = cfgW.validateTeamworkConfig(w71wReadJson(f.configPath));
+    assert.equal(cfgW.resolveWakeKind(diskCfg, 'task', 'codex'), 'command-argv');
+    assert.equal(cfgW.resolveWaitExpected(diskCfg, 'task', 'codex'), false);
+    assert.deepEqual(w71wInit.computeWakePlan(diskCfg), { hasPush: true, hasManual: false });
+
+    const { res: statusRes, json: statusJson } = f.runStatus();
+    assert.equal(statusRes.status, 0, statusRes.stderr || statusRes.stdout);
+    assert.deepEqual(statusJson.wake, { kind: 'command-argv', waitExpected: false });
+    assert.deepEqual(Object.keys(statusJson.wake).sort(), ['kind', 'waitExpected']);
+    assert.deepEqual(statusJson.waitPresences, [], '失败后无新增 presence');
+    assert.deepEqual(fs.readdirSync(f.docStateDir).filter((name) => name.includes('wait-presence')), []);
+
+    const baseline = await snapW.readDeliveryState(f.statePath);
+    const ensureRes = await watchW.ensureReport(f.statePath, baseline, null, false);
+    assert.deepEqual(ensureRes.nextAction, { action: 'passive_poll' });
+    assert.equal(Object.prototype.hasOwnProperty.call(ensureRes.nextAction, 'afterSequence'), false);
+    assert.equal(ensureRes.next, watchW.ensurePassiveHint(ensureRes.sequence, ensureRes.pendingNotificationId, ensureRes.pendingSequence));
+    assert.ok(ensureRes.next.includes('WATCH_WAIT_NOT_EXPECTED'));
+    assert.ok(ensureRes.next.includes('不挂 wait'));
+
+    const pendingJson = f.runPending();
+    const briefJson = f.runPending(['--brief', '--json']);
+    assert.deepEqual(Object.keys(pendingJson).sort(), refPendingKeys, `${s.kind}: pending 顶层键集与 codex-queue 一致`);
+    assert.deepEqual(Object.keys(briefJson).sort(), refBriefKeys, `${s.kind}: pending --brief --json 顶层键集与 codex-queue 一致`);
+    assert.equal(pendingJson.id, event.notificationId);
+
+    const records = w71wRecordsDirEntries(f.docStateDir);
+    assert.ok(records.includes(`${event.notificationId}.json`));
+    const inflightRecords = records.filter((name) => {
+      try {
+        return w71wReadJson(path.join(wakeW.wakeRecordsDirFor(f.docStateDir), name)).status === 'inflight';
+      } catch {
+        return false;
+      }
+    });
+    assert.deepEqual(inflightRecords, [], '失败后无 inflight 记录');
+
+    if (s.expectDoctor) {
+      w71wSeedWorkerLock(f.docStateDir, 'codex');
+      const report = f.runDoctor();
+      const identity = w71wDoctorIdentity(report, 'codex');
+      assert.ok(identity, 'doctor 应含 codex 身份');
+      assert.equal(identity.waitExpected, false);
+      assert.equal(identity.status, s.expectDoctor, `doctor 状态应为 ${s.expectDoctor}（实际 ${identity.status}）`);
+      assert.equal(identity.waitObserved, false);
+      assert.equal(identity.wake.kind, 'command-argv');
+      const codes = (report.issues ?? []).map((item) => item.code);
+      assert.equal(codes.includes('WATCH_UNEXPECTED_WAIT'), false);
+      if (s.kind === 'precheck') {
+        assert.ok(codes.includes('WAKE_CHANNEL_NOT_READY'));
+        const issue = (report.issues ?? []).find((item) => item.code === 'WAKE_CHANNEL_NOT_READY' && item.source === 'watcher:task:codex');
+        assert.ok(issue);
+        assert.ok(issue.detail.includes('WAKE_BINARY_NOT_FOUND'));
+        assert.ok(issue.detail.includes('command-argv'));
+      } else {
+        assert.ok(codes.includes('WAKE_PUSH_FAILED'));
+      }
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 10. config_changed 自动 + 手动一致性拒推
+// ---------------------------------------------------------------------------
+test('v0.7.1 10 config_changed：自动/手动拒推、argvTemplate 单改、旧 threadId 不存在优先拒推、raw 规范化不误判与无 config 放行', async (t) => {
+  const envBackup = process.env.TEAMWORK_CONFIG;
+  delete process.env.TEAMWORK_CONFIG;
+  try {
+    // ① 自动 codex：内存 threadId A，磁盘改 B / session-wait
+    const codexBin = w71wFakeBinary(path.join(w71wTemp(t, 'w71w-f10-bin-'), 'bin'), 'codex');
+    const fx = w71wFixture(t, { prefix: 'w71w-f10a-', wake: w71wCodexWake({ binaryPath: codexBin }) });
+    const diskB = {
+      ...fx.config,
+      agents: fx.config.agents.map((agent) => (agent.id === 'codex' ? { ...agent, wake: { ...agent.wake, threadId: w71wUuidB } } : agent)),
+    };
+    const diskBPath = w71wWriteJson(path.join(fx.mainRoot, 'disk-b.json'), diskB);
+    const suppressionFile = w71wWriteText(
+      wakeW.wakeSuppressionPathFor(fx.watchStateDir, 'task', 'codex'),
+      `${JSON.stringify({ entries: [{ at: 1, reason: 'seed' }] })}\n`,
+    );
+    const suppressBefore = w71wFileStamp(suppressionFile);
+
+    let runnerCalls = 0;
+    const runner = async () => { runnerCalls += 1; return { rc: 0, timedOut: false, durationMs: 1 }; };
+    const auto1 = await w71wCaptureStderr(() => wakeW.runWakeHook(fx.hookOptions('codex', {
+      event: fx.directEvent(w71wNf('101')),
+      passthrough: { configAbs: diskBPath },
+      runner,
+    })));
+    assert.equal(runnerCalls, 0, 'config_changed 拒推 runner 0 次');
+    assert.deepEqual(auto1.value, { action: 'abort_config_changed', result: 'ignored', reason: 'config_changed' });
+    assert.deepEqual(w71wRecordsDirEntries(fx.watchStateDir), [], '不写任何 wake 账本记录');
+    assert.deepEqual(w71wFileStamp(suppressionFile), suppressBefore, 'suppression 字节不变');
+    assert.ok(auto1.lines.some((line) => line.includes('wake_warning=WAKE_CONFIG_CHANGED')));
+
+    // 磁盘改为 session-wait 同样拒推
+    const diskSW = {
+      ...fx.config,
+      agents: fx.config.agents.map((agent) => (agent.id === 'codex' ? { id: agent.id, role: agent.role } : agent)),
+    };
+    const diskSWPath = w71wWriteJson(path.join(fx.mainRoot, 'disk-sw.json'), diskSW);
+    const auto2 = await w71wCaptureStderr(() => wakeW.runWakeHook(fx.hookOptions('codex', {
+      event: fx.directEvent(w71wNf('102')),
+      passthrough: { configAbs: diskSWPath },
+      runner,
+    })));
+    assert.equal(runnerCalls, 0);
+    assert.deepEqual(auto2.value, { action: 'abort_config_changed', result: 'ignored', reason: 'config_changed' });
+    assert.deepEqual(w71wRecordsDirEntries(fx.watchStateDir), []);
+    assert.deepEqual(w71wFileStamp(suppressionFile), suppressBefore);
+    assert.ok(auto2.lines.some((line) => line.includes('wake_warning=WAKE_CONFIG_CHANGED')));
+
+    // ② command-argv 仅改 argvTemplate（其余全同）也拒推
+    const cmdBin = w71wFakeBinary(path.join(w71wTemp(t, 'w71w-f10b-bin-'), 'bin'), 'tool');
+    const fxC = w71wFixture(t, { prefix: 'w71w-f10b-', wake: w71wCmdWake(cmdBin) });
+    const diskT2 = {
+      ...fxC.config,
+      agents: fxC.config.agents.map((agent) => (agent.id === 'codex'
+        ? { ...agent, wake: { ...agent.wake, argvTemplate: ['deliver', '--tag', '{threadId}', '{message}'] } }
+        : agent)),
+    };
+    const diskT2Path = w71wWriteJson(path.join(fxC.mainRoot, 'disk-t2.json'), diskT2);
+    const cSuppress = w71wWriteText(
+      wakeW.wakeSuppressionPathFor(fxC.watchStateDir, 'task', 'codex'),
+      `${JSON.stringify({ entries: [{ at: 2, reason: 'seed' }] })}\n`,
+    );
+    const cSuppressBefore = w71wFileStamp(cSuppress);
+    let cRunnerCalls = 0;
+    const auto3 = await w71wCaptureStderr(() => wakeW.runWakeHook(fxC.hookOptions('codex', {
+      event: fxC.directEvent(w71wNf('103')),
+      passthrough: { configAbs: diskT2Path },
+      runner: async () => { cRunnerCalls += 1; return { rc: 0, timedOut: false, durationMs: 1 }; },
+    })));
+    assert.equal(cRunnerCalls, 0);
+    assert.deepEqual(auto3.value, { action: 'abort_config_changed', result: 'ignored', reason: 'config_changed' });
+    assert.deepEqual(w71wRecordsDirEntries(fxC.watchStateDir), []);
+    assert.deepEqual(w71wFileStamp(cSuppress), cSuppressBefore);
+    assert.ok(auto3.lines.some((line) => line.includes('wake_warning=WAKE_CONFIG_CHANGED')));
+
+    // ③ 手动 executeManualWake：旧 threadId 在 CODEX_HOME 不存在也优先返回 WAKE_CONFIG_CHANGED、records 零新增
+    const manBin = w71wFakeBinary(path.join(w71wTemp(t, 'w71w-f10m-bin-'), 'bin'), 'codex');
+    const fxM = w71wFixture(t, {
+      prefix: 'w71w-f10m-',
+      wake: w71wCodexWake({ threadId: w71wUuidC, binaryPath: manBin }),
+      registerThreads: false,
+    });
+    const diskA = {
+      ...fxM.config,
+      agents: fxM.config.agents.map((agent) => (agent.id === 'codex'
+        ? { ...agent, wake: { ...agent.wake, threadId: w71wUuidB } }
+        : agent)),
+    };
+    const diskAPath = w71wWriteJson(path.join(fxM.mainRoot, 'disk-a.json'), diskA);
+    const manEvent = await w71wSeedPending(fxM, Date.now());
+    const manSuppress = w71wWriteText(
+      wakeW.wakeSuppressionPathFor(fxM.watchStateDir, 'task', 'codex'),
+      `${JSON.stringify({ entries: [{ at: 3, reason: 'seed' }] })}\n`,
+    );
+    const manSuppressBefore = w71wFileStamp(manSuppress);
+    const recordsBefore = w71wRecordsDirEntries(fxM.watchStateDir);
+    let manRunnerCalls = 0;
+    const manResult = await wakeW.executeManualWake({
+      config: fxM.config,
+      mainRoot: fxM.mainRoot,
+      watchStateDir: fxM.watchStateDir,
+      stateFilePath: path.join(fxM.watchStateDir, 'task-codex.json'),
+      stopFilePath: path.join(fxM.watchStateDir, 'task-codex.stop'),
+      watchScriptAbsPosix: wakeW.toPosixPath(w71wWatchScript),
+      workRoot: fxM.workRoot,
+      passthrough: { configAbs: diskAPath },
+      agent: 'codex',
+      mode: 'task',
+      env: fxM.env,
+      homeDir: fxM.homeDir,
+      platform: process.platform,
+      arch: process.arch,
+      now: Date.now(),
+      runner: async () => { manRunnerCalls += 1; return { rc: 0, timedOut: false, durationMs: 1 }; },
+    });
+    assert.equal(manRunnerCalls, 0, '手动 config_changed runner 0 次');
+    assert.equal(manResult.exitCode, 1);
+    assert.deepEqual(manResult.stdoutObj, { status: 'failed', code: 'WAKE_CONFIG_CHANGED', notificationId: manEvent.notificationId });
+    assert.equal(manResult.auditResult, 'failed');
+    assert.ok(manResult.stderrMessage.includes('watch_error=WAKE_CONFIG_CHANGED'));
+    assert.deepEqual(w71wRecordsDirEntries(fxM.watchStateDir), recordsBefore, 'records 目录零新增文件');
+    assert.deepEqual(w71wFileStamp(manSuppress), manSuppressBefore, '手动拒推不动 suppression');
+
+    // ④ 内存侧 raw 未验证 config 与同 raw 磁盘恢复一致 → 防御规范化后不误判 stale
+    const rawBin = w71wFakeBinary(path.join(w71wTemp(t, 'w71w-f10r-bin-'), 'bin'), 'codex');
+    const fxRaw = w71wFixture(t, { prefix: 'w71w-f10r-', wake: w71wCodexWake({ binaryPath: rawBin }) });
+    assert.equal(fxRaw.wake.timeoutMs, undefined, '内存 raw wake 缺省 timeoutMs');
+    assert.equal(fxRaw.wake.minIntervalMs, undefined);
+    const rawDiskPath = w71wWriteJson(path.join(fxRaw.mainRoot, 'raw-disk.json'), fxRaw.config);
+    let rawCalls = 0;
+    const rawRes = await wakeW.runWakeHook(fxRaw.hookOptions('codex', {
+      event: fxRaw.directEvent(w71wNf('104')),
+      passthrough: { configAbs: rawDiskPath },
+      runner: async () => { rawCalls += 1; return { rc: 0, timedOut: false, durationMs: 2 }; },
+    }));
+    assert.equal(rawCalls, 1, 'raw 内存配置与同 raw 磁盘一致时正常推送（不误判 stale）');
+    assert.equal(rawRes.result, 'pushed');
+
+    // ⑤ mainRoot 下无 config 文件 → 跳过一致性检查放行
+    const noCfgBin = w71wFakeBinary(path.join(w71wTemp(t, 'w71w-f10n-bin-'), 'bin'), 'codex');
+    const fxNo = w71wFixture(t, { prefix: 'w71w-f10n-', wake: w71wCodexWake({ binaryPath: noCfgBin }) });
+    assert.equal(fs.existsSync(path.join(fxNo.mainRoot, 'teamwork.config.json')), false);
+    let noCfgCalls = 0;
+    const noCfgRes = await wakeW.runWakeHook(fxNo.hookOptions('codex', {
+      event: fxNo.directEvent(w71wNf('105')),
+      passthrough: {},
+      runner: async () => { noCfgCalls += 1; return { rc: 0, timedOut: false, durationMs: 2 }; },
+    }));
+    assert.equal(noCfgCalls, 1, '无磁盘 config 文件时正常推送');
+    assert.equal(noCfgRes.result, 'pushed');
+  } finally {
+    if (envBackup === undefined) delete process.env.TEAMWORK_CONFIG;
+    else process.env.TEAMWORK_CONFIG = envBackup;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 11. command-argv 下 wait/ensure/status
+// ---------------------------------------------------------------------------
+test('v0.7.1 11 command-argv 下 wait 拒挂、ensure passive_poll 无 afterSequence、status.wake 精确结构', async (t) => {
+  const repo = w71wRepo(t, { prefix: 'w71w-f11-' });
+  const iso = w71wIsoEnv(repo.root);
+  const bin = w71wFakeBinary(path.join(repo.root, 'iso', 'tools'), 'tool');
+  const rawConfig = {
+    stateDir: 'state',
+    agents: [
+      { id: 'boss', role: 'coordinator', host: os.hostname() },
+      { id: 'neko', role: 'executor', wake: w71wCmdWake(bin, { threadId: 'WaitTok_1' }) },
+    ],
+  };
+  w71wWriteJson(repo.configPath, rawConfig);
+  const stateDir = path.join(repo.root, 'state', 'mailbox-watch');
+  fs.mkdirSync(stateDir, { recursive: true });
+  const baseArgs = [
+    '--mode', 'task', '--agent', 'neko', '--state-dir', stateDir,
+    '--config', repo.configPath, '--work-root', repo.root,
+  ];
+
+  const waitRes = w71wRunCli(w71wWatchScript, ['wait', ...baseArgs], { cwd: repo.root, env: iso.env });
+  assert.equal(waitRes.status, 1);
+  assert.equal(waitRes.stdout, '', 'wait 拒绝路径 stdout 为空');
+  assert.equal(w71wStderrFirstLine(waitRes), 'watch_error=WATCH_WAIT_NOT_EXPECTED');
+
+  // waitExpected 检查在参数校验（--after-sequence 非法）之前
+  const waitBadArg = w71wRunCli(w71wWatchScript, ['wait', '--after-sequence', 'not-a-number', ...baseArgs], { cwd: repo.root, env: iso.env });
+  assert.equal(waitBadArg.status, 1);
+  assert.equal(waitBadArg.stdout, '');
+  assert.equal(w71wStderrFirstLine(waitBadArg), 'watch_error=WATCH_WAIT_NOT_EXPECTED');
+
+  const validated = cfgW.validateTeamworkConfig(rawConfig);
+  assert.equal(cfgW.resolveWakeKind(validated, 'task', 'neko'), 'command-argv');
+  assert.equal(cfgW.resolveWaitExpected(validated, 'task', 'neko'), false);
+
+  const statePath = path.join(stateDir, 'task-neko.json');
+  const baseline = await snapW.readDeliveryState(statePath);
+  const ensureRes = await watchW.ensureReport(statePath, baseline, null, cfgW.resolveWaitExpected(validated, 'task', 'neko'));
+  assert.deepEqual(ensureRes.nextAction, { action: 'passive_poll' });
+  assert.equal(Object.prototype.hasOwnProperty.call(ensureRes.nextAction, 'afterSequence'), false);
+  assert.equal(ensureRes.next, watchW.ensurePassiveHint(ensureRes.sequence, ensureRes.pendingNotificationId, ensureRes.pendingSequence));
+  assert.ok(ensureRes.next.includes('不挂 wait'));
+  assert.ok(ensureRes.next.includes('WATCH_WAIT_NOT_EXPECTED'));
+
+  const statusRes = w71wRunCli(w71wWatchScript, ['status', ...baseArgs], { cwd: repo.root, env: iso.env });
+  assert.equal(statusRes.status, 0, statusRes.stderr || statusRes.stdout);
+  const statusJson = JSON.parse(statusRes.stdout);
+  assert.deepEqual(statusJson.wake, { kind: 'command-argv', waitExpected: false });
+  assert.deepEqual(Object.keys(statusJson.wake), ['kind', 'waitExpected']);
+  assert.equal(statusJson.running, false);
+});
+
+// ---------------------------------------------------------------------------
+// 12. evaluateLayerSwitchBlockers 纯函数全矩阵
+// ---------------------------------------------------------------------------
+test('v0.7.1 12 evaluateLayerSwitchBlockers 纯函数全矩阵：顺序、边界、pidAlive 与异 agent 过滤', () => {
+  const evalBlockers = w71wDrv.evaluateLayerSwitchBlockers;
+  const base = {
+    currentKind: 'session-wait',
+    targetKind: 'codex-queue',
+    currentCategory: 'session-wait',
+    targetCategory: 'push',
+    targetWaitExpected: false,
+    wakeRecords: [],
+    recordsUnreadableCount: 0,
+    waitPresences: [],
+    agent: 'neko',
+    mode: 'task',
+    timeoutMs: 15000,
+    inflightGraceMs: 15000,
+    now: 100000,
+  };
+
+  // 1) 损坏账本：只在 push 相关切换阻断；纯 session-wait↔manual-pending 不受影响
+  assert.deepEqual(evalBlockers({ ...base, recordsUnreadableCount: 1 }), ['WAKE_SWITCH_RECORDS_UNREADABLE']);
+  assert.deepEqual(evalBlockers({
+    ...base, currentKind: 'codex-queue', currentCategory: 'push', targetKind: 'session-wait', targetCategory: 'session-wait', targetWaitExpected: true, recordsUnreadableCount: 1,
+  }), ['WAKE_SWITCH_RECORDS_UNREADABLE']);
+  assert.deepEqual(evalBlockers({
+    ...base, currentKind: 'session-wait', currentCategory: 'session-wait', targetKind: 'session-wait', targetCategory: 'session-wait', targetWaitExpected: true, recordsUnreadableCount: 1,
+  }), [], '非 push 且目标非 push 时不因损坏账本阻断');
+  assert.deepEqual(evalBlockers({
+    ...base, currentCategory: 'session-wait', targetCategory: 'manual', targetKind: 'manual-pending', targetWaitExpected: false, recordsUnreadableCount: 3,
+  }), []);
+  assert.deepEqual(evalBlockers({
+    ...base, currentKind: 'manual-pending', currentCategory: 'manual', targetKind: 'session-wait', targetCategory: 'session-wait', targetWaitExpected: true, recordsUnreadableCount: 2,
+  }), []);
+
+  // 2) 新鲜 inflight 边界与 agent/mode 过滤（未来 spawnAt 保守阻断）
+  const inflight = (overrides = {}) => ({ status: 'inflight', agent: 'neko', mode: 'task', spawnAt: 100000, ...overrides });
+  assert.deepEqual(evalBlockers({ ...base, wakeRecords: [inflight({ spawnAt: 70000 })] }), ['WAKE_SWITCH_INFLIGHT_PUSH'], '差值恰等于 timeout+grace 边界仍阻断');
+  assert.deepEqual(evalBlockers({ ...base, wakeRecords: [inflight({ spawnAt: 69999 })] }), [], '超 1ms 放行');
+  assert.deepEqual(evalBlockers({ ...base, wakeRecords: [inflight({ spawnAt: 100500 })] }), ['WAKE_SWITCH_INFLIGHT_PUSH'], '未来 spawnAt 阻断');
+  assert.deepEqual(evalBlockers({ ...base, wakeRecords: [inflight({ agent: 'puma' })] }), [], '异 agent 不阻断');
+  assert.deepEqual(evalBlockers({ ...base, wakeRecords: [inflight({ mode: 'report' })] }), [], '异 mode 不阻断');
+  assert.deepEqual(evalBlockers({ ...base, wakeRecords: [inflight({ status: 'ok' }), inflight({ status: 'failed' }), inflight({ spawnAt: Number.NaN })] }), []);
+  assert.deepEqual(evalBlockers({ ...base, wakeRecords: [null, undefined, inflight()] }), ['WAKE_SWITCH_INFLIGHT_PUSH']);
+
+  // 3) 存活 wait 进程：alive 或 pidAlive，仅限 targetWaitExpected === false
+  const presence = (overrides = {}) => ({ mode: 'task', agent: 'neko', alive: false, pidAlive: false, ...overrides });
+  assert.deepEqual(evalBlockers({ ...base, waitPresences: [presence({ alive: false, pidAlive: true })] }), ['WAKE_SWITCH_ALIVE_WAIT'], 'pidAlive:true 而 alive:false 仍阻断');
+  assert.deepEqual(evalBlockers({ ...base, waitPresences: [presence({ alive: true, pidAlive: false })] }), ['WAKE_SWITCH_ALIVE_WAIT']);
+  assert.deepEqual(evalBlockers({ ...base, waitPresences: [presence({ alive: false, pidAlive: false })] }), []);
+  assert.deepEqual(evalBlockers({ ...base, waitPresences: [presence({ agent: 'puma', alive: true })] }), [], '异 agent presence 不阻断');
+  assert.deepEqual(evalBlockers({ ...base, waitPresences: [presence({ mode: 'report', alive: true })] }), [], '异 mode presence 不阻断');
+  assert.deepEqual(evalBlockers({
+    ...base, targetKind: 'session-wait', targetCategory: 'session-wait', targetWaitExpected: true, waitPresences: [presence({ alive: true, pidAlive: true })],
+  }), [], 'targetWaitExpected=true 不触发 ALIVE_WAIT');
+  assert.deepEqual(evalBlockers({
+    ...base, targetKind: 'manual-pending', targetCategory: 'manual', targetWaitExpected: false, waitPresences: [presence({ alive: true, pidAlive: true })],
+  }), ['WAKE_SWITCH_ALIVE_WAIT'], '切入 manual-pending（不挂 wait）同样阻断');
+
+  // 4) 三类同时满足：返回顺序固定 + 去重
+  const all = evalBlockers({
+    ...base,
+    currentKind: 'codex-queue',
+    currentCategory: 'push',
+    targetKind: 'manual-pending',
+    targetCategory: 'manual',
+    targetWaitExpected: false,
+    recordsUnreadableCount: 2,
+    wakeRecords: [inflight(), inflight({ notificationId: 'nf-2' })],
+    waitPresences: [presence({ alive: true }), presence({ pidAlive: true })],
+  });
+  assert.deepEqual(all, ['WAKE_SWITCH_RECORDS_UNREADABLE', 'WAKE_SWITCH_INFLIGHT_PUSH', 'WAKE_SWITCH_ALIVE_WAIT']);
+
+  // 5) 默认值与纯性
+  assert.deepEqual(evalBlockers(), []);
+  assert.deepEqual(evalBlockers({}), []);
+  const frozenRecords = Object.freeze([Object.freeze(inflight())]);
+  const frozenPresences = Object.freeze([Object.freeze(presence({ alive: true }))]);
+  const frozenOut = evalBlockers({ ...base, wakeRecords: frozenRecords, waitPresences: frozenPresences });
+  assert.deepEqual(frozenOut, ['WAKE_SWITCH_INFLIGHT_PUSH', 'WAKE_SWITCH_ALIVE_WAIT']);
+  assert.equal(Array.isArray(frozenOut), true);
+});
+
+// ---------------------------------------------------------------------------
+// 13. doctor command-argv JSON、WATCH_UNEXPECTED_WAIT、只读快照与安装副本升级
+// ---------------------------------------------------------------------------
+test('v0.7.1 13 doctor：command-argv JSON 只增两键、WATCH_UNEXPECTED_WAIT 插值、严格只读与安装副本升级', (t) => {
+  const repo = w71wRepo(t, { prefix: 'w71w-doc-' });
+  const root = repo.root;
+  const homeDir = path.join(root, 'iso', 'home');
+  const codexHome = path.join(root, 'iso', 'codex-home');
+  const iso = w71wIsoEnv(root, { homeDir, codexHome });
+  const markerFile = path.join(root, 'iso', 'executed.marker');
+  const codexBin = w71wFakeBinary(path.join(homeDir, 'bin'), 'codex', markerFile);
+  const goodBin = w71wFakeBinary(path.join(root, 'iso', 'tools'), 'push-tool', markerFile);
+  const missingBin = path.join(root, 'iso', 'tools', w71wExe('missing-tool'));
+  w71wRegisterThreads(codexHome, [w71wUuidA]);
+  const raw = {
+    stateDir: 'state',
+    agents: [
+      { id: 'boss', role: 'coordinator', host: os.hostname() },
+      { id: 'codex', role: 'executor', wake: { kind: 'codex-queue', threadId: w71wUuidA, binaryPath: codexBin } },
+      { id: 'cmdgood', role: 'executor', wake: { kind: 'command-argv', threadId: 'CmdGood_1', binaryPath: goodBin, argvTemplate: [...w71wTemplate] } },
+      { id: 'cmdbad', role: 'executor', wake: { kind: 'command-argv', threadId: 'CmdBad_1', binaryPath: missingBin, argvTemplate: [...w71wTemplate] } },
+    ],
+  };
+  w71wWriteJson(repo.configPath, raw);
+  const stateDir = path.join(root, 'state', 'mailbox-watch');
+  const indexFile = path.join(root, '.git', 'index');
+  const indexStamp = () => ({ mtimeMs: fs.statSync(indexFile).mtimeMs, sha: w71wHash(fs.readFileSync(indexFile)) });
+
+  const snapBefore = w71wTreeSnapshot(root);
+  const indexBefore = indexStamp();
+  const codexStampBefore = w71wFileStamp(codexBin);
+  const goodStampBefore = w71wFileStamp(goodBin);
+
+  const docDefault = w71wRunCli(w71wDoctorScript, ['--dir', root], { cwd: root, env: iso.env, timeout: 90_000 });
+  const docCompact = w71wRunCli(w71wDoctorScript, ['--dir', root, '--compact'], { cwd: root, env: iso.env, timeout: 90_000 });
+  assert.ok(docDefault.stdout.length > 0, docDefault.stderr);
+  assert.equal(docDefault.stdout, docCompact.stdout, 'doctor 默认文本与 --compact 逐字节一致');
+  assert.ok(docDefault.stdout.includes('agentTeamWork doctor v0.7.1（只读体检）'));
+
+  // 严格只读快照（默认文本运行前后）：文件树/内容/mtime、.git/index、未建 stateDir/wake、fake binary 未执行
+  assert.deepEqual(w71wTreeSnapshot(root), snapBefore, 'doctor 运行前后文件树（路径/内容/mtime）完全不变');
+  assert.deepEqual(indexStamp(), indexBefore, '.git/index 字节与 mtime 不变');
+  assert.equal(fs.existsSync(path.join(root, 'state')), false, 'doctor 不创建 stateDir');
+  assert.equal(fs.existsSync(wakeW.wakeDirFor(stateDir)), false, 'doctor 不创建 wake/');
+  assert.equal(fs.existsSync(wakeW.wakeAuditPathFor(stateDir)), false);
+  assert.equal(fs.existsSync(markerFile), false, 'doctor 不执行配置的 fake binary');
+  assert.deepEqual(w71wFileStamp(codexBin), codexStampBefore);
+  assert.deepEqual(w71wFileStamp(goodBin), goodStampBefore);
+
+  // 预置存活 presence 后运行 --json：同时校验 wake 摘要与 WATCH_UNEXPECTED_WAIT 插值
+  fs.mkdirSync(stateDir, { recursive: true });
+  const presenceNow = Date.now();
+  for (const agent of ['codex', 'cmdgood']) {
+    w71wWriteJson(path.join(stateDir, `task-${agent}.wait-presence.${process.pid}.json`), {
+      pid: process.pid,
+      agent,
+      mode: 'task',
+      startedAt: presenceNow,
+      afterSequence: 0,
+      updatedAt: presenceNow,
+    });
+  }
+  const docJson = w71wRunCli(w71wDoctorScript, ['--dir', root, '--json'], { cwd: root, env: iso.env, timeout: 90_000 });
+  const report = JSON.parse(docJson.stdout);
+  assert.equal(docJson.status, report.summary.exitCode, 'doctor 退出码与 summary.exitCode 一致');
+  assert.equal(report.summary.ok, docJson.status === 0);
+  assert.equal(report.readOnly, true);
+  assert.equal(report.version, '0.7.1');
+
+  const expectedWakeKeys = [
+    'binaryReady', 'binaryResolved', 'kind', 'lastWakeAt', 'lastWakeRc', 'lastWakeStatus',
+    'targetCheck', 'targetVerified', 'threadIdPrefix', 'threadReady', 'waitExpected',
+  ];
+  const codexId = w71wDoctorIdentity(report, 'codex');
+  const goodId = w71wDoctorIdentity(report, 'cmdgood');
+  const badId = w71wDoctorIdentity(report, 'cmdbad');
+  assert.ok(codexId && goodId && badId);
+  assert.deepEqual(Object.keys(codexId.wake).sort(), expectedWakeKeys, 'push wake 摘要只增 targetCheck/targetVerified 两键');
+  assert.deepEqual(Object.keys(goodId.wake).sort(), expectedWakeKeys);
+  assert.deepEqual(Object.keys(badId.wake).sort(), expectedWakeKeys);
+
+  assert.equal(codexId.waitExpected, false);
+  assert.equal(codexId.wake.kind, 'codex-queue');
+  assert.equal(codexId.wake.binaryReady, true);
+  assert.equal(codexId.wake.threadReady, true);
+  assert.equal(codexId.wake.targetCheck, 'filesystem-exact');
+  assert.equal(codexId.wake.targetVerified, true, 'codex targetVerified === threadReady');
+  assert.equal(codexId.wake.threadIdPrefix, w71wUuidA.slice(0, 8));
+  assert.equal(codexId.wake.binaryResolved, `~${codexBin.slice(homeDir.length)}`, '~ 脱敏 home 前缀');
+  assert.equal(codexId.wake.binaryResolved.startsWith('~'), true);
+  assert.equal(codexId.wake.binaryResolved.includes(homeDir), false);
+  assert.equal(codexId.wake.lastWakeAt, null);
+  assert.equal(codexId.wake.lastWakeRc, null);
+  assert.equal(codexId.wake.lastWakeStatus, null);
+
+  assert.equal(goodId.wake.kind, 'command-argv');
+  assert.equal(goodId.waitExpected, false);
+  assert.equal(goodId.wake.binaryReady, true);
+  assert.equal(goodId.wake.threadReady, true);
+  assert.equal(goodId.wake.targetCheck, 'format-only');
+  assert.equal(goodId.wake.targetVerified, false);
+  assert.equal(goodId.wake.threadIdPrefix, 'CmdGood_');
+  assert.equal(goodId.wake.binaryResolved, goodBin);
+
+  assert.equal(badId.wake.kind, 'command-argv');
+  assert.equal(badId.wake.binaryReady, false);
+  assert.equal(badId.wake.threadReady, true, 'binary 缺失但格式合法时 threadReady 仍 true（两端维度正交）');
+  assert.equal(badId.wake.binaryResolved, null);
+  assert.equal(badId.wake.targetCheck, 'format-only');
+  assert.equal(badId.wake.targetVerified, false);
+  assert.equal(badId.wake.threadIdPrefix, 'CmdBad_1');
+
+  const notReadyIssue = (report.issues ?? []).find((item) => item.code === 'WAKE_CHANNEL_NOT_READY' && item.source === 'watcher:task:cmdbad');
+  assert.ok(notReadyIssue, 'binary 缺失应报 WAKE_CHANNEL_NOT_READY');
+  assert.ok(notReadyIssue.detail.includes('WAKE_BINARY_NOT_FOUND'));
+  assert.ok(notReadyIssue.detail.includes('command-argv 需显式可执行 binaryPath'));
+  assert.equal((report.issues ?? []).some((item) => item.source === 'watcher:task:cmdgood' && item.code === 'WAKE_CHANNEL_NOT_READY'), false);
+
+  const codexWait = (report.issues ?? []).find((item) => item.code === 'WATCH_UNEXPECTED_WAIT' && item.source === 'watcher:task:codex');
+  const cmdWait = (report.issues ?? []).find((item) => item.code === 'WATCH_UNEXPECTED_WAIT' && item.source === 'watcher:task:cmdgood');
+  assert.ok(codexWait, 'codex push 身份应报 WATCH_UNEXPECTED_WAIT');
+  assert.ok(cmdWait, 'command-argv push 身份应报 WATCH_UNEXPECTED_WAIT');
+  assert.equal(
+    codexWait.detail,
+    'task/codex：wake 模式 codex-queue（外部推送）不挂 wait，但观测到本机 alive wait 进程——请引导成员结束会话内残留 wait 并复核 waitObserved=false',
+    'codex 的 WATCH_UNEXPECTED_WAIT 文案与 v0.7.0 逐字节一致',
+  );
+  assert.equal(
+    cmdWait.detail,
+    'task/cmdgood：wake 模式 command-argv（外部推送）不挂 wait，但观测到本机 alive wait 进程——请引导成员结束会话内残留 wait 并复核 waitObserved=false',
+  );
+  assert.equal(w71wDoctorIdentity(report, 'codex').waitObserved, true);
+  assert.equal(w71wDoctorIdentity(report, 'cmdgood').waitObserved, true);
+
+  // RUNTIME_REQUIRED 含 scripts/lib/wake-drivers.mjs
+  const doctorSource = fs.readFileSync(w71wDoctorScript, 'utf8');
+  const runtimeBlock = /const RUNTIME_REQUIRED = \[([\s\S]*?)\];/.exec(doctorSource);
+  assert.ok(runtimeBlock, '源码应保留 RUNTIME_REQUIRED 定义');
+  assert.ok(runtimeBlock[1].includes("'scripts/lib/wake-drivers.mjs'"), 'RUNTIME_REQUIRED 应登记 wake-drivers.mjs');
+
+  // 安装副本：init 安装 → doctor ok；模拟 v0.7.0 缺新文件 → missing+mismatch；再 init 升级恢复
+  const installEnv = {
+    ...process.env,
+    TEAMWORK_CONFIG: '',
+    TEAMWORK_AGENT: '',
+    TEAMWORK_HOST: '',
+  };
+  const installRepo = w71wTemp(t, 'w71w-inst-');
+  w71wInitGit(installRepo);
+  const initFirst = w71wRunCli(w71wInitScript, [
+    '--yes', '--dir', installRepo, '--coordinator', 'boss', '--executor', 'neko',
+  ], { cwd: installRepo, env: installEnv, timeout: 120_000 });
+  assert.equal(initFirst.status, 0, `首次 init 应成功：${initFirst.stderr || initFirst.stdout}`);
+  const installedRoot = path.join(installRepo, 'scripts', 'agentTeamWork');
+  const installedDrivers = path.join(installedRoot, 'scripts', 'lib', 'wake-drivers.mjs');
+  assert.equal(fs.existsSync(installedDrivers), true, '安装副本应自动包含 scripts/lib/wake-drivers.mjs');
+  const runInstallDoctor = () => {
+    const res = w71wRunCli(w71wDoctorScript, ['--dir', installRepo, '--json'], {
+      cwd: installRepo, env: installEnv, timeout: 90_000,
+    });
+    assert.ok(res.stdout && res.stdout.trim().startsWith('{'), res.stderr || res.stdout);
+    return JSON.parse(res.stdout);
+  };
+  const installedDoc = runInstallDoctor();
+  assert.equal(installedDoc.runtimeFiles.ok, true, JSON.stringify(installedDoc.runtimeFiles));
+  assert.equal(installedDoc.runtimeFiles.mode, 'installed');
+  assert.equal(installedDoc.runtimeFiles.version, '0.7.1');
+  assert.equal(installedDoc.runtimeFiles.versionStatus, 'ok');
+  assert.deepEqual(installedDoc.runtimeFiles.missing, []);
+  assert.deepEqual(installedDoc.runtimeFiles.legacyResidue, []);
+  const installedCodes = (installedDoc.issues ?? []).map((item) => item.code);
+  assert.equal(installedCodes.includes('RUNTIME_FILES_MISSING'), false);
+  assert.equal(installedCodes.includes('RUNTIME_LEGACY_COPY_RESIDUE'), false);
+
+  // 模拟 v0.7.0 旧副本
+  fs.rmSync(installedDrivers, { force: true });
+  fs.writeFileSync(path.join(installedRoot, '.agentTeamWork-version'), '0.7.0\n', 'utf8');
+  const oldDoc = runInstallDoctor();
+  assert.equal(oldDoc.runtimeFiles.ok, false);
+  assert.equal(oldDoc.runtimeFiles.version, '0.7.0');
+  assert.equal(oldDoc.runtimeFiles.versionStatus, 'mismatch');
+  assert.ok(oldDoc.runtimeFiles.missing.includes('scripts/lib/wake-drivers.mjs'));
+  const oldCodes = (oldDoc.issues ?? []).map((item) => item.code);
+  assert.ok(oldCodes.includes('RUNTIME_FILES_MISSING'));
+  assert.ok(oldCodes.includes('RUNTIME_VERSION_MISMATCH'));
+
+  // 重跑 init 升级恢复
+  const initUpgrade = w71wRunCli(w71wInitScript, [
+    '--yes', '--dir', installRepo, '--coordinator', 'boss',
+  ], { cwd: installRepo, env: installEnv, timeout: 120_000 });
+  assert.equal(initUpgrade.status, 0, `升级 init 应成功：${initUpgrade.stderr || initUpgrade.stdout}`);
+  assert.equal(fs.existsSync(installedDrivers), true, '升级 init 后缺失的新文件恢复');
+  const upgradedDoc = runInstallDoctor();
+  assert.equal(upgradedDoc.runtimeFiles.ok, true);
+  assert.equal(upgradedDoc.runtimeFiles.version, '0.7.1');
+  assert.equal(upgradedDoc.runtimeFiles.versionStatus, 'ok');
+  assert.equal(upgradedDoc.runtimeFiles.missing.length, 0);
+  assert.deepEqual(upgradedDoc.runtimeFiles.legacyResidue, []);
+  const upgradedCodes = (upgradedDoc.issues ?? []).map((item) => item.code);
+  assert.equal(upgradedCodes.includes('RUNTIME_FILES_MISSING'), false);
+  assert.equal(upgradedCodes.includes('RUNTIME_VERSION_MISMATCH'), false);
+  assert.equal(upgradedCodes.includes('RUNTIME_LEGACY_COPY_RESIDUE'), false);
+});
+
+// ---------------------------------------------------------------------------
+// 14. wake-drivers 纯度源码守卫 + mailbox-watch 源码守卫自检
+// ---------------------------------------------------------------------------
+test('v0.7.1 14 wake-drivers.mjs 纯度源码检查与 mailbox-watch 源码守卫五字面量计数', () => {
+  const driverSource = fs.readFileSync(w71wDriversPath, 'utf8');
+  const specs = [];
+  const importRe = /^\s*import\s+[^;]*?from\s+['"]([^'"]+)['"]/gm;
+  let match;
+  while ((match = importRe.exec(driverSource)) !== null) specs.push(match[1]);
+  for (const spec of specs) {
+    assert.equal(spec, 'node:path', `wake-drivers.mjs 只允许 import node:path，发现：${spec}`);
+  }
+  assert.equal(/from\s+['"]\.\.?\//.test(driverSource), false, '不得 import 项目内相对文件');
+  assert.equal(/from\s+['"]\//.test(driverSource), false, '不得 import 绝对路径文件');
+  assert.equal(/import\s*\(/.test(driverSource), false, '不得动态 import');
+  assert.equal(/node:fs|fs\/promises|from\s+['"]fs['"]/.test(driverSource), false, '不得访问 fs');
+  assert.equal(specs.length === 0 || (specs.length === 1 && specs[0] === 'node:path'), true);
+
+  // 运行时纯函数对纯数组输入不触盘、不抛
+  const blockers = w71wDrv.evaluateLayerSwitchBlockers({
+    currentKind: 'session-wait', targetKind: 'command-argv',
+    currentCategory: 'session-wait', targetCategory: 'push', targetWaitExpected: false,
+    wakeRecords: [], recordsUnreadableCount: 0, waitPresences: [], agent: 'neko', mode: 'task',
+    timeoutMs: 15000, inflightGraceMs: 15000, now: 1000,
+  });
+  assert.deepEqual(blockers, []);
+
+  // mailbox-watch.mjs 源码守卫五字面量计数（确保 v0.7.1 新代码未引入违规）
+  const watchSource = fs.readFileSync(w71wWatchSourcePath, 'utf8');
+  const count = (needle) => watchSource.split(needle).length - 1;
+  assert.equal(count('next: ensureNextHint(sequence, pendingId, pendingSequence)'), 1);
+  assert.equal(count('...(await ensureReport(statePath, baselineState'), 3);
+  assert.equal(count('writeHandoverMarker('), 2);
+  assert.equal(count('readHandoverMarker'), 0);
+  assert.equal(count('waitForSuccessor('), 0);
+  assert.equal(count('await writeHandoverMarker(stateDir, mode, agent);'), 1);
+  assert.equal(count('const KNOWN_FLAGS'), 1, 'KNOWN_FLAGS 声明保持全文件唯一');
+});
+
+function w71wRunProbe(root, env, args = []) {
+  return w71wRunCli(w71wWatchScript, ['probe-wake', ...args], { cwd: root, env });
+}
+
+function w71wParseJsonStdout(res, label = 'CLI') {
+  try {
+    return JSON.parse(res.stdout);
+  } catch (error) {
+    throw new Error(`${label} stdout 不是合法 JSON：${res.stdout?.slice(0, 400)}\nstderr=${res.stderr}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 15. probe-wake 参数守卫矩阵
+// ---------------------------------------------------------------------------
+test('v0.7.1 15 probe-wake 参数守卫矩阵：非允许 flag/重复/空值/角色/非本机/配置损坏', (t) => {
+  const repo = w71wRepo(t, { prefix: 'w71w-f15-' });
+  const iso = w71wIsoEnv(repo.root);
+  const raw = w71wFlatRaw({
+    executors: [
+      { id: 'neko', role: 'executor' },
+      { id: 'puma', role: 'executor', host: 'w71w-remote-host' },
+    ],
+  });
+  w71wWriteJson(repo.configPath, raw);
+  const configBefore = w71wFileStamp(repo.configPath);
+  const badArgCases = [
+    ['--json=1'],
+    ['--force'],
+    ['--apply'],
+    ['--brief'],
+    ['--host', 'some-host'],
+    ['--kind', 'session-wait'],
+    ['--thread-id', 'abc'],
+    ['--binary-path', w71wAbsPath('/opt/tool')],
+    ['--argv-template', JSON.stringify(w71wTemplate)],
+    ['--extra-args', '[]'],
+    ['--restart'],
+    ['--restart=true'],
+    ['--agent', 'neko', '--agent', 'neko'],
+    ['--agent', ''],
+    ['--agent='],
+    ['--config='],
+    ['--config', ''],
+    ['--state-dir='],
+    ['--work-root='],
+    ['--agent', 'boss'],
+    ['--agent', 'ghost'],
+    ['--agent', 'puma'],
+    ['--unknown-flag'],
+    ['--agent', 'neko', '--config', '--json'],
+  ];
+  for (const args of badArgCases) {
+    const res = w71wRunProbe(repo.root, iso.env, args);
+    assert.equal(res.status, 1, `参数应被拒（WATCH_BAD_ARGS）：${JSON.stringify(args)}\n${res.stdout}\n${res.stderr}`);
+    assert.equal(res.stdout, '', `失败路径 stdout 必为空：${JSON.stringify(args)}`);
+    assert.equal(w71wStderrFirstLine(res), 'watch_error=WATCH_BAD_ARGS', `stderr 首行：${JSON.stringify(args)} => ${res.stderr}`);
+  }
+  assert.deepEqual(w71wFileStamp(repo.configPath), configBefore, '参数错误不改配置');
+
+  // 配置 JSON 损坏 / 校验失败 → WAKE_PROBE_CONFIG_INVALID，stdout 空
+  const brokenPath = w71wWriteText(path.join(repo.root, 'broken-config.json'), '{broken');
+  const brokenRes = w71wRunProbe(repo.root, iso.env, ['--config', brokenPath]);
+  assert.equal(brokenRes.status, 1);
+  assert.equal(brokenRes.stdout, '');
+  assert.equal(w71wStderrFirstLine(brokenRes), 'watch_error=WAKE_PROBE_CONFIG_INVALID');
+
+  const invalidSchemaPath = w71wWriteJson(path.join(repo.root, 'invalid-schema.json'), { agents: [] });
+  const invalidRes = w71wRunProbe(repo.root, iso.env, ['--config', invalidSchemaPath]);
+  assert.equal(invalidRes.status, 1);
+  assert.equal(invalidRes.stdout, '');
+  assert.equal(w71wStderrFirstLine(invalidRes), 'watch_error=WAKE_PROBE_CONFIG_INVALID');
+
+  // 合法参数对照组：--agent 过滤正常
+  const okRes = w71wRunProbe(repo.root, iso.env, ['--agent', 'neko', '--json']);
+  assert.equal(okRes.status, 0, okRes.stderr);
+  const okJson = w71wParseJsonStdout(okRes);
+  assert.equal(okJson.status, 'ok');
+  assert.equal(okJson.readOnly, true);
+  assert.deepEqual(okJson.items.map((item) => item.agent), ['neko']);
+  assert.deepEqual(okJson.skipped, [{ agent: 'puma', reason: 'non-local-executor' }]);
+});
+
+// ---------------------------------------------------------------------------
+// 16. probe-wake 只读快照/确定性/联邦与 records
+// ---------------------------------------------------------------------------
+test('v0.7.1 16 probe-wake 只读快照与无时间戳逐字节一致、不执行 fake codex、records 计数与联邦 skipped/绑定', (t) => {
+  // ---- (a) flat 夹具 ----
+  const root = w71wTemp(t, 'w71w-f16-flat-');
+  w71wInitGit(root);
+  const fakePathDir = path.join(root, 'fake-path');
+  const pathMarker = path.join(root, 'fake-path-executed.marker');
+  w71wFakeBinary(fakePathDir, 'codex', pathMarker);
+  const binMarker = path.join(root, 'explicit-bin-executed.marker');
+  const explicitCodex = w71wFakeBinary(path.join(root, 'bin'), 'codex', binMarker);
+  const iso = w71wIsoEnv(root, { prependPath: fakePathDir });
+  w71wRegisterThreads(iso.codexHome, [w71wUuidA]);
+  const unboundRollout = path.join(iso.codexHome, 'sessions', '2026', '01', '01', `rollout-2026-01-01T00-00-00-${w71wUuidC}.jsonl`);
+  w71wWriteText(unboundRollout, '{"id":"unbound"}\n');
+  const flatConfig = w71wFlatRaw({
+    executors: [
+      { id: 'codex', role: 'executor', wake: { kind: 'codex-queue', threadId: w71wUuidA, binaryPath: explicitCodex } },
+      { id: 'neko', role: 'executor' },
+    ],
+  });
+  flatConfig.stateDir = 'state';
+  const flatConfigPath = w71wWriteJson(path.join(root, 'teamwork.config.json'), flatConfig);
+  const flatStateDir = path.join(root, 'state', 'mailbox-watch');
+
+  const snapBefore = w71wTreeSnapshot(root);
+  const indexFile = path.join(root, '.git', 'index');
+  const indexStamp = () => ({ mtimeMs: fs.statSync(indexFile).mtimeMs, sha: w71wHash(fs.readFileSync(indexFile)) });
+  const indexBefore = indexStamp();
+  const pathBinStamp = w71wFileStamp(path.join(fakePathDir, w71wExe('codex')));
+  const explicitStamp = w71wFileStamp(explicitCodex);
+
+  const probe1 = w71wRunProbe(root, iso.env, ['--json']);
+  const probe2 = w71wRunProbe(root, iso.env, ['--json']);
+  assert.equal(probe1.status, 0, probe1.stderr || probe1.stdout);
+  assert.equal(probe2.status, 0, probe2.stderr || probe2.stdout);
+  assert.equal(probe1.stdout, probe2.stdout, '同状态两次 probe-wake 输出逐字节一致（无时间戳）');
+  const j1 = w71wParseJsonStdout(probe1);
+  assert.equal(j1.status, 'ok');
+  assert.equal(j1.readOnly, true);
+  assert.equal(j1.probed, 2);
+  assert.deepEqual(j1.items.map((item) => item.agent), ['codex', 'neko']);
+  assert.deepEqual(j1.skipped, []);
+  assert.equal(probe1.stdout.includes(w71wUuidC), false, '不含未绑定 rollout UUID');
+  assert.equal(String(probe1.stderr).includes(w71wUuidC), false);
+  assert.equal(fs.existsSync(pathMarker), false, 'PATH 中的 fake codex 从未被执行');
+  assert.equal(fs.existsSync(binMarker), false, '显式 fake codex 从未被执行');
+  assert.deepEqual(w71wFileStamp(path.join(fakePathDir, w71wExe('codex'))), pathBinStamp);
+  assert.deepEqual(w71wFileStamp(explicitCodex), explicitStamp);
+
+  assert.deepEqual(w71wTreeSnapshot(root), snapBefore, 'probe-wake 严格只读：文件树/内容/mtime 不变');
+  assert.deepEqual(indexStamp(), indexBefore, '.git/index mtime/字节不变');
+  assert.equal(fs.existsSync(flatStateDir), false, '未创建 stateDir');
+  assert.equal(fs.existsSync(path.join(root, 'state')), false);
+  assert.equal(fs.existsSync(wakeW.wakeDirFor(flatStateDir)), false, '未创建 wake/');
+  assert.equal(fs.existsSync(wakeW.wakePushLockPathFor(flatStateDir, 'task', 'neko')), false);
+
+  // records：.tmp 不计入损坏；损坏 .json 只卡 push 相关候选；他人 inflight 不阻断本 agent
+  const recordsDir = wakeW.wakeRecordsDirFor(flatStateDir);
+  fs.mkdirSync(recordsDir, { recursive: true });
+  w71wWriteText(path.join(recordsDir, `${w71wNf('c1')}.json.123.abc.tmp`), '{broken');
+  const onlyTmp = w71wParseJsonStdout(w71wRunProbe(root, iso.env, ['--json']));
+  const nekoTmp = onlyTmp.items.find((item) => item.agent === 'neko');
+  assert.equal(nekoTmp.switchPreview['codex-queue'].allowed, true, '.tmp 不计入损坏计数');
+  assert.equal(nekoTmp.switchPreview['command-argv'].allowed, true);
+
+  w71wWriteText(path.join(recordsDir, 'bad.json'), '{broken');
+  const withBad = w71wParseJsonStdout(w71wRunProbe(root, iso.env, ['--json']));
+  const nekoBad = withBad.items.find((item) => item.agent === 'neko');
+  assert.equal(nekoBad.switchPreview['session-wait'].allowed, true, '纯 session-wait 候选不受损坏账本影响');
+  assert.equal(nekoBad.switchPreview['manual-pending'].allowed, true, 'manual-pending 候选不受损坏账本影响');
+  assert.equal(nekoBad.switchPreview['codex-queue'].allowed, false);
+  assert.ok(nekoBad.switchPreview['codex-queue'].blockers.includes('WAKE_SWITCH_RECORDS_UNREADABLE'));
+  assert.equal(nekoBad.switchPreview['command-argv'].allowed, false);
+  assert.ok(nekoBad.switchPreview['command-argv'].blockers.includes('WAKE_SWITCH_RECORDS_UNREADABLE'));
+  const codexBad = withBad.items.find((item) => item.agent === 'codex');
+  assert.equal(codexBad.switchPreview['session-wait'].allowed, false, '当前为 push 时 session-wait 候选也受损坏账本阻断');
+  assert.ok(codexBad.switchPreview['session-wait'].blockers.includes('WAKE_SWITCH_RECORDS_UNREADABLE'));
+
+  fs.rmSync(path.join(recordsDir, 'bad.json'), { force: true });
+  fs.rmSync(path.join(recordsDir, `${w71wNf('c1')}.json.123.abc.tmp`), { force: true });
+  w71wWriteJson(path.join(recordsDir, `${w71wNf('c2')}.json`), {
+    v: 1, notificationId: w71wNf('c2'), agent: 'codex', mode: 'task', status: 'inflight', spawnAt: Date.now(),
+  });
+  const withInflight = w71wParseJsonStdout(w71wRunProbe(root, iso.env, ['--json']));
+  const codexInflight = withInflight.items.find((item) => item.agent === 'codex');
+  const nekoInflight = withInflight.items.find((item) => item.agent === 'neko');
+  assert.ok(codexInflight.switchPreview['command-argv'].blockers.includes('WAKE_SWITCH_INFLIGHT_PUSH'));
+  assert.equal(nekoInflight.switchPreview['codex-queue'].blockers.includes('WAKE_SWITCH_INFLIGHT_PUSH'), false, '他人 agent 的 inflight 不阻断本 agent');
+  assert.equal(nekoInflight.switchPreview['codex-queue'].allowed, true);
+  fs.rmSync(path.join(recordsDir, `${w71wNf('c2')}.json`), { force: true });
+
+  // ---- (b) 联邦夹具 ----
+  const fedRoot = w71wTemp(t, 'w71w-f16-fed-');
+  w71wInitGit(fedRoot);
+  const fedFakePath = path.join(fedRoot, 'fake-path');
+  w71wFakeBinary(fedFakePath, 'codex');
+  const fedIso = w71wIsoEnv(fedRoot, { prependPath: fedFakePath });
+  w71wRegisterThreads(fedIso.codexHome, [w71wUuidA]);
+  const fedRaw = {
+    machines: [
+      {
+        id: 'alpha',
+        host: os.hostname(),
+        agents: [
+          { id: 'boss', role: 'coordinator' },
+          { id: 'neko', role: 'executor' },
+          { id: 'remote1', role: 'executor', host: 'w71w-other-host-xyz' },
+        ],
+      },
+      {
+        id: 'beta',
+        host: 'w71w-other-host-xyz',
+        agents: [
+          { id: 'boss2', role: 'coordinator' },
+          { id: 'puma', role: 'executor' },
+        ],
+      },
+    ],
+  };
+  const fedConfigPath = w71wWriteJson(path.join(fedRoot, 'teamwork.config.json'), fedRaw);
+  const fedProbe = w71wRunProbe(fedRoot, fedIso.env, ['--json']);
+  assert.equal(fedProbe.status, 0, fedProbe.stderr || fedProbe.stdout);
+  const fedJson = w71wParseJsonStdout(fedProbe);
+  assert.equal(fedJson.probed, 1);
+  assert.deepEqual(fedJson.items.map((item) => item.agent), ['neko']);
+  assert.deepEqual(fedJson.skipped, [{ agent: 'remote1', reason: 'non-local-executor' }], 'skipped 只列本机域远端 executor');
+  const fedNeko = fedJson.items[0];
+  assert.equal(fedJson.items.some((item) => item.agent === 'puma'), false);
+  const fedBindCommand = fedNeko.advisory.nextCommands.find((line) => line.includes('bind-wake'));
+  assert.ok(fedBindCommand, '联邦未配置成员且宿主 codex 可用时 nextCommands 应含 bind-wake 命令');
+  assert.ok(fedBindCommand.includes('--kind codex-queue'));
+  assert.ok(fedBindCommand.includes('--thread-id <THREAD_ID>'));
+  assert.ok(fedBindCommand.includes('--restart'));
+  assert.ok(fedBindCommand.includes(`--work-root "${fedRoot}"`));
+  assert.ok(fedBindCommand.includes(`--config "${fedConfigPath}"`));
+
+  // --agent 过滤时 skipped 当前实现仍列本机域远端 executor
+  const fedFiltered = w71wRunProbe(fedRoot, fedIso.env, ['--agent', 'neko', '--json']);
+  assert.equal(fedFiltered.status, 0, fedFiltered.stderr);
+  const fedFilteredJson = w71wParseJsonStdout(fedFiltered);
+  assert.equal(fedFilteredJson.probed, 1);
+  assert.deepEqual(fedFilteredJson.skipped, [{ agent: 'remote1', reason: 'non-local-executor' }]);
+
+  // 本机域远端 executor / 他机成员带 --agent 均拒
+  for (const agent of ['remote1', 'puma', 'boss']) {
+    const res = w71wRunProbe(fedRoot, fedIso.env, ['--agent', agent]);
+    assert.equal(res.status, 1, `--agent ${agent} 应被拒`);
+    assert.equal(res.stdout, '');
+    assert.equal(w71wStderrFirstLine(res), 'watch_error=WATCH_BAD_ARGS');
+  }
+
+  // 实际执行联邦 probe 输出的 bind-wake 命令模板（替换 <THREAD_ID>，去掉 --restart 避免拉起真实 worker）
+  const tokens = w71wTokenizeCommand(fedBindCommand)
+    .map((token) => (token === '<THREAD_ID>' ? w71wUuidA : token))
+    .filter((token) => token !== '--restart');
+  assert.equal(tokens[0], 'node');
+  assert.deepEqual(tokens.slice(2, 4), ['bind-wake', '--agent']);
+  const fedBindRes = spawnSync(process.execPath, tokens.slice(1), {
+    cwd: fedRoot, env: fedIso.env, encoding: 'utf8', shell: false, windowsHide: true, timeout: 60_000,
+  });
+  assert.equal(fedBindRes.status, 0, fedBindRes.stderr || fedBindRes.stdout);
+  const fedBindJson = w71wParseJsonStdout(fedBindRes, '联邦 bind-wake');
+  assert.equal(fedBindJson.status, 'switched');
+  assert.equal(fedBindJson.kind, 'codex-queue');
+  assert.equal(fedBindJson.targetCheck, 'filesystem-exact');
+  assert.equal(fedBindJson.targetVerified, true);
+  const fedWritten = w71wReadJson(fedConfigPath);
+  assert.equal(fedWritten.machines[0].agents[1].wake.kind, 'codex-queue');
+  assert.equal(fedWritten.machines[0].agents[1].wake.threadId, w71wUuidA);
+  assert.deepEqual(fedWritten.machines[1], fedRaw.machines[1], '他机段逐字段不变');
+
+  // 本机 host 未在 machines 登记：probe 无 --agent → WAKE_PROBE_CONFIG_INVALID
+  const unregRoot = w71wTemp(t, 'w71w-f16-unreg-');
+  w71wInitGit(unregRoot);
+  const unregIso = w71wIsoEnv(unregRoot);
+  w71wWriteJson(path.join(unregRoot, 'teamwork.config.json'), {
+    machines: [{
+      id: 'gamma',
+      host: 'w71w-unregistered-host',
+      agents: [{ id: 'boss2', role: 'coordinator' }, { id: 'puma', role: 'executor' }],
+    }],
+  });
+  const unregProbe = w71wRunProbe(unregRoot, unregIso.env, ['--json']);
+  assert.equal(unregProbe.status, 1);
+  assert.equal(unregProbe.stdout, '', '未登记本机 host 绝不返回假空 items');
+  assert.equal(w71wStderrFirstLine(unregProbe), 'watch_error=WAKE_PROBE_CONFIG_INVALID');
+  const unregAgent = w71wRunProbe(unregRoot, unregIso.env, ['--agent', 'puma']);
+  assert.equal(unregAgent.status, 1);
+  assert.equal(unregAgent.stdout, '');
+  assert.equal(w71wStderrFirstLine(unregAgent), 'watch_error=WATCH_BAD_ARGS');
+});
+
+// ---------------------------------------------------------------------------
+// 17. probe-wake 单项 status 失败容错、advisory 决策表、nextCommands 与 TEAMWORK_CONFIG
+// ---------------------------------------------------------------------------
+test('v0.7.1 17 probe-wake 单项 status 失败容错、四种 advisory reasonCode、upgradeOptions/nextCommands 与 TEAMWORK_CONFIG', (t) => {
+  const repo = w71wRepo(t, { prefix: 'w71w-f17-' });
+  const fakePathDir = path.join(repo.root, 'fake-path');
+  w71wFakeBinary(fakePathDir, 'codex');
+  const iso = w71wIsoEnv(repo.root, { prependPath: fakePathDir });
+  w71wRegisterThreads(iso.codexHome, [w71wUuidA]);
+  const readyBin = w71wFakeBinary(path.join(repo.root, 'iso', 'tools'), 'ready-tool');
+  const missingBin = path.join(repo.root, 'iso', 'tools', w71wExe('missing-tool'));
+  const codexBin = w71wFakeBinary(path.join(repo.root, 'iso', 'tools'), 'codex-bin');
+  const raw = {
+    stateDir: 'state',
+    agents: [
+      { id: 'boss', role: 'coordinator', host: os.hostname() },
+      { id: 'a-unconf', role: 'executor' },
+      { id: 'b-sw', role: 'executor', wake: { kind: 'session-wait' } },
+      { id: 'c-mp', role: 'executor', wake: { kind: 'manual-pending' } },
+      { id: 'd-ready', role: 'executor', wake: w71wCmdWake(readyBin, { threadId: 'ReadyTok' }) },
+      { id: 'e-bad', role: 'executor', wake: w71wCmdWake(missingBin, { threadId: 'BadTok' }) },
+      { id: 'f-codex', role: 'executor', wake: { kind: 'codex-queue', threadId: w71wUuidA, binaryPath: codexBin } },
+    ],
+  };
+  const configPath = w71wWriteJson(repo.configPath, raw);
+  const stateDir = path.join(repo.root, 'state', 'mailbox-watch');
+  fs.mkdirSync(stateDir, { recursive: true });
+  w71wWriteText(path.join(stateDir, 'task-e-bad.json'), '{broken', 'utf8');
+
+  const probeRes = w71wRunProbe(repo.root, iso.env, ['--json']);
+  assert.equal(probeRes.status, 0, '单项 status 失败整体仍退出 0');
+  const report = w71wParseJsonStdout(probeRes);
+  assert.deepEqual(Object.keys(report), ['status', 'readOnly', 'mainRoot', 'configPath', 'stateDir', 'probed', 'items', 'skipped']);
+  assert.equal(report.probed, 6);
+  assert.deepEqual(report.items.map((item) => item.agent), ['a-unconf', 'b-sw', 'c-mp', 'd-ready', 'e-bad', 'f-codex']);
+  for (const item of report.items) {
+    assert.deepEqual(Object.keys(item), ['agent', 'mode', 'current', 'runtime', 'health', 'switchPreview', 'capabilities', 'advisory']);
+    assert.deepEqual(Object.keys(item.current), ['kind', 'category', 'backend', 'waitExpected', 'explicit', 'threadIdPrefix']);
+    assert.deepEqual(Object.keys(item.runtime), ['workerRunning', 'waitObserved', 'aliveWaitCount', 'statusOk', 'error']);
+    assert.deepEqual(Object.keys(item.switchPreview), ['session-wait', 'manual-pending', 'codex-queue', 'command-argv']);
+    assert.deepEqual(item.capabilities.map((cap) => cap.kind), ['session-wait', 'manual-pending', 'codex-queue', 'command-argv']);
+    for (const cap of item.capabilities) {
+      assert.deepEqual(Object.keys(cap), ['kind', 'category', 'driver', 'hostCapable', 'needsEndpointSelfReport', 'requiresExplicitBinaryPath', 'currentlyBound', 'detail']);
+    }
+  }
+
+  const byAgent = Object.fromEntries(report.items.map((item) => [item.agent, item]));
+  // 单项 status 失败容错
+  assert.deepEqual(byAgent['e-bad'].runtime.workerRunning, null);
+  assert.deepEqual(byAgent['e-bad'].runtime.waitObserved, null);
+  assert.deepEqual(byAgent['e-bad'].runtime.aliveWaitCount, null);
+  assert.equal(byAgent['e-bad'].runtime.statusOk, false);
+  assert.equal(typeof byAgent['e-bad'].runtime.error, 'string');
+  assert.ok(byAgent['e-bad'].runtime.error.length > 0);
+  assert.equal(byAgent['a-unconf'].runtime.statusOk, true);
+  assert.equal(byAgent['a-unconf'].runtime.workerRunning, false);
+  assert.equal(byAgent['a-unconf'].runtime.waitObserved, false);
+  assert.equal(byAgent['a-unconf'].runtime.error, null);
+
+  const assertNextCommands = (item, { expectBindCodex, expectBindSessionWait, expectStatus }) => {
+    const commands = item.advisory.nextCommands;
+    assert.ok(commands.length > 0, `${item.agent}: nextCommands 恒非空`);
+    const hasBindCodex = commands.some((line) => line.includes('bind-wake') && line.includes('--kind codex-queue'));
+    const hasBindSessionWait = commands.some((line) => line.includes('bind-wake') && line.includes('--kind session-wait'));
+    const hasStatus = commands.some((line) => line.includes(' status --mode task '));
+    assert.equal(hasBindCodex, expectBindCodex, `${item.agent}: bind codex-queue 命令`);
+    assert.equal(hasBindSessionWait, expectBindSessionWait, `${item.agent}: session-wait 回退命令`);
+    assert.equal(hasStatus, expectStatus, `${item.agent}: status 核对命令`);
+    assert.equal(commands.some((line) => line.includes('<自报')), false, '占位统一为 <THREAD_ID>');
+    for (const line of commands) {
+      if (!line.startsWith('node ')) continue;
+      assert.ok(line.includes(`--config "${configPath}"`), line);
+      assert.ok(line.includes(`--state-dir "${stateDir}"`), line);
+      assert.ok(line.includes(`--work-root "${repo.root}"`), line);
+      if (line.includes('--thread-id')) {
+        assert.ok(line.includes('--thread-id <THREAD_ID>'), line);
+        assert.equal(w71wTokenizeCommand(line).includes('<THREAD_ID>'), true);
+      }
+    }
+  };
+
+  // 四种 advisory.reasonCode
+  assert.equal(byAgent['a-unconf'].advisory.reasonCode, 'unconfigured-default-session-wait');
+  assert.equal(byAgent['a-unconf'].advisory.recommendedKind, 'session-wait');
+  assert.equal(byAgent['a-unconf'].advisory.fallbackKind, 'session-wait');
+  assert.equal(byAgent['a-unconf'].advisory.keepCurrent, true);
+  assert.equal(byAgent['a-unconf'].advisory.upgradeOptions.length, 1);
+  assert.equal(byAgent['a-unconf'].advisory.upgradeOptions[0].kind, 'codex-queue');
+  assert.ok(byAgent['a-unconf'].advisory.upgradeOptions[0].prerequisite.includes('<THREAD_ID>'));
+  assertNextCommands(byAgent['a-unconf'], { expectBindCodex: true, expectBindSessionWait: false, expectStatus: false });
+
+  assert.equal(byAgent['b-sw'].advisory.reasonCode, 'explicit-session-wait');
+  assert.equal(byAgent['b-sw'].advisory.recommendedKind, 'session-wait');
+  assert.equal(byAgent['b-sw'].advisory.fallbackKind, 'session-wait');
+  assertNextCommands(byAgent['b-sw'], { expectBindCodex: true, expectBindSessionWait: false, expectStatus: false });
+
+  assert.equal(byAgent['c-mp'].advisory.reasonCode, 'explicit-manual-pending');
+  assert.equal(byAgent['c-mp'].advisory.recommendedKind, 'manual-pending');
+  assert.equal(byAgent['c-mp'].advisory.recommendedCategory, 'manual');
+  assert.equal(byAgent['c-mp'].advisory.fallbackKind, 'manual-pending');
+  assertNextCommands(byAgent['c-mp'], { expectBindCodex: true, expectBindSessionWait: false, expectStatus: false });
+
+  assert.equal(byAgent['d-ready'].advisory.reasonCode, 'explicit-push-ready');
+  assert.equal(byAgent['d-ready'].advisory.recommendedKind, 'command-argv');
+  assert.equal(byAgent['d-ready'].advisory.fallbackKind, 'command-argv');
+  assert.equal(byAgent['d-ready'].health.binaryReady, true);
+  assert.equal(byAgent['d-ready'].health.targetReady, true);
+  assert.equal(byAgent['d-ready'].health.targetCheck, 'format-only');
+  assert.equal(byAgent['d-ready'].health.targetVerified, false);
+  assertNextCommands(byAgent['d-ready'], { expectBindCodex: true, expectBindSessionWait: false, expectStatus: false });
+
+  assert.equal(byAgent['e-bad'].advisory.reasonCode, 'explicit-push-not-ready');
+  assert.equal(byAgent['e-bad'].advisory.recommendedKind, 'command-argv', '显式 push 预检失败仍名册优先保持推荐 kind');
+  assert.equal(byAgent['e-bad'].advisory.recommendedCategory, 'push');
+  assert.equal(byAgent['e-bad'].advisory.keepCurrent, true);
+  assert.equal(byAgent['e-bad'].advisory.fallbackKind, 'session-wait');
+  assert.equal(byAgent['e-bad'].health.binaryReady, false);
+  assert.equal(byAgent['e-bad'].health.targetReady, true);
+  assertNextCommands(byAgent['e-bad'], { expectBindCodex: true, expectBindSessionWait: true, expectStatus: false });
+
+  assert.equal(byAgent['f-codex'].advisory.reasonCode, 'explicit-push-ready');
+  assert.equal(byAgent['f-codex'].advisory.recommendedKind, 'codex-queue');
+  assert.equal(byAgent['f-codex'].advisory.fallbackKind, 'codex-queue');
+  assert.equal(byAgent['f-codex'].health.binaryReady, true);
+  assert.equal(byAgent['f-codex'].health.targetReady, true);
+  assert.equal(byAgent['f-codex'].health.targetCheck, 'filesystem-exact');
+  assert.equal(byAgent['f-codex'].health.targetVerified, true);
+  assert.deepEqual(byAgent['f-codex'].advisory.upgradeOptions, [], '当前已是 codex-queue 不再建议升级');
+  assertNextCommands(byAgent['f-codex'], { expectBindCodex: false, expectBindSessionWait: false, expectStatus: true });
+
+  // TEAMWORK_CONFIG 指向自定义名册：不传 --config 也读取自定义文件与 stateDir
+  const customRaw = {
+    stateDir: 'custom-run',
+    agents: [
+      { id: 'boss', role: 'coordinator', host: os.hostname() },
+      { id: 'custom-exec', role: 'executor' },
+    ],
+  };
+  const customPath = w71wWriteJson(path.join(repo.root, 'custom-teamwork.json'), customRaw);
+  const customRes = w71wRunProbe(repo.root, { ...iso.env, TEAMWORK_CONFIG: customPath }, ['--json']);
+  assert.equal(customRes.status, 0, customRes.stderr || customRes.stdout);
+  const customJson = w71wParseJsonStdout(customRes);
+  assert.equal(customJson.configPath, path.resolve(customPath));
+  assert.equal(customJson.stateDir, path.resolve(repo.root, 'custom-run', 'mailbox-watch'));
+  assert.deepEqual(customJson.items.map((item) => item.agent), ['custom-exec']);
+  assert.equal(customJson.items[0].runtime.statusOk, true, 'status 子进程使用自定义 --config');
+});
+
+// ---------------------------------------------------------------------------
+// 18. bind-wake 参数预检矩阵
+// ---------------------------------------------------------------------------
+test('v0.7.1 18 bind-wake 参数预检矩阵：全部 WATCH_BAD_ARGS、退出 1、stdout 空、config/AGENTS 不变', (t) => {
+  const repo = w71wRepo(t, { prefix: 'w71w-f18-' });
+  const iso = w71wIsoEnv(repo.root);
+  const bin = w71wFakeBinary(path.join(repo.root, 'iso', 'tools'), 'tool');
+  const raw = w71wFlatRaw({
+    executors: [
+      { id: 'neko', role: 'executor' },
+      { id: 'puma', role: 'executor', host: 'w71w-remote-host' },
+    ],
+  });
+  w71wWriteJson(repo.configPath, raw);
+  const agentsPath = path.join(repo.root, 'AGENTS.md');
+  w71wWriteText(agentsPath, '# baseline agents\n');
+  const configBefore = w71wFileStamp(repo.configPath);
+  const agentsBefore = w71wFileStamp(agentsPath);
+  const cp = repo.configPath;
+  const wr = repo.root;
+  const wr2 = path.join(repo.root, 'state-work');
+  fs.mkdirSync(wr2, { recursive: true });
+  const base = ['bind-wake', '--agent', 'neko', '--kind', 'session-wait', '--config', cp, '--work-root', wr];
+
+  const cases = [
+    ['缺 --agent', ['bind-wake', '--kind', 'session-wait', '--config', cp, '--work-root', wr]],
+    ['缺 --kind', ['bind-wake', '--agent', 'neko', '--config', cp, '--work-root', wr]],
+    ['coordinator 目标', ['bind-wake', '--agent', 'boss', '--kind', 'session-wait', '--config', cp, '--work-root', wr]],
+    ['未知 agent', ['bind-wake', '--agent', 'ghost', '--kind', 'session-wait', '--config', cp, '--work-root', wr]],
+    ['非本机 executor', ['bind-wake', '--agent', 'puma', '--kind', 'session-wait', '--config', cp, '--work-root', wr]],
+    ['--kind bogus', ['bind-wake', '--agent', 'neko', '--kind', 'bogus', '--config', cp, '--work-root', wr]],
+    ['非 push 带 --thread-id', [...base, '--thread-id', 'Tok1']],
+    ['非 push 带 --binary-path', [...base, '--binary-path', bin]],
+    ['非 push 带 --argv-template', [...base, '--argv-template', JSON.stringify(w71wTemplate)]],
+    ['非 push 带 --extra-args', [...base, '--extra-args', '["--x"]']],
+    ['push 缺 --thread-id', ['bind-wake', '--agent', 'neko', '--kind', 'command-argv', '--config', cp, '--work-root', wr]],
+    ['command-argv --binary-path auto', ['bind-wake', '--agent', 'neko', '--kind', 'command-argv', '--thread-id', 'T1', '--binary-path', 'auto', '--argv-template', JSON.stringify(w71wTemplate), '--config', cp, '--work-root', wr]],
+    ['--argv-template 非 JSON', ['bind-wake', '--agent', 'neko', '--kind', 'command-argv', '--thread-id', 'T1', '--binary-path', bin, '--argv-template', 'notjson', '--config', cp, '--work-root', wr]],
+    ['--argv-template 非数组', ['bind-wake', '--agent', 'neko', '--kind', 'command-argv', '--thread-id', 'T1', '--binary-path', bin, '--argv-template', '{"a":1}', '--config', cp, '--work-root', wr]],
+    ['--extra-args 非数组', ['bind-wake', '--agent', 'neko', '--kind', 'command-argv', '--thread-id', 'T1', '--binary-path', bin, '--argv-template', JSON.stringify(w71wTemplate), '--extra-args', '{"a":1}', '--config', cp, '--work-root', wr]],
+    ['--extra-args 非 JSON', ['bind-wake', '--agent', 'neko', '--kind', 'command-argv', '--thread-id', 'T1', '--binary-path', bin, '--argv-template', JSON.stringify(w71wTemplate), '--extra-args', 'nope', '--config', cp, '--work-root', wr]],
+    ['--restart=true', [...base, '--restart=true']],
+    ['--json=1', [...base, '--json=1']],
+    ['重复 --kind', [...base, '--kind', 'session-wait']],
+    ['重复 --agent', [...base, '--agent', 'neko']],
+    ['吞 flag --thread-id --restart', ['bind-wake', '--agent', 'neko', '--kind', 'codex-queue', '--thread-id', '--restart', '--config', cp, '--work-root', wr]],
+    ['--force', [...base, '--force']],
+    ['--apply', [...base, '--apply']],
+    ['--brief', [...base, '--brief']],
+    ['--host 含空格', [...base, '--host', 'bad host']],
+    ['--host 含换行', [...base, '--host', 'bad\nhost']],
+    ['--host 含 *', [...base, '--host', 'bad*host']],
+    ['--host 空值', [...base, '--host', '']],
+    ['未知 flag', [...base, '--unknown']],
+    ['--config= 空', ['bind-wake', '--agent', 'neko', '--kind', 'session-wait', '--config=', '--work-root', wr]],
+    ['push --thread-id 空', ['bind-wake', '--agent', 'neko', '--kind', 'command-argv', '--thread-id', '', '--config', cp, '--work-root', wr]],
+    ['--work-root 空', ['bind-wake', '--agent', 'neko', '--kind', 'session-wait', '--config', cp, '--work-root=']],
+    ['--agent 重复带值', [...base, '--agent=']],
+  ];
+
+  for (const [label, args] of cases) {
+    const res = w71wRunCli(w71wWatchScript, args, { cwd: repo.root, env: iso.env });
+    assert.equal(res.status, 1, `${label}: 退出码应为 1\nargs=${JSON.stringify(args)}\nstdout=${res.stdout}\nstderr=${res.stderr}`);
+    assert.equal(res.stdout, '', `${label}: 失败路径 stdout 必为空`);
+    assert.equal(w71wStderrFirstLine(res), 'watch_error=WATCH_BAD_ARGS', `${label}: ${res.stderr}`);
+    assert.deepEqual(w71wFileStamp(repo.configPath), configBefore, `${label}: config 不变`);
+    assert.deepEqual(w71wFileStamp(agentsPath), agentsBefore, `${label}: AGENTS 不变`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 19. 位置边界、BOM/CRLF/$comment/threadId 规范化与联邦本机段写回
+// ---------------------------------------------------------------------------
+test('v0.7.1 19 bind-wake 位置边界、重复 id、BOM/CRLF/$comment/threadId 规范化与联邦本机段写回', async (t) => {
+  // A. raw 目标 2 条重复 id → WAKE_BIND_CONFIG_INVALID
+  {
+    const repo = w71wRepo(t, { prefix: 'w71w-f19a-' });
+    const iso = w71wIsoEnv(repo.root);
+    const dupRaw = {
+      agents: [
+        { id: 'boss', role: 'coordinator', host: os.hostname() },
+        { id: 'neko', role: 'executor' },
+        { id: 'neko', role: 'executor' },
+      ],
+    };
+    const dupPath = w71wWriteJson(path.join(repo.root, 'dup-config.json'), dupRaw);
+    const before = w71wFileStamp(dupPath);
+    const res = w71wRunCli(w71wWatchScript, [
+      'bind-wake', '--agent', 'neko', '--kind', 'session-wait', '--config', dupPath, '--work-root', repo.root,
+    ], { cwd: repo.root, env: iso.env });
+    assert.equal(res.status, 1);
+    assert.equal(res.stdout, '');
+    assert.equal(w71wStderrFirstLine(res), 'watch_error=WAKE_BIND_CONFIG_INVALID');
+    assert.deepEqual(w71wFileStamp(dupPath), before, '重复 id 配置零写盘');
+  }
+
+  // B. 路径位置边界：越出 mainRoot 拒绝、mainRoot 内 ..foo 与自定义文件名允许
+  {
+    const repo = w71wRepo(t, { prefix: 'w71w-f19b-' });
+    const iso = w71wIsoEnv(repo.root);
+    for (const argsConfig of [
+      path.join(repo.root, '..', 'w71w-never-outside-config.json'),
+      path.join(repo.root, '..', 'w71w-sibling', 'teamwork.config.json'),
+      repo.root,
+    ]) {
+      const res = w71wRunCli(w71wWatchScript, [
+        'bind-wake', '--agent', 'neko', '--kind', 'session-wait', '--config', argsConfig, '--work-root', repo.root,
+      ], { cwd: repo.root, env: iso.env });
+      assert.equal(res.status, 1, argsConfig);
+      assert.equal(res.stdout, '');
+      assert.equal(w71wStderrFirstLine(res), 'watch_error=WAKE_BIND_CONFIG_INVALID', argsConfig);
+    }
+
+    const dotDotFooDir = path.join(repo.root, '..foo');
+    const dotDotFooConfig = w71wWriteJson(path.join(dotDotFooDir, 'teamwork.config.json'), w71wFlatRaw({
+      executors: [{ id: 'neko', role: 'executor' }],
+    }));
+    const dotRes = w71wRunCli(w71wWatchScript, [
+      'bind-wake', '--agent', 'neko', '--kind', 'manual-pending', '--config', dotDotFooConfig, '--work-root', repo.root,
+    ], { cwd: repo.root, env: iso.env });
+    assert.equal(dotRes.status, 0, `mainRoot/..foo 合法不应误拒：${dotRes.stderr || dotRes.stdout}`);
+    const dotJson = w71wParseJsonStdout(dotRes);
+    assert.equal(dotJson.status, 'switched');
+    assert.equal(dotJson.kind, 'manual-pending');
+    assert.equal(dotJson.configPath, path.resolve(dotDotFooConfig));
+    assert.equal(w71wReadJson(dotDotFooConfig).agents[1].wake.kind, 'manual-pending');
+    assert.equal(fs.existsSync(path.join(repo.root, 'teamwork.config.json')), false, '不写默认名册');
+
+    // 自定义文件名：只改该文件，不创建默认 teamwork.config.json
+    const customRaw = w71wFlatRaw({ executors: [{ id: 'neko', role: 'executor' }] });
+    const customPath = w71wWriteJson(path.join(repo.root, 'custom-teamwork.json'), customRaw);
+    const customRes = w71wRunCli(w71wWatchScript, [
+      'bind-wake', '--agent', 'neko', '--kind', 'manual-pending', '--config', customPath, '--work-root', repo.root,
+    ], { cwd: repo.root, env: iso.env });
+    assert.equal(customRes.status, 0, customRes.stderr || customRes.stdout);
+    const customJson = w71wParseJsonStdout(customRes);
+    assert.equal(customJson.status, 'switched');
+    assert.equal(customJson.configPath, path.resolve(customPath));
+    assert.equal(w71wReadJson(customPath).agents[1].wake.kind, 'manual-pending');
+    assert.equal(fs.existsSync(path.join(repo.root, 'teamwork.config.json')), false, '不创建/不改默认名册');
+    assert.ok(customJson.nextCommands.some((line) => line.includes('ensure') && line.includes(`--config "${path.resolve(customPath)}"`)), JSON.stringify(customJson.nextCommands));
+    assert.ok(customJson.nextCommands.every((line) => !line.startsWith('node ') || line.includes(`--work-root "${repo.root}"`)));
+
+    // 自定义文件名 + 进程内 --restart（注入 spawnSyncImpl 避免真实拉起 worker）：stop/ensure 均传自定义 --config
+    const calls = [];
+    const fakeSpawn = (cmd, argv, opts) => {
+      calls.push({ cmd, argv, opts });
+      if (argv[1] === 'stop') return { status: 0, stdout: '{"status":"stop_requested"}', stderr: '' };
+      if (argv[1] === 'ensure') {
+        return { status: 0, stdout: JSON.stringify({ status: 'started', pid: 4242, agent: 'neko', mode: 'task', spawned: true }), stderr: '' };
+      }
+      return { status: 1, stdout: '', stderr: 'unexpected' };
+    };
+    const toolBin = w71wFakeBinary(path.join(repo.root, 'iso', 'tools'), 'tool19');
+    const out = [];
+    const restartCode = await watchW.runBindWakeCommand([
+      'bind-wake', '--agent', 'neko', '--kind', 'command-argv', '--thread-id', 'RestartTok',
+      '--binary-path', toolBin, '--argv-template', JSON.stringify(w71wTemplate),
+      '--config', customPath, '--work-root', repo.root, '--restart',
+    ], { spawnSyncImpl: fakeSpawn, stdoutWrite: (text) => out.push(text) });
+    assert.equal(restartCode, 0);
+    const restartJson = JSON.parse(out.join(''));
+    assert.equal(restartJson.status, 'switched');
+    assert.equal(restartJson.restart.ran, true);
+    assert.equal(restartJson.restart.ensured, true);
+    assert.equal(restartJson.restart.ensureStatus, 'started');
+    assert.equal(restartJson.workerRestartRequired, false);
+    assert.deepEqual(calls.map((call) => call.argv[1]), ['stop', 'ensure']);
+    for (const call of calls) {
+      assert.ok(call.argv.includes('--config'));
+      assert.equal(call.argv[call.argv.indexOf('--config') + 1], path.resolve(customPath));
+      assert.equal(call.argv[call.argv.indexOf('--work-root') + 1], repo.root);
+      assert.equal(call.opts.shell ?? false, false);
+    }
+    assert.equal(w71wReadJson(customPath).agents[1].wake.kind, 'command-argv');
+    assert.equal(fs.existsSync(path.join(repo.root, 'teamwork.config.json')), false);
+  }
+
+  // C. BOM/CRLF/$comment/threadId 规范化
+  {
+    const repo = w71wRepo(t, { prefix: 'w71w-f19c-' });
+    const iso = w71wIsoEnv(repo.root);
+    w71wRegisterThreads(iso.codexHome, [w71wUuidA, w71wUuidB]);
+    const codexBin = w71wFakeBinary(path.join(repo.root, 'iso', 'tools'), 'codex');
+    const rawC = {
+      agents: [
+        { id: 'boss', role: 'coordinator', host: os.hostname() },
+        { id: 'neko', role: 'executor', wake: { kind: 'codex-queue', threadId: w71wUuidA.toUpperCase(), binaryPath: codexBin, $comment: 'keep-comment' } },
+      ],
+    };
+    const bomCrlf = `\uFEFF${JSON.stringify(rawC, null, 4).replace(/\n/g, '\r\n')}`;
+    fs.writeFileSync(repo.configPath, bomCrlf, 'utf8');
+    assert.equal(fs.readFileSync(repo.configPath, 'utf8').charCodeAt(0), 0xFEFF);
+    assert.ok(fs.readFileSync(repo.configPath, 'utf8').includes('\r\n'));
+    w71wWriteText(path.join(repo.root, 'AGENTS.md'), '# base\n');
+
+    const sameKind = w71wRunCli(w71wWatchScript, [
+      'bind-wake', '--agent', 'neko', '--kind', 'codex-queue', '--thread-id', w71wUuidB.toUpperCase(),
+      '--config', repo.configPath, '--work-root', repo.root,
+    ], { cwd: repo.root, env: iso.env });
+    assert.equal(sameKind.status, 0, sameKind.stderr || sameKind.stdout);
+    const sameJson = w71wParseJsonStdout(sameKind);
+    assert.equal(sameJson.status, 'bound');
+    assert.equal(sameJson.previousKind, 'codex-queue');
+    assert.equal(sameJson.kind, 'codex-queue');
+    assert.equal(sameJson.targetCheck, 'filesystem-exact');
+    assert.equal(sameJson.targetVerified, true);
+    const writtenText = fs.readFileSync(repo.configPath, 'utf8');
+    assert.notEqual(writtenText.charCodeAt(0), 0xFEFF, '写回无 BOM');
+    assert.equal(writtenText.includes('\r'), false, '写回 LF 无 CR');
+    const writtenRaw = JSON.parse(writtenText);
+    assert.equal(writtenText, `${JSON.stringify(writtenRaw, null, 2)}\n`, '2 空格缩进 JSON + 尾换行');
+    const writtenWake = writtenRaw.agents[1].wake;
+    assert.equal(writtenWake.kind, 'codex-queue');
+    assert.equal(writtenWake.threadId, w71wUuidB, 'codex threadId 写盘小写');
+    assert.equal(writtenWake.$comment, 'keep-comment', '同 kind 保留非空 $comment');
+    assert.equal(writtenWake.binaryPath, codexBin, '同 kind 继承旧 binaryPath');
+
+    // 跨 kind → command-argv：threadId 原大小写、不继承 $comment/旧 extraArgs
+    const toolBin = w71wFakeBinary(path.join(repo.root, 'iso', 'tools'), 'tool19c');
+    const cross = w71wRunCli(w71wWatchScript, [
+      'bind-wake', '--agent', 'neko', '--kind', 'command-argv', '--thread-id', 'MixedCase_ID',
+      '--binary-path', toolBin, '--argv-template', JSON.stringify(w71wTemplate),
+      '--config', repo.configPath, '--work-root', repo.root,
+    ], { cwd: repo.root, env: iso.env });
+    assert.equal(cross.status, 0, cross.stderr || cross.stdout);
+    const crossJson = w71wParseJsonStdout(cross);
+    assert.equal(crossJson.status, 'switched');
+    assert.equal(crossJson.previousKind, 'codex-queue');
+    assert.equal(crossJson.kind, 'command-argv');
+    assert.equal(crossJson.targetCheck, 'format-only');
+    assert.equal(crossJson.targetVerified, false);
+    const crossRaw = w71wReadJson(repo.configPath);
+    const crossWake = crossRaw.agents[1].wake;
+    assert.equal(crossWake.threadId, 'MixedCase_ID', 'command-argv threadId 原大小写保留');
+    assert.equal(Object.prototype.hasOwnProperty.call(crossWake, '$comment'), false, '跨 kind 不继承旧 $comment');
+    assert.equal(Object.prototype.hasOwnProperty.call(crossWake, 'extraArgs'), false);
+    assert.equal(fs.readFileSync(repo.configPath, 'utf8').includes('\r'), false);
+
+    // 再跨 kind → manual-pending：wake 严格单键
+    const manual = w71wRunCli(w71wWatchScript, [
+      'bind-wake', '--agent', 'neko', '--kind', 'manual-pending',
+      '--config', repo.configPath, '--work-root', repo.root,
+    ], { cwd: repo.root, env: iso.env });
+    assert.equal(manual.status, 0, manual.stderr || manual.stdout);
+    assert.deepEqual(w71wReadJson(repo.configPath).agents[1].wake, { kind: 'manual-pending' });
+  }
+
+  // D. 联邦本机机器段写回：只改本机段，他机段 JSON 逐字段不变，AGENTS 按本机 machineId/scopeRel 更新
+  {
+    const fed = w71wRepo(t, { prefix: 'w71w-f19d-' });
+    const iso = w71wIsoEnv(fed.root);
+    const toolBin = w71wFakeBinary(path.join(fed.root, 'iso', 'tools'), 'fedtool');
+    const rawFed = {
+      machines: [
+        {
+          id: 'alpha',
+          host: os.hostname(),
+          agents: [
+            { id: 'boss', role: 'coordinator' },
+            { id: 'neko', role: 'executor' },
+          ],
+        },
+        {
+          id: 'beta',
+          host: 'w71w-other-host-xyz',
+          agents: [
+            { id: 'boss2', role: 'coordinator' },
+            { id: 'puma', role: 'executor' },
+          ],
+        },
+      ],
+    };
+    w71wWriteJson(fed.configPath, rawFed);
+    const res = w71wRunCli(w71wWatchScript, [
+      'bind-wake', '--agent', 'neko', '--kind', 'command-argv', '--thread-id', 'FedTok_1',
+      '--binary-path', toolBin, '--argv-template', JSON.stringify(w71wTemplate),
+      '--config', fed.configPath, '--work-root', fed.root,
+    ], { cwd: fed.root, env: iso.env });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    const json = w71wParseJsonStdout(res);
+    assert.equal(json.status, 'switched');
+    assert.equal(json.agentsUpdated, true);
+    const after = w71wReadJson(fed.configPath);
+    assert.deepEqual(after.machines[1], rawFed.machines[1], '他机机器段 JSON 深比较逐字段不变');
+    assert.equal(after.machines.length, 2);
+    assert.equal(after.machines[0].id, 'alpha');
+    assert.equal(after.machines[0].host, os.hostname());
+    assert.deepEqual(after.machines[0].agents[0], rawFed.machines[0].agents[0], '本机段其它成员不变');
+    assert.equal(after.machines[0].agents[1].wake.kind, 'command-argv');
+    assert.equal(after.machines[0].agents[1].wake.threadId, 'FedTok_1');
+    assert.equal(after.machines[0].agents[1].wake.binaryPath, toolBin);
+    assert.deepEqual(after.machines[0].agents[1].wake.argvTemplate, w71wTemplate);
+    const agentsText = fs.readFileSync(path.join(fed.root, 'AGENTS.md'), 'utf8');
+    assert.ok(agentsText.includes('机器域 alpha'), 'AGENTS 按本机 machineId 渲染');
+    assert.ok(agentsText.includes('agentTeamWork/alpha'), 'AGENTS 按本机 scopeRel 渲染');
+    assert.ok(agentsText.includes(`只能在 ${os.hostname()} 上行动`), 'AGENTS 含本机 host');
+  }
+
+  // E. 联邦本机 host 未登记：bind WATCH_BAD_ARGS、probe WAKE_PROBE_CONFIG_INVALID / WATCH_BAD_ARGS
+  {
+    const unreg = w71wRepo(t, { prefix: 'w71w-f19e-' });
+    const iso = w71wIsoEnv(unreg.root);
+    const unregRaw = {
+      machines: [{
+        id: 'gamma',
+        host: 'w71w-unregistered-host',
+        agents: [{ id: 'boss2', role: 'coordinator' }, { id: 'puma', role: 'executor' }],
+      }],
+    };
+    w71wWriteJson(unreg.configPath, unregRaw);
+    const before = w71wFileStamp(unreg.configPath);
+    const bindRes = w71wRunCli(w71wWatchScript, [
+      'bind-wake', '--agent', 'puma', '--kind', 'manual-pending', '--config', unreg.configPath, '--work-root', unreg.root,
+    ], { cwd: unreg.root, env: iso.env });
+    assert.equal(bindRes.status, 1);
+    assert.equal(bindRes.stdout, '');
+    assert.equal(w71wStderrFirstLine(bindRes), 'watch_error=WATCH_BAD_ARGS');
+    assert.deepEqual(w71wFileStamp(unreg.configPath), before);
+
+    const probeRes = w71wRunProbe(unreg.root, iso.env, ['--json']);
+    assert.equal(probeRes.status, 1);
+    assert.equal(probeRes.stdout, '');
+    assert.equal(w71wStderrFirstLine(probeRes), 'watch_error=WAKE_PROBE_CONFIG_INVALID');
+    const probeAgentRes = w71wRunProbe(unreg.root, iso.env, ['--agent', 'puma']);
+    assert.equal(probeAgentRes.status, 1);
+    assert.equal(probeAgentRes.stdout, '');
+    assert.equal(w71wStderrFirstLine(probeAgentRes), 'watch_error=WATCH_BAD_ARGS');
+  }
+});
+
+function w71wPidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+async function w71wWaitPidDead(pid, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!w71wPidAlive(pid)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return !w71wPidAlive(pid);
+}
+
+function w71wFindTmpFiles(root) {
+  const found = [];
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name === '.git') continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.name.endsWith('.tmp')) found.push(full);
+    }
+  };
+  walk(root);
+  return found;
+}
+
+function w71wSpawnAsync(script, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [script, ...args], {
+      cwd: options.cwd,
+      env: options.env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      shell: false,
+      windowsHide: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { /* ignore */ }
+    }, options.timeout ?? 25_000);
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      resolve({ status: code, signal, stdout, stderr });
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 20. bind-wake 预检与唯一性 fail-closed
+// ---------------------------------------------------------------------------
+test('v0.7.1 20 bind-wake 预检与唯一性 fail-closed：精确 UUID/干扰 rollout、.cmd 与不存在二进制分阶段、继承覆盖与跨 kind', (t) => {
+  const repo = w71wRepo(t, { prefix: 'w71w-f20-' });
+  const fakePathDir = path.join(repo.root, 'fake-path');
+  w71wFakeBinary(fakePathDir, 'codex');
+  const iso = w71wIsoEnv(repo.root, { prependPath: fakePathDir });
+  fs.mkdirSync(iso.codexHome, { recursive: true });
+  const codexBin = w71wFakeBinary(path.join(repo.root, 'iso', 'tools'), 'codex');
+  const toolBin = w71wFakeBinary(path.join(repo.root, 'iso', 'tools'), 'tool');
+  // 精确 rollout A（走 sessions 精确后缀核验，不经索引）与 mtime 更新的干扰 rollout C
+  const sessionsDayDir = path.join(iso.codexHome, 'sessions', '2026', '01', '01');
+  const rolloutA = path.join(sessionsDayDir, `rollout-2026-01-01T00-00-00-${w71wUuidA}.jsonl`);
+  w71wWriteText(rolloutA, '{"id":"target-a"}\n');
+  const interference = path.join(sessionsDayDir, `rollout-2026-01-01T00-00-01-${w71wUuidC}.jsonl`);
+  w71wWriteText(interference, '{"id":"interference"}\n');
+  const future = new Date(Date.now() + 60_000);
+  fs.utimesSync(interference, future, future);
+
+  const baseRaw = w71wFlatRaw({
+    executors: [
+      { id: 'neko', role: 'executor' },
+      { id: 'puma', role: 'executor' },
+      { id: 'raccoon', role: 'executor' },
+    ],
+  });
+  w71wWriteJson(repo.configPath, baseRaw);
+  const runBind = (args) => w71wRunCli(w71wWatchScript, ['bind-wake', ...args, '--config', repo.configPath, '--work-root', repo.root], { cwd: repo.root, env: iso.env });
+
+  // 绑 A 成功（精确 UUID，忽略 mtime 更新的干扰 rollout C）
+  const bindA = runBind(['--agent', 'neko', '--kind', 'codex-queue', '--thread-id', w71wUuidA.toUpperCase(), '--binary-path', codexBin]);
+  assert.equal(bindA.status, 0, bindA.stderr || bindA.stdout);
+  const bindAJson = w71wParseJsonStdout(bindA);
+  assert.equal(bindAJson.status, 'switched');
+  assert.equal(bindAJson.targetCheck, 'filesystem-exact');
+  assert.equal(bindAJson.targetVerified, true);
+  assert.equal(w71wReadJson(repo.configPath).agents[1].wake.threadId, w71wUuidA, 'codex threadId 写盘小写');
+
+  // 绑不存在 B：WAKE_THREAD_NOT_FOUND、零写、输出不含干扰 UUID C
+  const configStamp1 = w71wFileStamp(repo.configPath);
+  const agentsStamp1 = w71wFileStamp(path.join(repo.root, 'AGENTS.md'));
+  const bindB = runBind(['--agent', 'puma', '--kind', 'codex-queue', '--thread-id', w71wUuidB, '--binary-path', codexBin]);
+  assert.equal(bindB.status, 1);
+  assert.equal(bindB.stdout, '');
+  assert.equal(w71wStderrFirstLine(bindB), 'watch_error=WAKE_THREAD_NOT_FOUND');
+  assert.equal(bindB.stdout.includes(w71wUuidC), false);
+  assert.equal(String(bindB.stderr).includes(w71wUuidC), false, '绝不按 mtime 挑最新 rollout C');
+  assert.deepEqual(w71wFileStamp(repo.configPath), configStamp1);
+  assert.deepEqual(w71wFileStamp(path.join(repo.root, 'AGENTS.md')), agentsStamp1);
+
+  // 绑已被占用的 UUID A：WAKE_BIND_CONFIG_INVALID、消息含全仓重复、零写
+  const bindDup = runBind(['--agent', 'puma', '--kind', 'codex-queue', '--thread-id', w71wUuidA, '--binary-path', codexBin]);
+  assert.equal(bindDup.status, 1);
+  assert.equal(bindDup.stdout, '');
+  assert.equal(w71wStderrFirstLine(bindDup), 'watch_error=WAKE_BIND_CONFIG_INVALID');
+  assert.ok(bindDup.stderr.includes('全仓重复'));
+  assert.deepEqual(w71wFileStamp(repo.configPath), configStamp1);
+  assert.deepEqual(w71wFileStamp(path.join(repo.root, 'AGENTS.md')), agentsStamp1);
+
+  // command-argv 首次切入成功：大小写混合 threadId 原样保留、targetVerified false
+  const bindCmd = runBind([
+    '--agent', 'puma', '--kind', 'command-argv', '--thread-id', 'MixedCase_Tok',
+    '--binary-path', toolBin, '--argv-template', JSON.stringify(w71wTemplate),
+  ]);
+  assert.equal(bindCmd.status, 0, bindCmd.stderr || bindCmd.stdout);
+  const bindCmdJson = w71wParseJsonStdout(bindCmd);
+  assert.equal(bindCmdJson.status, 'switched');
+  assert.equal(bindCmdJson.targetCheck, 'format-only');
+  assert.equal(bindCmdJson.targetVerified, false);
+  assert.equal(w71wReadJson(repo.configPath).agents[2].wake.threadId, 'MixedCase_Tok');
+  assert.deepEqual(w71wReadJson(repo.configPath).agents[2].wake.argvTemplate, w71wTemplate);
+
+  // 缺 --argv-template / 坏模板 → WAKE_BIND_CONFIG_INVALID 零写
+  const stampCmd = w71wFileStamp(repo.configPath);
+  const noTpl = runBind([
+    '--agent', 'raccoon', '--kind', 'command-argv', '--thread-id', 'NoTpl_Tok', '--binary-path', toolBin,
+  ]);
+  assert.equal(noTpl.status, 1);
+  assert.equal(noTpl.stdout, '');
+  assert.equal(w71wStderrFirstLine(noTpl), 'watch_error=WAKE_BIND_CONFIG_INVALID');
+  assert.ok(noTpl.stderr.includes('argvTemplate'));
+  assert.deepEqual(w71wFileStamp(repo.configPath), stampCmd);
+  const badTpl = runBind([
+    '--agent', 'raccoon', '--kind', 'command-argv', '--thread-id', 'NoTpl_Tok', '--binary-path', toolBin,
+    '--argv-template', JSON.stringify(['x', '{threadId}', '{message}', '{message}']),
+  ]);
+  assert.equal(badTpl.status, 1);
+  assert.equal(badTpl.stdout, '');
+  assert.equal(w71wStderrFirstLine(badTpl), 'watch_error=WAKE_BIND_CONFIG_INVALID');
+  assert.ok(badTpl.stderr.includes('argvTemplate'));
+  assert.deepEqual(w71wFileStamp(repo.configPath), stampCmd);
+
+  // .cmd 后缀在 validateConfig 阶段报 WAKE_BIND_CONFIG_INVALID；普通绝对路径但不存在在锁内预检报 WAKE_BINARY_NOT_FOUND
+  const cmdExt = runBind([
+    '--agent', 'raccoon', '--kind', 'command-argv', '--thread-id', 'CmdExt_Tok',
+    '--binary-path', w71wAbsPath('/tools/tool.cmd'), '--argv-template', JSON.stringify(w71wTemplate),
+  ]);
+  assert.equal(cmdExt.status, 1);
+  assert.equal(cmdExt.stdout, '');
+  assert.equal(w71wStderrFirstLine(cmdExt), 'watch_error=WAKE_BIND_CONFIG_INVALID');
+  assert.ok(/脚本包装器|\.cmd/.test(cmdExt.stderr));
+  assert.deepEqual(w71wFileStamp(repo.configPath), stampCmd);
+
+  const missingBinPath = path.join(repo.root, 'iso', 'tools', w71wExe('definitely-missing'));
+  const notFound = runBind([
+    '--agent', 'raccoon', '--kind', 'command-argv', '--thread-id', 'Missing_Tok',
+    '--binary-path', missingBinPath, '--argv-template', JSON.stringify(w71wTemplate),
+  ]);
+  assert.equal(notFound.status, 1);
+  assert.equal(notFound.stdout, '');
+  assert.equal(w71wStderrFirstLine(notFound), 'watch_error=WAKE_BINARY_NOT_FOUND');
+  assert.ok(notFound.stderr.includes('WAKE_BINARY_NOT_FOUND'));
+  assert.deepEqual(w71wFileStamp(repo.configPath), stampCmd);
+
+  // 同 binaryPath 同 threadId 端点绑定重复 → WAKE_BIND_CONFIG_INVALID（消息含端点绑定重复）
+  const dupEndpoint = runBind([
+    '--agent', 'neko', '--kind', 'command-argv', '--thread-id', 'MixedCase_Tok',
+    '--binary-path', toolBin, '--argv-template', JSON.stringify(w71wTemplate),
+  ]);
+  assert.equal(dupEndpoint.status, 1);
+  assert.equal(dupEndpoint.stdout, '');
+  assert.equal(w71wStderrFirstLine(dupEndpoint), 'watch_error=WAKE_BIND_CONFIG_INVALID');
+  assert.ok(dupEndpoint.stderr.includes('端点绑定重复'));
+  assert.deepEqual(w71wFileStamp(repo.configPath), stampCmd);
+
+  // 同 kind 重绑继承 $comment/extraArgs/binaryPath/argvTemplate；冲突模板先报错，--extra-args [] 清空后成功
+  const rawWithExtras = w71wReadJson(repo.configPath);
+  rawWithExtras.agents[2].wake = { ...rawWithExtras.agents[2].wake, extraArgs: ['--legacy'], $comment: 'puma-comment' };
+  w71wWriteJson(repo.configPath, rawWithExtras);
+  const rebind = runBind(['--agent', 'puma', '--kind', 'command-argv', '--thread-id', 'Second_Tok']);
+  assert.equal(rebind.status, 0, rebind.stderr || rebind.stdout);
+  assert.equal(w71wParseJsonStdout(rebind).status, 'bound');
+  const afterRebind = w71wReadJson(repo.configPath).agents[2].wake;
+  assert.equal(afterRebind.threadId, 'Second_Tok');
+  assert.deepEqual(afterRebind.extraArgs, ['--legacy']);
+  assert.equal(afterRebind.$comment, 'puma-comment');
+  assert.equal(afterRebind.binaryPath, toolBin);
+  assert.deepEqual(afterRebind.argvTemplate, w71wTemplate);
+
+  const conflictTpl = ['deliver', '--legacy', '{threadId}', '{message}'];
+  const tplConflict = runBind([
+    '--agent', 'puma', '--kind', 'command-argv', '--thread-id', 'Third_Tok',
+    '--argv-template', JSON.stringify(conflictTpl),
+  ]);
+  assert.equal(tplConflict.status, 1);
+  assert.equal(tplConflict.stdout, '');
+  assert.equal(w71wStderrFirstLine(tplConflict), 'watch_error=WAKE_BIND_CONFIG_INVALID');
+  assert.ok(/extraArgs|不允许覆盖/.test(tplConflict.stderr));
+
+  const tplCleared = runBind([
+    '--agent', 'puma', '--kind', 'command-argv', '--thread-id', 'Third_Tok',
+    '--argv-template', JSON.stringify(conflictTpl), '--extra-args', '[]',
+  ]);
+  assert.equal(tplCleared.status, 0, tplCleared.stderr || tplCleared.stdout);
+  const afterClear = w71wReadJson(repo.configPath).agents[2].wake;
+  assert.equal(afterClear.threadId, 'Third_Tok');
+  assert.deepEqual(afterClear.argvTemplate, conflictTpl);
+  assert.equal(Object.prototype.hasOwnProperty.call(afterClear, 'extraArgs'), false, '--extra-args [] 清空 extraArgs 键');
+  assert.equal(afterClear.$comment, 'puma-comment', '同 kind 仍保留 $comment');
+
+  // codex --binary-path auto：清掉自定义 binaryPath 键（回五源，PATH 中 fake codex 可用）
+  const autoRes = runBind(['--agent', 'neko', '--kind', 'codex-queue', '--thread-id', w71wUuidA, '--binary-path', 'auto']);
+  assert.equal(autoRes.status, 0, autoRes.stderr || autoRes.stdout);
+  assert.equal(w71wParseJsonStdout(autoRes).status, 'bound');
+  const afterAuto = w71wReadJson(repo.configPath).agents[1].wake;
+  assert.equal(afterAuto.kind, 'codex-queue');
+  assert.equal(afterAuto.threadId, w71wUuidA);
+  assert.equal(Object.prototype.hasOwnProperty.call(afterAuto, 'binaryPath'), false, 'auto 清掉 binaryPath 键');
+
+  // 跨 kind 不继承 codex 的 extraArgs/$comment
+  const rawCross = w71wReadJson(repo.configPath);
+  rawCross.agents[3].wake = {
+    kind: 'codex-queue', threadId: w71wUuidB, binaryPath: codexBin, extraArgs: ['--resume'], $comment: 'codex-comment',
+  };
+  w71wWriteJson(repo.configPath, rawCross);
+  const crossRes = runBind([
+    '--agent', 'raccoon', '--kind', 'command-argv', '--thread-id', 'RaccTok',
+    '--binary-path', toolBin, '--argv-template', JSON.stringify(w71wTemplate),
+  ]);
+  assert.equal(crossRes.status, 0, crossRes.stderr || crossRes.stdout);
+  assert.equal(w71wParseJsonStdout(crossRes).status, 'switched');
+  const afterCross = w71wReadJson(repo.configPath).agents[3].wake;
+  assert.equal(afterCross.kind, 'command-argv');
+  assert.equal(afterCross.threadId, 'RaccTok');
+  assert.equal(Object.prototype.hasOwnProperty.call(afterCross, 'extraArgs'), false, '跨 kind 不继承 codex extraArgs');
+  assert.equal(Object.prototype.hasOwnProperty.call(afterCross, '$comment'), false, '跨 kind 不继承 $comment');
+  assert.deepEqual(afterCross.argvTemplate, w71wTemplate);
+});
+
+// ---------------------------------------------------------------------------
+// 21. bind-wake 幂等 unchanged 与 --restart 语义
+// ---------------------------------------------------------------------------
+test('v0.7.1 21 bind-wake unchanged 零写盘语义与 --restart 锁内 unchanged ensure 恰一次/失败不二次恢复', async (t) => {
+  const repo = w71wRepo(t, { prefix: 'w71w-f21-' });
+  const iso = w71wIsoEnv(repo.root);
+  const toolBin = w71wFakeBinary(path.join(repo.root, 'iso', 'tools'), 'tool21');
+  const raw = w71wFlatRaw({
+    executors: [
+      { id: 'neko', role: 'executor' },
+      { id: 'puma', role: 'executor' },
+    ],
+  });
+  w71wWriteJson(repo.configPath, raw);
+  const agentsPath = path.join(repo.root, 'AGENTS.md');
+  w71wWriteText(agentsPath, '# baseline agents\n');
+  const configStampInit = w71wFileStamp(repo.configPath);
+  const agentsStampInit = w71wFileStamp(agentsPath);
+  const runBind = (args) => w71wRunCli(w71wWatchScript, ['bind-wake', ...args, '--config', repo.configPath, '--work-root', repo.root], { cwd: repo.root, env: iso.env });
+
+  // ① 未配置成员 --kind session-wait 视为 unchanged，不重写 config（字节与 mtime 不变）
+  const idle = runBind(['--agent', 'neko', '--kind', 'session-wait']);
+  assert.equal(idle.status, 0, idle.stderr || idle.stdout);
+  const idleJson = w71wParseJsonStdout(idle);
+  assert.equal(idleJson.status, 'unchanged');
+  assert.equal(idleJson.changed, false);
+  assert.equal(idleJson.agentsUpdated, false);
+  assert.equal(idleJson.restart, null);
+  assert.equal(idleJson.workerRestartRequired, false);
+  assert.deepEqual(idleJson.nextCommands, []);
+  assert.deepEqual(idleJson.warnings, []);
+  assert.equal(idleJson.previousKind, 'session-wait');
+  assert.equal(idleJson.kind, 'session-wait');
+  assert.equal(idleJson.category, 'session-wait');
+  assert.equal(idleJson.waitExpected, true);
+  assert.equal(idleJson.targetCheck, null);
+  assert.equal(idleJson.targetVerified, null);
+  assert.equal(idleJson.workerRunningBefore, false);
+  assert.equal(idleJson.configPath, path.resolve(repo.configPath));
+  assert.deepEqual(idleJson.wakePlanBefore, { hasPush: false, hasManual: false });
+  assert.deepEqual(idleJson.wakePlanAfter, { hasPush: false, hasManual: false });
+  assert.equal(idleJson.previousThreadIdPrefix, null);
+  assert.equal(idleJson.threadIdPrefix, null);
+  assert.deepEqual(w71wFileStamp(repo.configPath), configStampInit, '未配置成员 session-wait 不重写 config');
+  assert.deepEqual(w71wFileStamp(agentsPath), agentsStampInit, 'AGENTS 不变');
+
+  // ② 连续两次相同 push 绑定：第二次 unchanged 且不重写 config/AGENTS
+  const pushArgs = [
+    '--agent', 'puma', '--kind', 'command-argv', '--thread-id', 'TokOne',
+    '--binary-path', toolBin, '--argv-template', JSON.stringify(w71wTemplate),
+  ];
+  const first = runBind(pushArgs);
+  assert.equal(first.status, 0, first.stderr || first.stdout);
+  const firstJson = w71wParseJsonStdout(first);
+  assert.equal(firstJson.status, 'switched');
+  assert.equal(firstJson.changed, true);
+  assert.equal(firstJson.agentsUpdated, true);
+  const configStampPush = w71wFileStamp(repo.configPath);
+  const agentsStampPush = w71wFileStamp(agentsPath);
+  assert.equal(fs.existsSync(agentsPath), true);
+
+  const second = runBind(pushArgs);
+  assert.equal(second.status, 0, second.stderr || second.stdout);
+  const secondJson = w71wParseJsonStdout(second);
+  assert.equal(secondJson.status, 'unchanged');
+  assert.equal(secondJson.changed, false);
+  assert.equal(secondJson.agentsUpdated, false);
+  assert.equal(secondJson.restart, null);
+  assert.equal(secondJson.workerRestartRequired, false);
+  assert.deepEqual(secondJson.nextCommands, []);
+  assert.equal(secondJson.workerRunningBefore, false);
+  assert.equal(secondJson.targetCheck, 'format-only');
+  assert.equal(secondJson.targetVerified, false);
+  assert.equal(secondJson.kind, 'command-argv');
+  assert.equal(secondJson.previousKind, 'command-argv');
+  assert.equal(secondJson.threadIdPrefix, 'TokOne');
+  assert.equal(secondJson.previousThreadIdPrefix, 'TokOne');
+  assert.deepEqual(secondJson.wakePlanBefore, { hasPush: true, hasManual: false });
+  assert.deepEqual(secondJson.wakePlanAfter, { hasPush: true, hasManual: false });
+  assert.deepEqual(w71wFileStamp(repo.configPath), configStampPush, '第二次 unchanged 不重写 config');
+  assert.deepEqual(w71wFileStamp(agentsPath), agentsStampPush, '第二次 unchanged 不重写 AGENTS');
+
+  // ③ 进程内 --restart 锁内 unchanged：ensure 恰 1 次、配置字节与 mtime 不变
+  const restartArgs = ['bind-wake', ...pushArgs, '--config', repo.configPath, '--work-root', repo.root, '--restart'];
+  const okCalls = [];
+  const fakeSpawnOk = (cmd, argv, opts) => {
+    okCalls.push({ cmd, argv, opts });
+    if (argv[1] === 'stop') return { status: 0, stdout: '{"status":"stop_requested"}', stderr: '' };
+    if (argv[1] === 'ensure') {
+      return { status: 0, stdout: JSON.stringify({ status: 'started', pid: 4321, agent: 'puma', mode: 'task', spawned: true }), stderr: '' };
+    }
+    return { status: 1, stdout: '', stderr: 'unexpected' };
+  };
+  const outOk = [];
+  const okCode = await watchW.runBindWakeCommand(restartArgs, { spawnSyncImpl: fakeSpawnOk, stdoutWrite: (text) => outOk.push(text) });
+  assert.equal(okCode, 0);
+  assert.equal(outOk.length, 1);
+  const okJson = JSON.parse(outOk[0]);
+  assert.equal(okJson.status, 'unchanged');
+  assert.equal(okJson.changed, false);
+  assert.equal(okJson.agentsUpdated, false);
+  assert.equal(okJson.workerRunningBefore, false);
+  assert.equal(okJson.workerRestartRequired, false);
+  assert.deepEqual(okJson.restart, { ran: true, stopped: false, ensured: true, ensureStatus: 'started' });
+  assert.deepEqual(okJson.nextCommands, []);
+  assert.deepEqual(w71wFileStamp(repo.configPath), configStampPush, '--restart unchanged 仍不写 config');
+  assert.deepEqual(w71wFileStamp(agentsPath), agentsStampPush, '--restart unchanged 仍不写 AGENTS');
+  assert.deepEqual(okCalls.map((call) => call.argv[1]), ['stop', 'ensure']);
+  assert.equal(okCalls.filter((call) => call.argv[1] === 'ensure').length, 1, 'ensure 恰执行 1 次');
+  for (const call of okCalls) {
+    assert.equal(call.argv[call.argv.indexOf('--config') + 1], path.resolve(repo.configPath));
+    assert.equal(call.argv[call.argv.indexOf('--state-dir') + 1], path.join(repo.root, 'scripts', '.run', 'mailbox-watch'));
+    assert.equal(call.argv[call.argv.indexOf('--work-root') + 1], repo.root);
+    assert.equal(call.argv[call.argv.indexOf('--agent') + 1], 'puma');
+    assert.equal(call.argv.includes('--mode') && call.argv[call.argv.indexOf('--mode') + 1], 'task');
+  }
+  assert.equal(fs.existsSync(path.join(wakeW.wakeDirFor(path.join(repo.root, 'scripts', '.run', 'mailbox-watch')), 'config-bind.lock')), false);
+  assert.equal(fs.existsSync(wakeW.wakePushLockPathFor(path.join(repo.root, 'scripts', '.run', 'mailbox-watch'), 'task', 'puma')), false);
+
+  // ④ --restart 锁内 unchanged 但 ensure 失败：skipWorkerRestore 不二次恢复（ensure 仍只 1 次）、错误含「配置未变更（unchanged）」
+  const failCalls = [];
+  const fakeSpawnFail = (cmd, argv, opts) => {
+    failCalls.push({ cmd, argv, opts });
+    if (argv[1] === 'stop') return { status: 0, stdout: '{"status":"stop_requested"}', stderr: '' };
+    if (argv[1] === 'ensure') return { status: 1, stdout: '', stderr: 'watch_error=TEST_ENSURE_FAIL' };
+    return { status: 1, stdout: '', stderr: 'unexpected' };
+  };
+  const outFail = [];
+  await assert.rejects(
+    watchW.runBindWakeCommand(restartArgs, { spawnSyncImpl: fakeSpawnFail, stdoutWrite: (text) => outFail.push(text) }),
+    (error) => {
+      assert.equal(error.code, 'WAKE_BIND_RESTART_FAILED');
+      assert.ok(error.message.includes('配置未变更（unchanged）'), error.message);
+      assert.ok(error.message.includes('ensure 失败'), error.message);
+      assert.equal(error.skipWorkerRestore, true);
+      return true;
+    },
+  );
+  assert.equal(outFail.length, 0, '失败路径 stdout 为空');
+  assert.equal(failCalls.filter((call) => call.argv[1] === 'ensure').length, 1, 'ensure 失败后不得被外层 catch 二次恢复');
+  assert.equal(failCalls.filter((call) => call.argv[1] === 'stop').length, 1);
+  assert.deepEqual(w71wFileStamp(repo.configPath), configStampPush, '失败后 config 字节与 mtime 不变');
+  assert.deepEqual(w71wFileStamp(agentsPath), agentsStampPush, '失败后 AGENTS 不变');
+  assert.deepEqual(w71wFindTmpFiles(repo.root), [], '无 .tmp 残留');
+});
+
+// ---------------------------------------------------------------------------
+// 22. bind-wake 互锁端到端
+// ---------------------------------------------------------------------------
+test('v0.7.1 22 bind-wake 互锁：新鲜 inflight 阻断与拨老放行、损坏 record、真实 pid presence(pidAlive) 与外部 push.lock 忙', async (t) => {
+  const repo = w71wRepo(t, { prefix: 'w71w-f22-' });
+  const iso = w71wIsoEnv(repo.root);
+  const toolBin = w71wFakeBinary(path.join(repo.root, 'iso', 'tools'), 'tool22');
+  const raw = {
+    stateDir: 'state',
+    agents: [
+      { id: 'boss', role: 'coordinator', host: os.hostname() },
+      { id: 'neko', role: 'executor' },
+      { id: 'puma', role: 'executor', wake: w71wCmdWake(toolBin, { threadId: 'PumaPush' }) },
+      { id: 'raccoon', role: 'executor' },
+    ],
+  };
+  w71wWriteJson(repo.configPath, raw);
+  const stateDir = path.join(repo.root, 'state', 'mailbox-watch');
+  fs.mkdirSync(stateDir, { recursive: true });
+  const recordsDir = wakeW.wakeRecordsDirFor(stateDir);
+  const runBind = (args, env = iso.env) => w71wRunCli(w71wWatchScript, ['bind-wake', ...args, '--config', repo.configPath, '--work-root', repo.root], { cwd: repo.root, env });
+  const cmdArgs = (agent, threadId) => [
+    '--agent', agent, '--kind', 'command-argv', '--thread-id', threadId,
+    '--binary-path', toolBin, '--argv-template', JSON.stringify(w71wTemplate),
+  ];
+
+  // 1) 新鲜 inflight 阻断；拨老放行
+  const nfId = w71wNf('e1');
+  const inflightRecord = {
+    v: 1,
+    notificationId: nfId,
+    agent: 'neko',
+    mode: 'task',
+    status: 'inflight',
+    decisionReason: 'direct',
+    spawnAt: Date.now(),
+    lastSpawnAt: Date.now(),
+    at: Date.now(),
+    attemptId: 'att-w71w',
+    pid: process.pid,
+    rc: null,
+    durationMs: null,
+    binaryResolved: null,
+    errorCode: null,
+  };
+  const recordFile = w71wWriteJson(path.join(recordsDir, `${nfId}.json`), inflightRecord);
+  const cfgBeforeInflight = w71wFileStamp(repo.configPath);
+  const freshBlock = runBind(cmdArgs('neko', 'TokOne'));
+  assert.equal(freshBlock.status, 1);
+  assert.equal(freshBlock.stdout, '');
+  assert.equal(w71wStderrFirstLine(freshBlock), 'watch_error=WAKE_LAYER_SWITCH_BLOCKED');
+  assert.ok(freshBlock.stderr.includes('WAKE_SWITCH_INFLIGHT_PUSH'));
+  assert.deepEqual(w71wFileStamp(repo.configPath), cfgBeforeInflight, '阻断时 config 不变');
+  assert.equal(fs.existsSync(path.join(repo.root, 'AGENTS.md')), false, '阻断时 AGENTS 不创建');
+
+  const old = Date.now() - 120_000;
+  w71wWriteJson(recordFile, { ...inflightRecord, spawnAt: old, lastSpawnAt: old, at: old });
+  const oldAllow = runBind(cmdArgs('neko', 'TokOne'));
+  assert.equal(oldAllow.status, 0, oldAllow.stderr || oldAllow.stdout);
+  assert.equal(w71wParseJsonStdout(oldAllow).status, 'switched');
+  assert.equal(w71wReadJson(repo.configPath).agents[1].wake.threadId, 'TokOne');
+
+  // 2) 损坏 .json record 只阻断 push 相关切换；纯 session-wait↔manual-pending 不受影响
+  const badRecord = w71wWriteText(path.join(recordsDir, 'bad.json'), '{broken');
+  const cfgBeforeCorrupt = w71wFileStamp(repo.configPath);
+  const pushBlocked = runBind(cmdArgs('neko', 'TokTwo'));
+  assert.equal(pushBlocked.status, 1);
+  assert.equal(pushBlocked.stdout, '');
+  assert.equal(w71wStderrFirstLine(pushBlocked), 'watch_error=WAKE_LAYER_SWITCH_BLOCKED');
+  assert.ok(pushBlocked.stderr.includes('WAKE_SWITCH_RECORDS_UNREADABLE'));
+  assert.deepEqual(w71wFileStamp(repo.configPath), cfgBeforeCorrupt, '损坏账本阻断时 config 不变');
+  const cfgBeforePure = w71wFileStamp(repo.configPath);
+  const toManual = runBind(['--agent', 'raccoon', '--kind', 'manual-pending']);
+  assert.equal(toManual.status, 0, `纯 session-wait→manual-pending 不被损坏账本阻断：${toManual.stderr || toManual.stdout}`);
+  assert.equal(w71wParseJsonStdout(toManual).kind, 'manual-pending');
+  const backToSw = runBind(['--agent', 'raccoon', '--kind', 'session-wait']);
+  assert.equal(backToSw.status, 0, `纯 manual-pending→session-wait 不被损坏账本阻断：${backToSw.stderr || backToSw.stdout}`);
+  assert.deepEqual(w71wReadJson(repo.configPath).agents[3].wake, { kind: 'session-wait' });
+  fs.rmSync(badRecord, { force: true });
+
+  // 3) 真实存活子进程 pid + 合法 presence（新鲜与拨老 pidAlive:true）
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], {
+    stdio: 'ignore', shell: false, windowsHide: true,
+  });
+  t.after(() => w71wKillAndWait(child));
+  assert.ok(Number.isInteger(child.pid) && child.pid > 0);
+  const presenceFile = path.join(stateDir, `task-puma.wait-presence.${child.pid}.json`);
+  const writePresence = (updatedAt) => w71wWriteJson(presenceFile, {
+    pid: child.pid, agent: 'puma', mode: 'task', startedAt: updatedAt, afterSequence: 0, updatedAt,
+  });
+  writePresence(Date.now());
+  const cfgBeforePresence = w71wFileStamp(repo.configPath);
+
+  const pushFreshBlocked = runBind(cmdArgs('puma', 'PumaPush2'));
+  assert.equal(pushFreshBlocked.status, 1, `新鲜 presence 应阻断：${pushFreshBlocked.stderr || pushFreshBlocked.stdout}`);
+  assert.equal(pushFreshBlocked.stdout, '');
+  assert.equal(w71wStderrFirstLine(pushFreshBlocked), 'watch_error=WAKE_LAYER_SWITCH_BLOCKED');
+  assert.ok(pushFreshBlocked.stderr.includes('WAKE_SWITCH_ALIVE_WAIT'));
+  const manualFreshBlocked = runBind(['--agent', 'puma', '--kind', 'manual-pending']);
+  assert.equal(manualFreshBlocked.status, 1);
+  assert.equal(w71wStderrFirstLine(manualFreshBlocked), 'watch_error=WAKE_LAYER_SWITCH_BLOCKED');
+  assert.ok(manualFreshBlocked.stderr.includes('WAKE_SWITCH_ALIVE_WAIT'));
+  assert.deepEqual(w71wFileStamp(repo.configPath), cfgBeforePresence, '阻断时 config 不变');
+
+  // 切 session-wait（targetWaitExpected:true）不被 ALIVE_WAIT 拦
+  const toSw = runBind(['--agent', 'puma', '--kind', 'session-wait']);
+  assert.equal(toSw.status, 0, `切 session-wait 不应被存活 wait 阻断：${toSw.stderr || toSw.stdout}`);
+  assert.deepEqual(w71wReadJson(repo.configPath).agents[2].wake, { kind: 'session-wait' });
+
+  // 把 updatedAt 拨老 >15s 但 pid 仍存活 → alive:false、pidAlive:true 仍阻断 push/manual
+  writePresence(Date.now() - 60_000);
+  const pushOldBlocked = runBind(cmdArgs('puma', 'PumaPush3'));
+  assert.equal(pushOldBlocked.status, 1, `拨老但 pid 仍活应阻断：${pushOldBlocked.stderr || pushOldBlocked.stdout}`);
+  assert.equal(pushOldBlocked.stdout, '');
+  assert.equal(w71wStderrFirstLine(pushOldBlocked), 'watch_error=WAKE_LAYER_SWITCH_BLOCKED');
+  assert.ok(pushOldBlocked.stderr.includes('WAKE_SWITCH_ALIVE_WAIT'));
+  const manualOldBlocked = runBind(['--agent', 'puma', '--kind', 'manual-pending']);
+  assert.equal(manualOldBlocked.status, 1);
+  assert.equal(w71wStderrFirstLine(manualOldBlocked), 'watch_error=WAKE_LAYER_SWITCH_BLOCKED');
+  assert.ok(manualOldBlocked.stderr.includes('WAKE_SWITCH_ALIVE_WAIT'));
+  assert.deepEqual(w71wReadJson(repo.configPath).agents[2].wake, { kind: 'session-wait' });
+
+  // 杀进程后放行
+  child.kill();
+  const dead = await w71wWaitPidDead(child.pid);
+  assert.equal(dead, true, '测试子进程应已被回收');
+  const afterKill = runBind(cmdArgs('puma', 'PumaPush3'));
+  assert.equal(afterKill.status, 0, `杀进程后应放行：${afterKill.stderr || afterKill.stdout}`);
+  assert.equal(w71wReadJson(repo.configPath).agents[2].wake.threadId, 'PumaPush3');
+
+  // 4) 外部持 push.lock → WAKE_SWITCH_PUSH_LOCK_BUSY（约 2s 预算内返回）
+  const held = wakeW.acquirePushMutex(stateDir, 'task', 'neko', { maxWaitMs: 0 });
+  assert.equal(held.ok, true, '测试应能持住 neko 的 push.lock');
+  try {
+    const out = [];
+    const started = Date.now();
+    await assert.rejects(
+      watchW.runBindWakeCommand(
+        ['bind-wake', ...cmdArgs('neko', 'TokLocked'), '--config', repo.configPath, '--work-root', repo.root],
+        { spawnSyncImpl: () => ({ status: 1, stdout: '', stderr: 'should-not-spawn' }), stdoutWrite: (text) => out.push(text) },
+      ),
+      (error) => {
+        assert.equal(error.code, 'WAKE_LAYER_SWITCH_BLOCKED');
+        assert.ok(error.message.includes('WAKE_SWITCH_PUSH_LOCK_BUSY'), error.message);
+        return true;
+      },
+    );
+    const elapsed = Date.now() - started;
+    assert.equal(out.length, 0, 'push.lock 忙失败路径 stdout 为空');
+    assert.ok(elapsed >= 1500, `应等满约 2s push.lock 预算（实际 ${elapsed}ms）`);
+    assert.ok(elapsed <= 10_000, `push.lock 等待不应超时过久（实际 ${elapsed}ms）`);
+    assert.equal(fs.existsSync(wakeW.wakePushLockPathFor(stateDir, 'task', 'neko')), true, '外部持锁仍在');
+  } finally {
+    held.release();
+  }
+  assert.equal(fs.existsSync(wakeW.wakePushLockPathFor(stateDir, 'task', 'neko')), false, '释放后 push.lock 清理');
+  assert.equal(fs.existsSync(path.join(wakeW.wakeDirFor(stateDir), 'config-bind.lock')), false, '失败后 config-bind.lock 已释放');
+});
+
+// ---------------------------------------------------------------------------
+// 23. 并发 bind-wake 防丢更新与锁顺序
+// ---------------------------------------------------------------------------
+test('v0.7.1 23 并发 bind-wake 防丢更新：两子进程改不同 executor 双保留、同 agent 并发终态合法且无 .tmp 残留、<30s 无死锁', async (t) => {
+  const repo = w71wRepo(t, { prefix: 'w71w-f23-' });
+  const iso = w71wIsoEnv(repo.root);
+  const toolBin = w71wFakeBinary(path.join(repo.root, 'iso', 'tools'), 'tool23');
+  const raw = {
+    stateDir: 'state',
+    agents: [
+      { id: 'boss', role: 'coordinator', host: os.hostname() },
+      { id: 'a-one', role: 'executor', wake: w71wCmdWake(toolBin, { threadId: 'One_Initial' }) },
+      { id: 'a-two', role: 'executor', wake: w71wCmdWake(toolBin, { threadId: 'Two_Initial' }) },
+    ],
+  };
+  w71wWriteJson(repo.configPath, raw);
+  const stateDir = path.join(repo.root, 'state', 'mailbox-watch');
+  const bindArgs = (agent, threadId) => [
+    'bind-wake', '--agent', agent, '--kind', 'command-argv', '--thread-id', threadId,
+    '--config', repo.configPath, '--work-root', repo.root,
+  ];
+
+  // 不同 executor 并发：最终两修改同时保留
+  const startA = Date.now();
+  const [ra, rb] = await Promise.all([
+    w71wSpawnAsync(w71wWatchScript, bindArgs('a-one', 'One_Final'), { cwd: repo.root, env: iso.env, timeout: 25_000 }),
+    w71wSpawnAsync(w71wWatchScript, bindArgs('a-two', 'Two_Final'), { cwd: repo.root, env: iso.env, timeout: 25_000 }),
+  ]);
+  const elapsedA = Date.now() - startA;
+  assert.ok(elapsedA < 30_000, `并发 bind 总耗时应 <30s（实际 ${elapsedA}ms）`);
+  assert.equal(ra.status, 0, `a-one 并发 bind 应成功：${ra.stderr || ra.stdout}`);
+  assert.equal(rb.status, 0, `a-two 并发 bind 应成功：${rb.stderr || rb.stdout}`);
+  assert.equal(w71wParseJsonStdout(ra).status, 'bound');
+  assert.equal(w71wParseJsonStdout(rb).status, 'bound');
+  const afterA = w71wReadJson(repo.configPath);
+  const agentOne = afterA.agents.find((agent) => agent.id === 'a-one');
+  const agentTwo = afterA.agents.find((agent) => agent.id === 'a-two');
+  assert.equal(agentOne.wake.threadId, 'One_Final', 'a-one 修改不被 a-two 覆盖丢失');
+  assert.equal(agentTwo.wake.threadId, 'Two_Final', 'a-two 修改不被 a-one 覆盖丢失');
+  assert.equal(agentOne.wake.binaryPath, toolBin);
+  assert.equal(agentTwo.wake.binaryPath, toolBin);
+  assert.deepEqual(agentOne.wake.argvTemplate, w71wTemplate);
+  assert.deepEqual(agentTwo.wake.argvTemplate, w71wTemplate);
+  assert.doesNotThrow(() => cfgW.validateTeamworkConfig(afterA));
+
+  // 同一 agent 并发两个不同 --thread-id：终极 config 为单一完整合法结果且无 .tmp 残留
+  const startB = Date.now();
+  const [rc, rd] = await Promise.all([
+    w71wSpawnAsync(w71wWatchScript, bindArgs('a-one', 'One_X'), { cwd: repo.root, env: iso.env, timeout: 25_000 }),
+    w71wSpawnAsync(w71wWatchScript, bindArgs('a-one', 'One_Y'), { cwd: repo.root, env: iso.env, timeout: 25_000 }),
+  ]);
+  const elapsedB = Date.now() - startB;
+  assert.ok(elapsedB < 30_000, `同 agent 并发 bind 总耗时应 <30s（实际 ${elapsedB}ms）`);
+  assert.equal(rc.status, 0, `并发 One_X 应成功：${rc.stderr || rc.stdout}`);
+  assert.equal(rd.status, 0, `并发 One_Y 应成功：${rd.stderr || rd.stdout}`);
+  assert.equal(w71wParseJsonStdout(rc).status, 'bound');
+  assert.equal(w71wParseJsonStdout(rd).status, 'bound');
+  const afterB = w71wReadJson(repo.configPath);
+  const validatedB = cfgW.validateTeamworkConfig(afterB);
+  const finalOne = afterB.agents.find((agent) => agent.id === 'a-one').wake;
+  assert.equal(['One_X', 'One_Y'].includes(finalOne.threadId), true, `终态 threadId 应为单一结果：${finalOne.threadId}`);
+  assert.equal(finalOne.kind, 'command-argv');
+  assert.equal(finalOne.binaryPath, toolBin);
+  assert.deepEqual(finalOne.argvTemplate, w71wTemplate);
+  assert.equal(validatedB.agents.find((agent) => agent.id === 'a-one').wake.threadId, finalOne.threadId);
+  assert.equal(afterB.agents.find((agent) => agent.id === 'a-two').wake.threadId, 'Two_Final', '此前并发结果仍保留');
+
+  assert.deepEqual(w71wFindTmpFiles(repo.root), [], '主目录与状态目录无 .tmp 残留');
+  assert.deepEqual(w71wFindTmpFiles(stateDir), [], 'stateDir 无 .tmp 残留');
+  assert.equal(fs.existsSync(path.join(wakeW.wakeDirFor(stateDir), 'config-bind.lock')), false, 'config-bind.lock 已释放');
+  assert.equal(fs.existsSync(wakeW.wakePushLockPathFor(stateDir, 'task', 'a-one')), false, 'a-one push.lock 已释放');
+  assert.equal(fs.existsSync(wakeW.wakePushLockPathFor(stateDir, 'task', 'a-two')), false, 'a-two push.lock 已释放');
 });

@@ -6,6 +6,24 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)（1.0 前为 0.x，API/协议
 不保证兼容）；版本事实源 = git tag `v<semver>`（不另设 VERSION 文件，避免漂移）。
 
+## [0.7.1] - 2027-01-02
+
+> 泛化主动推送后端与主脑探测选层：push 由 Codex 专属泛化为驱动白名单注册表（新增受控白名单驱动 `command-argv`，`codex-queue` 向后兼容不变），并新增只读选层探测 `probe-wake` 与显式绑定/换层 `bind-wake`；`status`/`pending` 默认 JSON 不变，`doctor --json` 的 push `wake` 摘要只增 `targetCheck`/`targetVerified`。设计见 `docs/wake-backend-generalization-design.md`。
+
+### 新增
+
+- **`command-argv` 受控白名单 push 驱动**：新增纯模块 `scripts/lib/wake-drivers.mjs`（驱动白名单注册表、`WAKE_KIND_ORDER` 四值 `session-wait`/`codex-queue`/`manual-pending`/`command-argv`、`precheckTarget`/`buildArgv`/`forbiddenExtraArgRe`/`evaluateLayerSwitchBlockers` 等），驱动只内置白名单不加载用户任意 JS、`argv` 始终 `shell:false`；`command-argv` 复用全部 push 护栏（`category:'push'`、`waitExpected:false`、`WATCH_WAIT_NOT_EXPECTED`、`ensure.nextAction` 为 `passive_poll`、账本去重/限流/短锁/压制接棒与 `pending`/`ack` 流程不变），要求显式绝对原生可执行文件 `binaryPath`（禁 `.cmd/.bat/.ps1`、不扫 PATH 自动解析）、`argvTemplate`（长度 `2..24`、`{threadId}`/`{message}` 各恰 1 个且禁部分插值、静态含空格参数不拆）、`extraArgs` 必须以 `-` 开头且不得覆盖模板静态 flag（按去 `=` 前缀生成 `forbiddenExtraArgRe`，短 flag 不粘连匹配）、大小写敏感 token `threadId`（保留原大小写）与按规范化 `binaryPath`+`threadId` 判重（basename 为 `codex`/`codex.exe` 时并入 Codex 命名空间）；push 驱动均可配 `timeoutMs`/`minIntervalMs`，非 push 仍仅允许 `kind`。
+- **`probe-wake` 只读选层探测**：`mailbox-watch.mjs probe-wake` 在 `resolveContext` 前分派、不依赖调用者身份冒名，支持 flat 与联邦本机机器域；严格只读（不发试推、不改名册、不写任何文件/目录/锁），对每个本机 executor 顺序 `status` 子进程（白名单 env + `GIT_OPTIONAL_LOCKS=0`、30s 超时、恒传绝对 `--config`），单项失败容错 `statusOk:false` 整体仍退出 0；输出无时间戳、同状态逐字节一致的 JSON（`current`/`runtime`/`health`/`switchPreview`/`capabilities`/`advisory`，`keepCurrent` 恒 `true`，`switchPreview` 只反映共享互锁 blockers，`pidAlive` 不看心跳新鲜度），`items`/`skipped` 字典序。
+- **`bind-wake` 显式绑定与选层**：`mailbox-watch.mjs bind-wake` 仅改 flat `agents` 或联邦本机机器段 `machines[i].agents`（他机段不动，越出 `mainRoot` 或符号链接拒写），按 `--config` → `TEAMWORK_CONFIG`（原值不 trim）→ 默认名册解析绝对 `configPath`；固定锁序全局 `config-bind.lock`（`maxWaitMs:5000`）→ 本身份 `push.lock`（`maxWaitMs:2000`）并锁内重读重建防丢更新、锁外预停/写后 `ensure`、CAS 原文复核；共享切换互锁（`WAKE_SWITCH_RECORDS_UNREADABLE`/`WAKE_SWITCH_INFLIGHT_PUSH`/`WAKE_SWITCH_ALIVE_WAIT`），涉及 push 且 worker 在跑须 `--restart`（先停后写再启，预停预算 15s 可由 `TEAMWORK_BIND_STOP_WAIT_MS` 覆盖）或先 `stop`，否则 `WAKE_SWITCH_WORKER_STALE`；两 tmp 先 AGENTS 后 config rename、失败回滚带 `agentsRestored` 语义，AGENTS 核心/治理段与 `init` 同函数同源渲染并保留段外手写文本；同 kind 继承/覆盖与 `unchanged` 幂等零写盘（无 BOM LF 2 空格归一化、`command-argv` 保留大小写、`codex-queue` 小写 UUID）；错误统一 `watch_error=<code>` 首行与空 stdout，`--restart` 失败恢复 note 只进 message 的 `[worker_restore]` 行。
+- **`doctor --json` 只增键与 `WATCH_UNEXPECTED_WAIT` 泛化**：push 身份的 `wake` 摘要按真实驱动分派，只新增 `targetCheck`（`filesystem-exact`/`format-only`）与 `targetVerified`（仅 codex 文件系统精确核验为 true，`command-argv` 恒 false），`threadReady` 即端点预检结果，与 `binaryReady` 正交（整体就绪 `binaryReady && targetReady`）；`WATCH_UNEXPECTED_WAIT` 对 push 用实际 `kind` 插值（`codex-queue` 文案不变）。
+- **`config_changed` 磁盘一致性兜底**：自动 `runWakeHook` 与手动 `executeManualWake` 在持 `push.lock` 后比对磁盘规范化 `agent.wake` 与内存规范化值（含 `argvTemplate` 与大小写敏感 `threadId`），不一致时自动返回 `result:'ignored', reason:'config_changed'` 并打 stderr `wake_warning=WAKE_CONFIG_CHANGED`、手动返回 `{ status:'failed', code:'WAKE_CONFIG_CHANGED', notificationId }` 退出码 1（手动 stale 优先于预检失败写账本）；均不写 wake 账本记录、不改压制、不 spawn，被拦批次随后按 `ackRetryMs` 重投/换代补推。
+- **安装运行文件与升级提示**：`scripts/lib/wake-drivers.mjs` 随 `init` 复制进安装副本并登记进 `doctor` `RUNTIME_REQUIRED`（旧安装副本缺该文件时报 `RUNTIME_FILES_MISSING` 与版本 mismatch，升级需重跑 `init`）。
+
+### 变更
+
+- **兼容性与运行纪律**：`codex-queue` 全部配置规则、报错文案、默认 argv 与判重零回归；`status`/`pending`（含 `pending --brief`）默认 JSON 结构不变、`status.wake` 仍精确 `{ kind, waitExpected }`；`probe-wake` 只读不发试推不改名册、`bind-wake` 不与并发 `init`/手工保存名册同时执行（CAS 仅收窄窗口）；worker 不自动升降层、push 失败不自动降级挂 `wait`、端点必须由成员在自己会话自报 `threadId`（不按最新文件猜）；`bind-wake --restart` 的 `ensure` 三态成功判据为 `started`/`delivered` 或 `already_running && spawned:true`（`already_running` 且 `spawned!==true` 判失败）。
+- **文档与模板**：`docs/protocol.md` 登记 `command-argv` 完整 schema、`probe-wake`/`bind-wake` 参数/锁/互锁/JSON/错误码总表与配置生效语义；`templates/AGENTS.teamwork.md` 补 `command-argv`；`docs/agent-onboarding.md` 补主脑 `probe-wake`→成员自报→`bind-wake [--restart]` 流程；`docs/wake-channels-design.md` 加顶部与文末 v0.7.1 演进注记；`FRAMEWORK_VERSION` 升级为 `0.7.1`。
+
 ## [0.7.0] - 2027-01-01
 
 > 长程抗信息堆积与热/冷信息分层：阶段 A（热路径减负、运行态安全 GC、紧凑巡检 flag 与大批展示截断）与阶段 B（`pending --brief` 三问决策差分视图、`fresh` 事件变化标记、`ensure.nextAction`、`status.lastAck`、push 指针最小化与默认文本紧凑化）；默认 JSON 接口只增键不删既有键（阶段 A 唯一例外 `blockingTasksTotal`；阶段 B 文本紧凑视图与 `pending --brief` 走显式/默认文本通道，`chain-status`/`doctor` 的 `--json` 默认全量不变）。设计见 `docs/anti-accumulation-design.md`。
@@ -275,6 +293,7 @@
   设计文档默认外置（`roadmap.designDir`，默认 `../design`）
 - `init` 开箱即用：名册/信箱骨架/框架随仓分发/AGENTS 注入/设计目录惰性模板
 
+[0.7.1]: https://github.com/Zehee/agentTeamWork/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/Zehee/agentTeamWork/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/Zehee/agentTeamWork/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/Zehee/agentTeamWork/compare/v0.4.1...v0.5.0

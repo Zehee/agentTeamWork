@@ -41,7 +41,7 @@
   输出并退出。收到通知后先 ensure，接住整批并保存计划/TODO，再 ack，随后以 ack 返回的 `nextAfterSequence` 重新 wait。
   人工 `pending` 轮询模式不挂 `wait`，按 pending → 保存计划 → ack 闭环，`worker-only` 属预期（未声明 `wake` 的旧约定）。
 - **唤醒通道分层（名册 agent 的 `wake.kind`，`WAKE_KIND_META` 单一事实源）**：省略 `wake` 等价 `session-wait`；
-  `codex-queue`（push，仅 `executor`，必填全仓唯一 `threadId`；可选 `binaryPath`（建议留空自动解析）/`extraArgs`（安全黑名单）/`timeoutMs`/`minIntervalMs`）；
+  `codex-queue`（push，仅 `executor`，必填全仓唯一 `threadId`；可选 `binaryPath`（建议留空自动解析）/`extraArgs`（安全黑名单）/`timeoutMs`/`minIntervalMs`）；`command-argv`（push，受控 argv 模板，仅 `executor`，必填显式 `binaryPath`/`argvTemplate`/token `threadId`）；
   `manual-pending`（只允许 `kind`；`executor`/`coordinator` 可声明）；`subagent` 禁配 `wake`，校验细则见 `docs/protocol.md` §5。
 - **push 与 manual-pending 成员不挂也不运行 `wait`**（该模式 `wait` 会被拒并返回 `WATCH_WAIT_NOT_EXPECTED`）：
   push 布防 = worker `ensure` + `doctor` 该成员 `push-armed`（`armed:true`、`waitExpected:false`），无需会话 `wait`；

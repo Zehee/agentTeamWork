@@ -1,4 +1,4 @@
-// wake.mjs · 唤醒通道核心（自动触发判定 / 短互斥锁 / 记录与压制表 / 手动补推 / codex-queue 后端）
+// wake.mjs · 唤醒通道核心（自动触发判定 / 短互斥锁 / 记录与压制表 / 手动补推 / push 驱动后端适配（codex-queue / command-argv））
 //
 // 依赖方向：config 单一事实源来自 teamwork-config.mjs；同步 pending 读取与锁外粗读来自
 // mailbox-snapshot.mjs。本模块绝不 import mailbox-watch.mjs / doctor.mjs（防循环依赖），
@@ -10,10 +10,17 @@ import os from 'node:os';
 import path from 'node:path';
 
 import {
+  CONFIG_ENV,
   WAKE_KIND_META,
   agentById,
+  resolveWakeKind,
   stripBom,
+  validateTeamworkConfig,
 } from './teamwork-config.mjs';
+import {
+  getWakeDriverForKind,
+  normalizeComparableWake,
+} from './wake-drivers.mjs';
 import {
   filterAcknowledgedPending,
   readDeliveryState,
@@ -372,16 +379,61 @@ export function scanLastSpawnAtSync({ watchStateDir, agent, mode, fsImpl = fsSyn
   return { ok: true, lastSpawnAt: max };
 }
 
+/** 纯只读收集 wake/records/*.json：绝不创建目录、绝不写删任何文件。 */
+export function listWakeRecordsReadOnly(stateDir, { fsImpl = fsSync } = {}) {
+  const directory = wakeRecordsDirFor(stateDir);
+  let entries;
+  try {
+    entries = fsImpl.readdirSync(directory, { withFileTypes: true });
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') {
+      return { records: [], unreadableCount: 0 };
+    }
+    return { records: [], unreadableCount: 1 };
+  }
+  const records = [];
+  let unreadableCount = 0;
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    if (!entry || typeof entry.name !== 'string') continue;
+    if (typeof entry.isDirectory === 'function' && entry.isDirectory()) continue;
+    if (typeof entry.isSymbolicLink === 'function' && entry.isSymbolicLink()) continue;
+    if (!entry.name.endsWith('.json')) continue;
+    const file = path.join(directory, entry.name);
+    let text;
+    try {
+      text = fsImpl.readFileSync(file, 'utf8');
+    } catch (error) {
+      if (error?.code === 'ENOENT') continue;
+      unreadableCount += 1;
+      continue;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(stripBom(text));
+    } catch {
+      unreadableCount += 1;
+      continue;
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      unreadableCount += 1;
+      continue;
+    }
+    records.push(parsed);
+  }
+  return { records, unreadableCount };
+}
+
 // ---------------------------------------------------------------------------
 // 短互斥锁（硬链原子发布 + 隔离名接管/释放；纯同步；整体不抛）
 // ---------------------------------------------------------------------------
 
-export function acquirePushMutex(watchStateDir, mode, agent, options = {}) {
+function acquireNamedMutex(watchStateDir, lockPath, options = {}, meta = {}) {
   const { maxWaitMs = 0, fsImpl = fsSync, hooks = {} } = options ?? {};
+  const agent = meta.agent ?? null;
+  const mode = meta.mode ?? null;
   const nowFn = typeof hooks.now === 'function' ? hooks.now : () => Date.now();
   try {
     const wakeDir = wakeDirFor(watchStateDir);
-    const lockPath = wakePushLockPathFor(watchStateDir, mode, agent);
     const markerPath = wakeLockErrorPathFor(watchStateDir);
     const budget = Number.isFinite(maxWaitMs) ? Math.max(0, maxWaitMs) : 0;
     const deadline = nowFn() + budget;
@@ -549,6 +601,25 @@ export function acquirePushMutex(watchStateDir, mode, agent, options = {}) {
     } catch { /* ignore */ }
     return { ok: false, reason: 'lock_error', code: error?.code ?? 'WATCH_FAILED' };
   }
+}
+
+export function acquirePushMutex(watchStateDir, mode, agent, options = {}) {
+  return acquireNamedMutex(
+    watchStateDir,
+    wakePushLockPathFor(watchStateDir, mode, agent),
+    options,
+    { agent, mode },
+  );
+}
+
+export function acquireConfigMutex(watchStateDir, options = {}) {
+  const { maxWaitMs = 5000, fsImpl = fsSync, hooks = {} } = options ?? {};
+  return acquireNamedMutex(
+    watchStateDir,
+    path.join(wakeDirFor(watchStateDir), 'config-bind.lock'),
+    { maxWaitMs, fsImpl, hooks },
+    { agent: null, mode: 'config-bind' },
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -738,7 +809,7 @@ export function completePushAttempt({
 }
 
 // ---------------------------------------------------------------------------
-// codex-queue 后端：二进制解析 / 线程存在性预检
+// push 驱动后端适配（codex-queue / command-argv）：二进制解析 / 端点预检
 // ---------------------------------------------------------------------------
 
 function inspectExecutableFile(candidate, fsImpl = fsSync, platform = process.platform) {
@@ -1043,6 +1114,154 @@ export function precheckCodexThread({
   return { found: false, via: null, codexHome, checked };
 }
 
+/** 显式 binaryPath 预检（command-argv 专用）：只查显式路径，绝不回退 PATH/MSIX/CODEX_HOME。 */
+export function resolveExplicitBinary({ wake, fsImpl = fsSync, platform = process.platform } = {}) {
+  const raw = wake?.binaryPath;
+  if (typeof raw === 'string' && raw.trim() !== '') {
+    const inspection = inspectExecutableFile(raw, fsImpl, platform);
+    if (raw.trim() !== '' && inspection.ok) {
+      return {
+        ok: true,
+        path: raw,
+        tried: [{ source: 'binaryPath', detail: '显式 wake.binaryPath' }],
+        reason: null,
+      };
+    }
+    const reason = raw.trim() === '' ? '空路径' : String(inspection.reason ?? '不可用');
+    return {
+      ok: false,
+      path: null,
+      tried: [{ source: 'binaryPath', detail: `显式 binaryPath 不可用：${reason}` }],
+      reason,
+    };
+  }
+  return {
+    ok: false,
+    path: null,
+    tried: [{ source: 'binaryPath', detail: '未配置有效 binaryPath' }],
+    reason: '未配置 binaryPath',
+  };
+}
+
+const RUNTIME_PRECHECK_DEPS = Object.freeze({
+  resolveCodexBinary,
+  precheckCodexThread,
+  resolveExplicitBinary,
+});
+
+/** push 驱动目标预检统一入口：按 kind 查驱动并调用 driver.precheckTarget。 */
+export function precheckDriverTarget({
+  kind, wake, env, homeDir, platform, arch, fsImpl,
+} = {}, runtimeOverride = null) {
+  const driver = getWakeDriverForKind(kind);
+  if (!driver) {
+    return {
+      binaryOk: false,
+      threadOk: false,
+      binaryPath: null,
+      resolved: { ok: false, path: null, tried: [] },
+      thread: { found: false, via: null, checked: [] },
+      errorCode: 'WAKE_NOT_CONFIGURED',
+      driverId: null,
+      targetCheck: null,
+    };
+  }
+  const normOptions = {
+    env: env === undefined ? process.env : env,
+    homeDir: homeDir === undefined ? os.homedir() : homeDir,
+    platform: platform === undefined ? process.platform : platform,
+    arch: arch === undefined ? process.arch : arch,
+    fsImpl: fsImpl === undefined ? fsSync : fsImpl,
+  };
+  return driver.precheckTarget(wake ?? {}, normOptions, runtimeOverride ?? RUNTIME_PRECHECK_DEPS);
+}
+
+/** 纯只读驱动能力探测（不 spawn、不建目录）；非 push kind 返回防御对象。 */
+export function probeDriverCapabilities(kind, { wake = {}, env } = {}) {
+  const driver = getWakeDriverForKind(kind);
+  if (!driver) {
+    return {
+      kind: kind ?? null,
+      driver: null,
+      category: WAKE_KIND_META[kind]?.category ?? null,
+      push: false,
+    };
+  }
+  const precheck = precheckDriverTarget({
+    kind,
+    wake: wake && typeof wake === 'object' ? wake : {},
+    env: env === undefined ? process.env : env,
+    homeDir: os.homedir(),
+    platform: process.platform,
+    arch: process.arch,
+    fsImpl: fsSync,
+  });
+  const threadId = typeof wake?.threadId === 'string' && wake.threadId !== ''
+    ? wake.threadId
+    : null;
+  return {
+    kind: driver.kind,
+    driver: driver.id,
+    category: driver.category,
+    push: driver.category === 'push',
+    static: driver.probeCapabilities(),
+    binaryStrategy: driver.binaryStrategy,
+    precheckStrategy: driver.precheckStrategy,
+    binaryReady: precheck.binaryOk === true,
+    binaryPath: precheck.binaryPath,
+    threadIdPrefix: threadId ? threadId.slice(0, 8) : null,
+    targetCheck: precheck.targetCheck,
+    targetReady: precheck.threadOk === true,
+    targetVerified: driver.precheckStrategy === 'codex-thread' ? precheck.thread?.found === true : false,
+    threadVia: precheck.thread?.via ?? null,
+  };
+}
+
+/** 解析与 loadTeamworkConfig 同源的配置文件绝对路径（供磁盘 wake 一致性检查）。 */
+function resolveConfigFilePathForStaleCheck({ mainRoot, passthrough } = {}) {
+  const configAbs = passthrough && typeof passthrough === 'object' ? passthrough.configAbs : null;
+  if (typeof configAbs === 'string' && configAbs !== '') return path.resolve(configAbs);
+  const envConfig = process.env[CONFIG_ENV];
+  if (typeof envConfig === 'string' && envConfig !== '') return path.resolve(envConfig);
+  if (typeof mainRoot === 'string' && mainRoot !== '') return path.join(mainRoot, 'teamwork.config.json');
+  return null;
+}
+
+/**
+ * 磁盘名册与内存生效 wake 的一致性兜底：不一致（或磁盘配置不可读）返回 true 表示 stale 拒推。
+ * 只比较目标 agent 的规范化 wake 与生效 kind，不误伤其它 agent / host / $comment 变动。
+ */
+function isDiskWakeConfigStaleSync({
+  configFilePath, configInMemory, wakeFallback, mode, agent, fsImpl = fsSync,
+}) {
+  if (!configFilePath || !fsImpl.existsSync(configFilePath)) return false;
+  let diskConfig;
+  let diskWake;
+  try {
+    const diskRaw = JSON.parse(stripBom(fsImpl.readFileSync(configFilePath, 'utf8')));
+    diskConfig = validateTeamworkConfig(diskRaw);
+    const diskAgent = agentById(diskConfig, agent);
+    diskWake = diskAgent?.wake ?? { kind: 'session-wait' };
+  } catch {
+    return true;
+  }
+  const diskKind = resolveWakeKind(diskConfig, mode, agent);
+  const memAgent = configInMemory && typeof configInMemory === 'object'
+    ? agentById(configInMemory, agent)
+    : null;
+  const rawMemWake = memAgent && memAgent.wake !== undefined ? memAgent.wake : wakeFallback;
+  const memKindComputed = Boolean(configInMemory && typeof configInMemory === 'object');
+  const memKind = memKindComputed ? resolveWakeKind(configInMemory, mode, agent) : diskKind;
+  let memComparable;
+  try {
+    memComparable = JSON.stringify(normalizeComparableWake(rawMemWake));
+  } catch {
+    memComparable = JSON.stringify(rawMemWake ?? null);
+  }
+  const diskComparable = JSON.stringify(diskWake);
+  return diskComparable !== memComparable || (memKindComputed && memKind !== diskKind);
+}
+
 // ---------------------------------------------------------------------------
 // 默认 runner（定时器 / exit / close / error 状态机）
 // ---------------------------------------------------------------------------
@@ -1178,21 +1397,8 @@ function passthroughTextFor(passthrough) {
   return parts.join(' ');
 }
 
-function performPrecheck({ wake, env, homeDir, platform, arch, fsImpl }) {
-  const resolved = resolveCodexBinary({ wake: wake ?? {}, env, homeDir, platform, arch, fsImpl });
-  const thread = precheckCodexThread({
-    threadId: String(wake?.threadId ?? '').toLowerCase(), env, homeDir, fsImpl,
-  });
-  const binaryOk = resolved.ok === true && typeof resolved.path === 'string';
-  const threadOk = thread.found === true;
-  return {
-    binaryOk,
-    threadOk,
-    binaryPath: binaryOk ? resolved.path : null,
-    resolved,
-    thread,
-    errorCode: !binaryOk ? 'WAKE_BINARY_NOT_FOUND' : (!threadOk ? 'WAKE_THREAD_NOT_FOUND' : null),
-  };
+function performPrecheck({ kind, wake, env, homeDir, platform, arch, fsImpl } = {}) {
+  return precheckDriverTarget({ kind, wake, env, homeDir, platform, arch, fsImpl });
 }
 
 // ---------------------------------------------------------------------------
@@ -1231,6 +1437,10 @@ async function runWakeHookInner(options) {
   if (mode !== 'task' || WAKE_KIND_META[kind]?.category !== 'push') {
     return { result: 'ignored', reason: 'not_push' };
   }
+  const driver = getWakeDriverForKind(kind);
+  if (!driver) {
+    return { result: 'ignored', reason: 'not_push' };
+  }
   if (!event || typeof event !== 'object' || typeof event.notificationId !== 'string') {
     return { result: 'ignored', reason: 'bad_event' };
   }
@@ -1249,6 +1459,7 @@ async function runWakeHookInner(options) {
     : (Array.isArray(wake.extraArgs) ? wake.extraArgs : []);
   const threadId = options.threadId ?? wake.threadId ?? '';
   const binaryPathOption = options.binaryPath ?? wake.binaryPath ?? '';
+  const configFilePathForStale = resolveConfigFilePathForStaleCheck({ mainRoot, passthrough });
 
   // 1. stop 预检（不写任何文件）
   if (stopFilePath && fsImpl.existsSync(stopFilePath)) {
@@ -1379,10 +1590,12 @@ async function runWakeHookInner(options) {
 
   // 6. push 分支
   const precheck = performPrecheck({
+    kind,
     wake: {
       ...wake,
       binaryPath: binaryPathOption,
       threadId,
+      extraArgs,
     },
     env, homeDir, platform, arch, fsImpl,
   });
@@ -1410,6 +1623,16 @@ async function runWakeHookInner(options) {
       try {
         if (stopFilePath && fsImpl.existsSync(stopFilePath)) {
           return { type: 'abort_stop' };
+        }
+        if (isDiskWakeConfigStaleSync({
+          configFilePath: configFilePathForStale,
+          configInMemory: options.config,
+          wakeFallback: wake,
+          mode,
+          agent: agentId,
+          fsImpl,
+        })) {
+          return { type: 'abort_config_changed' };
         }
         const ledger = scanLastSpawnAtSync({ watchStateDir, agent: agentId, mode, fsImpl });
         if (!ledger.ok) {
@@ -1489,6 +1712,18 @@ async function runWakeHookInner(options) {
     });
     return { action: 'abort_stop', result: 'skipped', reason: decision.reason };
   }
+  if (action.type === 'abort_config_changed') {
+    appendWakeAudit({
+      watchStateDir,
+      entry: {
+        ...auditBase, result: 'skipped', binaryResolved: binaryResolvedMasked, detail: 'config_changed', errorCode: null,
+      },
+    });
+    try {
+      console.error(`wake_warning=WAKE_CONFIG_CHANGED agent=${agentId} 放弃按旧内存配置推送`);
+    } catch { /* ignore */ }
+    return { action: 'abort_config_changed', result: 'ignored', reason: 'config_changed' };
+  }
   if (action.type === 'throttled') {
     saveMergeKeep(watchStateDir, mode, agentId, oldSuppression, decision.nextSuppressionEntries, { fsImpl });
     appendWakeAudit({
@@ -1555,7 +1790,7 @@ async function runWakeHookInner(options) {
     sequence: Number.isFinite(event.sequence) ? event.sequence : null,
   });
   const messagePreview = pointerText.slice(0, 300);
-  const argv = ['queue', '--thread', threadId, '--message', pointerText, ...extraArgs];
+  const argv = driver.buildArgv({ ...wake, threadId, extraArgs }, pointerText);
   const runner = typeof options.runner === 'function' ? options.runner : createDefaultRunner();
   const spawnStartedAt = Date.now();
   let outcome;
@@ -1754,7 +1989,7 @@ async function executeManualWakeInner(options) {
     ...overrides,
   });
 
-  if (mode !== 'task' || WAKE_KIND_META[kind]?.category !== 'push' || typeof agentId !== 'string') {
+  const notConfiguredResult = () => {
     appendWakeAudit({
       watchStateDir,
       entry: makeAuditEntry({ result: 'failed', errorCode: 'WAKE_NOT_CONFIGURED' }),
@@ -1762,9 +1997,17 @@ async function executeManualWakeInner(options) {
     return {
       exitCode: 1,
       stdoutObj: { status: 'failed', code: 'WAKE_NOT_CONFIGURED' },
-      stderrMessage: 'watch_error=WAKE_NOT_CONFIGURED: 该身份未配置可推送的 wake 通道（需要 task 模式 executor 且 wake.kind=codex-queue）',
+      stderrMessage: 'watch_error=WAKE_NOT_CONFIGURED: 该身份未配置可推送的 wake 通道（需要 task 模式 executor 且 wake.kind 为已注册 push 驱动（codex-queue / command-argv））',
       auditResult: 'failed',
     };
+  };
+
+  if (mode !== 'task' || WAKE_KIND_META[kind]?.category !== 'push' || typeof agentId !== 'string') {
+    return notConfiguredResult();
+  }
+  const driver = getWakeDriverForKind(kind);
+  if (!driver) {
+    return notConfiguredResult();
   }
 
   const timeoutMs = Number.isFinite(options.timeoutMs)
@@ -1778,10 +2021,12 @@ async function executeManualWakeInner(options) {
     : (Array.isArray(wake.extraArgs) ? wake.extraArgs : []);
   const threadId = options.threadId ?? wake.threadId ?? '';
   const binaryPathOption = options.binaryPath ?? wake.binaryPath ?? '';
+  const configFilePathForStale = resolveConfigFilePathForStaleCheck({ mainRoot, passthrough });
 
   // 2. 锁外只读预检
   const precheck = performPrecheck({
-    wake: { ...wake, binaryPath: binaryPathOption, threadId },
+    kind,
+    wake: { ...wake, binaryPath: binaryPathOption, threadId, extraArgs },
     env, homeDir, platform, arch, fsImpl,
   });
   const binaryResolvedMasked = maskHome(precheck.binaryPath ?? null);
@@ -1892,6 +2137,22 @@ async function executeManualWakeInner(options) {
             audit: 'already_pushed',
           };
         }
+      }
+      if (isDiskWakeConfigStaleSync({
+        configFilePath: configFilePathForStale,
+        configInMemory: options.config,
+        wakeFallback: wake,
+        mode,
+        agent: agentId,
+        fsImpl,
+      })) {
+        return {
+          kind: 'result',
+          out: { status: 'failed', code: 'WAKE_CONFIG_CHANGED', notificationId },
+          exit: 1,
+          audit: 'failed',
+          errMessage: 'config_changed',
+        };
       }
       if (!precheck.binaryOk || !precheck.threadOk) {
         const failure = {
@@ -2040,7 +2301,7 @@ async function executeManualWakeInner(options) {
     sequence: Number.isInteger(pendingSnapshot?.sequence) ? pendingSnapshot.sequence : null,
   });
   const messagePreview = pointerText.slice(0, 300);
-  const argv = ['queue', '--thread', threadId, '--message', pointerText, ...extraArgs];
+  const argv = driver.buildArgv({ ...wake, threadId, extraArgs }, pointerText);
   const runner = typeof runnerOption === 'function' ? runnerOption : createDefaultRunner();
   const spawnStartedAt = Date.now();
   let outcome;

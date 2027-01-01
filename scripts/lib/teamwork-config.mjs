@@ -44,6 +44,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import {
+  WAKE_DRIVERS,
+  WAKE_KIND_ORDER,
+  getWakeDriverForKind,
+} from './wake-drivers.mjs';
+
 export const CONFIG_ENV = 'TEAMWORK_CONFIG';
 export const AGENT_ENV = 'TEAMWORK_AGENT';
 export const HOST_ENV = 'TEAMWORK_HOST';
@@ -108,15 +114,29 @@ export class TeamworkConfigError extends Error {
 }
 
 /** 唤醒通道单一事实源元数据：kind 值一旦发布不改名；消费方按 category/waitExpected 分派。 */
-export const WAKE_KIND_META = Object.freeze({
+const NON_PUSH_WAKE_KIND_META = Object.freeze({
   'session-wait': Object.freeze({ category: 'session-wait', waitExpected: true, backend: null }),
-  'codex-queue': Object.freeze({ category: 'push', waitExpected: false, backend: 'codex-queue' }),
   'manual-pending': Object.freeze({ category: 'manual', waitExpected: false, backend: null }),
 });
 
-const WAKE_KEYS = Object.freeze(['kind', 'threadId', 'binaryPath', 'extraArgs', 'timeoutMs', 'minIntervalMs']);
-const WAKE_THREAD_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const WAKE_FORBIDDEN_ARG_RE = /^(--thread|--message|-t|-m)(=|$)/i;
+export const WAKE_KIND_META = Object.freeze(Object.fromEntries(
+  WAKE_KIND_ORDER.map((kind) => {
+    const driver = getWakeDriverForKind(kind);
+    if (driver) {
+      return [kind, Object.freeze({
+        category: driver.category,
+        waitExpected: driver.waitExpected,
+        backend: driver.backend,
+      })];
+    }
+    return [kind, NON_PUSH_WAKE_KIND_META[kind]
+      ?? Object.freeze({ category: 'session-wait', waitExpected: true, backend: null })];
+  }),
+));
+
+const WAKE_KEYS = Object.freeze([
+  'kind', 'threadId', 'binaryPath', 'extraArgs', 'timeoutMs', 'minIntervalMs', 'argvTemplate',
+]);
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -148,7 +168,7 @@ function validateWake(rawWake, role, where) {
   }
   const presentKeys = Object.keys(rawWake)
     .filter((key) => key !== '$comment' && key !== 'kind' && rawWake[key] !== undefined);
-  if (kind !== 'codex-queue') {
+  if (WAKE_KIND_META[kind].category !== 'push') {
     if (role !== 'executor' && role !== 'coordinator') {
       throw new TeamworkConfigError(`${label}：${kind} 仅允许 executor 或 coordinator`);
     }
@@ -157,60 +177,16 @@ function validateWake(rawWake, role, where) {
     }
     return { kind };
   }
-  if (role !== 'executor') {
-    throw new TeamworkConfigError(`${label}：codex-queue 仅允许 role=executor`);
+  const driver = getWakeDriverForKind(kind);
+  if (!driver) {
+    throw new TeamworkConfigError(`${label}.kind 无已注册 push 驱动：${kind}`);
   }
-  if (typeof rawWake.threadId !== 'string' || !WAKE_THREAD_ID_RE.test(rawWake.threadId)) {
-    throw new TeamworkConfigError(`${label}.threadId 必填且必须是合法 UUID：${rawWake.threadId}`);
+  try {
+    return driver.validateConfig(rawWake, role, label);
+  } catch (error) {
+    if (error?.code === 'TEAMWORK_CONFIG_INVALID') throw new TeamworkConfigError(error.message);
+    throw error;
   }
-  const wake = { kind, threadId: rawWake.threadId.toLowerCase() };
-  if (rawWake.binaryPath !== undefined && rawWake.binaryPath !== null) {
-    if (typeof rawWake.binaryPath !== 'string') {
-      throw new TeamworkConfigError(`${label}.binaryPath 必须是字符串`);
-    }
-    if (rawWake.binaryPath !== '') {
-      const value = rawWake.binaryPath;
-      if (/[\u0000-\u001f]/.test(value)) {
-        throw new TeamworkConfigError(`${label}.binaryPath 不得含控制字符`);
-      }
-      const absolute = value.startsWith('/') || /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\');
-      if (!absolute) {
-        throw new TeamworkConfigError(`${label}.binaryPath 必须是绝对路径（/、盘符或 UNC）：${value}`);
-      }
-      const lower = value.toLowerCase();
-      if (lower.endsWith('.cmd') || lower.endsWith('.bat') || lower.endsWith('.ps1')) {
-        throw new TeamworkConfigError(`${label}.binaryPath 不得指向脚本包装器（.cmd/.bat/.ps1）：${value}`);
-      }
-      wake.binaryPath = value;
-    }
-  }
-  if (rawWake.extraArgs !== undefined && rawWake.extraArgs !== null) {
-    if (!Array.isArray(rawWake.extraArgs)) {
-      throw new TeamworkConfigError(`${label}.extraArgs 必须是字符串数组`);
-    }
-    const args = [];
-    for (const [index, item] of rawWake.extraArgs.entries()) {
-      if (typeof item !== 'string' || item === '' || item.includes('\0')) {
-        throw new TeamworkConfigError(`${label}.extraArgs[${index}] 必须是非空且不含 \\0 的字符串`);
-      }
-      if (item === '--' || WAKE_FORBIDDEN_ARG_RE.test(item)) {
-        throw new TeamworkConfigError(`${label}.extraArgs[${index}] 不允许覆盖 thread/message 参数：${item}`);
-      }
-      args.push(item);
-    }
-    if (args.length > 0) wake.extraArgs = args;
-  }
-  const timeoutMs = rawWake.timeoutMs === undefined ? 15000 : rawWake.timeoutMs;
-  if (!Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 30000) {
-    throw new TeamworkConfigError(`${label}.timeoutMs 必须是 [1000, 30000] 的整数：${rawWake.timeoutMs}`);
-  }
-  const minIntervalMs = rawWake.minIntervalMs === undefined ? 10000 : rawWake.minIntervalMs;
-  if (!Number.isInteger(minIntervalMs) || minIntervalMs < 0 || minIntervalMs > 60000) {
-    throw new TeamworkConfigError(`${label}.minIntervalMs 必须是 [0, 60000] 的整数：${rawWake.minIntervalMs}`);
-  }
-  wake.timeoutMs = timeoutMs;
-  wake.minIntervalMs = minIntervalMs;
-  return wake;
 }
 
 function validateAgent(raw, where) {
@@ -376,6 +352,41 @@ export function validateTeamworkConfig(raw, source = '<inline>') {
   if (new Set(wakeThreadIds).size !== wakeThreadIds.length) {
     throw new TeamworkConfigError(`wake.threadId 全仓重复：${wakeThreadIds.join(', ')}`);
   }
+  const commandArgvAgents = allAgents.filter((agent) => agent.wake?.kind === 'command-argv');
+  if (commandArgvAgents.length > 0) {
+    const seenEndpointKeys = new Map();
+    const duplicateThreadIds = new Set();
+    for (const agent of commandArgvAgents) {
+      const key = WAKE_DRIVERS['command-argv'].endpointUniquenessKey(agent.wake);
+      if (seenEndpointKeys.has(key)) {
+        duplicateThreadIds.add(agent.wake.threadId);
+      } else {
+        seenEndpointKeys.set(key, agent.id);
+      }
+    }
+    if (duplicateThreadIds.size > 0) {
+      throw new TeamworkConfigError(`wake 端点绑定重复（同 binaryPath 同 threadId）：${[...duplicateThreadIds].join(', ')}`);
+    }
+    const codexThreadIds = new Set(wakeThreadIds);
+    const codexBinaryThreads = new Map();
+    const codexConflicts = [];
+    for (const agent of commandArgvAgents) {
+      const binary = String(agent.wake.binaryPath ?? '');
+      const baseName = path.basename(binary.replace(/\\/g, '/')).toLowerCase();
+      if (baseName !== 'codex' && baseName !== 'codex.exe') continue;
+      const lowerThreadId = String(agent.wake.threadId ?? '').toLowerCase();
+      if (codexThreadIds.has(lowerThreadId) || codexBinaryThreads.has(lowerThreadId)) {
+        codexConflicts.push(agent.wake.threadId);
+      } else {
+        codexBinaryThreads.set(lowerThreadId, agent.id);
+      }
+    }
+    if (codexConflicts.length > 0) {
+      throw new TeamworkConfigError(
+        `wake.threadId 全仓重复（command-argv 指向 codex 二进制，与 codex-queue 或其它 command-argv 冲突）：${codexConflicts.join(', ')}`,
+      );
+    }
+  }
   if (!isPlainObject(config.transport)) throw new TeamworkConfigError('transport 必须是对象');
   assertKnownNestedKeys(config.transport, ['mode', 'pullCommand', 'watchPaths', 'pullIntervalMs'], 'transport');
   if (config.transport.pullCommand !== null && config.transport.pullCommand !== undefined) {
@@ -515,6 +526,39 @@ export function machineForHost(config, env = {}) {
   if (!isFederated(config)) return machinesOf(config)[0];
   const here = hostKey(currentHost(env));
   return config.machines.find((machine) => hostKey(machine.host) === here) ?? null;
+}
+
+/**
+ * 本机机器域与成员范围（probe/bind 与 doctor 本机名单同源）。
+ * flat 直接取 machinesOf(config)[0] 不做 host 匹配；联邦按 host 与 machine.host 的 hostKey 匹配
+ * （host 显式传入，绝不读 TEAMWORK_HOST）。联邦未登记时 localMachine 为 null 且名单均为空。
+ */
+export function resolveLocalMachineScope(config, { host = os.hostname() } = {}) {
+  const federated = isFederated(config);
+  const hereKey = hostKey(host);
+  let localMachine = null;
+  if (federated) {
+    localMachine = machinesOf(config).find((machine) => hostKey(machine.host) === hereKey) ?? null;
+  } else {
+    localMachine = machinesOf(config)[0] ?? null;
+  }
+  const localAgents = localMachine
+    ? (federated ? (localMachine.agents ?? []) : (config?.agents ?? localMachine.agents ?? []))
+    : [];
+  const isRemoteExecutor = (agent) => Boolean(agent)
+    && agent.role === 'executor'
+    && typeof agent.host === 'string'
+    && agent.host !== ''
+    && hostKey(agent.host) !== hereKey;
+  const localExecutors = localAgents.filter((agent) => agent && agent.role === 'executor' && !isRemoteExecutor(agent));
+  const remoteExecutorsInLocalScope = localAgents.filter(isRemoteExecutor);
+  return {
+    federated,
+    localMachine,
+    localAgents,
+    localExecutors,
+    remoteExecutorsInLocalScope,
+  };
 }
 
 export function machineById(config, id) {

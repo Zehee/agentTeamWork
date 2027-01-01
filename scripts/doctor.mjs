@@ -41,12 +41,15 @@ import {
 import {
   maskHome,
   precheckCodexThread,
+  precheckDriverTarget,
   resolveCodexBinary,
+  resolveExplicitBinary,
   wakeDirFor,
   wakeLockErrorPathFor,
   wakePushLockPathFor,
   wakeRecordsDirFor,
 } from './lib/wake.mjs';
+import { getWakeDriverForKind } from './lib/wake-drivers.mjs';
 
 const SELF_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SOURCE_ROOT = path.resolve(SELF_DIR, '..');
@@ -72,6 +75,7 @@ const RUNTIME_REQUIRED = [
   'scripts/lib/mailbox-snapshot.mjs',
   'scripts/lib/transport.mjs',
   'scripts/lib/wake.mjs',
+  'scripts/lib/wake-drivers.mjs',
   'assets/cockpit.html',
   'assets/cockpit.css',
   'assets/cockpit.core.js',
@@ -686,22 +690,33 @@ function inspectPushLock(stateDir, mode, agent, addIssue) {
   }
 }
 
-function wakeNotReadyDetail(mode, agent, resolved, thread, wake) {
+function wakeNotReadyDetail(mode, agent, resolved, thread, wake, kind) {
+  const driver = getWakeDriverForKind(kind);
+  const strategy = driver?.precheckStrategy ?? 'codex-thread';
+  const binaryStrategy = driver?.binaryStrategy ?? 'codex';
   const parts = [];
   const binaryOk = resolved?.ok === true && typeof resolved.path === 'string';
   const threadOk = thread?.found === true;
   if (!binaryOk) {
-    const triedSummary = (Array.isArray(resolved?.tried) ? resolved.tried : [])
-      .map((item) => `${item?.source ?? 'unknown'}:${maskHome(String(item?.detail ?? ''))}`)
-      .join('; ');
-    parts.push(`WAKE_BINARY_NOT_FOUND（tried: ${triedSummary || '无'}；请在名册设置 wake.binaryPath 指向真实 codex.exe）`);
+    if (binaryStrategy === 'explicit') {
+      parts.push(`WAKE_BINARY_NOT_FOUND（binaryPath: ${maskHome(String(wake?.binaryPath ?? ''))} 不可用；command-argv 需显式可执行 binaryPath，不支持 .cmd/.bat/.ps1）`);
+    } else {
+      const triedSummary = (Array.isArray(resolved?.tried) ? resolved.tried : [])
+        .map((item) => `${item?.source ?? 'unknown'}:${maskHome(String(item?.detail ?? ''))}`)
+        .join('; ');
+      parts.push(`WAKE_BINARY_NOT_FOUND（tried: ${triedSummary || '无'}；请在名册设置 wake.binaryPath 指向真实 codex.exe）`);
+    }
   }
   if (!threadOk) {
-    const threadId = typeof wake?.threadId === 'string' ? wake.threadId : '';
-    const checked = (Array.isArray(thread?.checked) ? thread.checked : [])
-      .map((item) => maskHome(String(item)))
-      .join(', ');
-    parts.push(`WAKE_THREAD_NOT_FOUND（threadId 前缀 ${threadId.slice(0, 8)}，checked: ${checked || '无'}；请在桌面打开该会话或核对 threadId）`);
+    if (strategy === 'format-only') {
+      parts.push('WAKE_THREAD_NOT_FOUND（threadId 格式或驱动参数形态不符合要求）');
+    } else {
+      const threadId = typeof wake?.threadId === 'string' ? wake.threadId : '';
+      const checked = (Array.isArray(thread?.checked) ? thread.checked : [])
+        .map((item) => maskHome(String(item)))
+        .join(', ');
+      parts.push(`WAKE_THREAD_NOT_FOUND（threadId 前缀 ${threadId.slice(0, 8)}，checked: ${checked || '无'}；请在桌面打开该会话或核对 threadId）`);
+    }
   }
   return `${mode}/${agent}：推送通道未就绪——${parts.join('；')}`;
 }
@@ -735,36 +750,52 @@ function collectWatchers(mainRoot, configInfo, configPath, machine, addIssue) {
   let ledgerUnreadableReported = false;
   const binaryCache = new Map();
   const threadCache = new Map();
-  const resolveBinaryCached = (wake) => {
+  const explicitCache = new Map();
+  const resolveBinaryCached = ({
+    wake, env = process.env, homeDir = os.homedir(), platform = process.platform, arch = process.arch, fsImpl = fs,
+  } = {}) => {
     const key = JSON.stringify([
       wake?.binaryPath ?? '',
-      process.env.ProgramFiles ?? '',
-      process.env.LOCALAPPDATA ?? '',
-      process.env.CODEX_HOME ?? '',
-      os.homedir(),
-      process.platform,
-      process.arch,
+      env?.ProgramFiles ?? '',
+      env?.LOCALAPPDATA ?? '',
+      env?.CODEX_HOME ?? '',
+      homeDir,
+      platform,
+      arch,
     ]);
     if (!binaryCache.has(key)) {
       binaryCache.set(key, resolveCodexBinary({
-        wake: wake ?? {},
-        env: process.env,
-        homeDir: os.homedir(),
-        platform: process.platform,
-        arch: process.arch,
-        fsImpl: fs,
+        wake: wake ?? {}, env, homeDir, platform, arch, fsImpl,
       }));
     }
     return binaryCache.get(key);
   };
-  const precheckThreadCached = (threadId) => {
-    const key = JSON.stringify([threadId, process.env.CODEX_HOME ?? '', os.homedir()]);
+  const precheckThreadCached = ({
+    threadId, env = process.env, homeDir = os.homedir(), fsImpl = fs,
+  } = {}) => {
+    const key = JSON.stringify([String(threadId ?? '').toLowerCase(), env?.CODEX_HOME ?? '', homeDir]);
     if (!threadCache.has(key)) {
       threadCache.set(key, precheckCodexThread({
-        threadId, env: process.env, homeDir: os.homedir(), fsImpl: fs,
+        threadId, env, homeDir, fsImpl,
       }));
     }
     return threadCache.get(key);
+  };
+  const resolveExplicitBinaryCached = ({
+    wake, fsImpl = fs, platform = process.platform,
+  } = {}) => {
+    const key = JSON.stringify(['explicit', wake?.binaryPath ?? '', platform]);
+    if (!explicitCache.has(key)) {
+      explicitCache.set(key, resolveExplicitBinary({
+        wake: wake ?? {}, fsImpl, platform,
+      }));
+    }
+    return explicitCache.get(key);
+  };
+  const runtimeCached = {
+    resolveCodexBinary: resolveBinaryCached,
+    precheckCodexThread: precheckThreadCached,
+    resolveExplicitBinary: resolveExplicitBinaryCached,
   };
   const reportLedgerUnreadable = () => {
     if (ledgerUnreadableReported) return;
@@ -799,10 +830,19 @@ function collectWatchers(mainRoot, configInfo, configPath, machine, addIssue) {
       };
     }
     const wake = agentRecord?.wake ?? {};
-    const resolved = resolveBinaryCached(wake);
-    const thread = precheckThreadCached(String(wake.threadId ?? '').toLowerCase());
-    const binaryReady = resolved.ok === true && typeof resolved.path === 'string';
-    const threadReady = thread.found === true;
+    const precheck = precheckDriverTarget({
+      kind: wakeKind,
+      wake,
+      env: process.env,
+      homeDir: os.homedir(),
+      platform: process.platform,
+      arch: process.arch,
+      fsImpl: fs,
+    }, runtimeCached);
+    const resolved = precheck.resolved;
+    const thread = precheck.thread;
+    const binaryReady = resolved?.ok === true && typeof resolved.path === 'string';
+    const threadReady = thread?.found === true;
     if (recordsCache.unreadable) reportLedgerUnreadable();
     let last = null;
     if (!recordsCache.unreadable) {
@@ -813,12 +853,13 @@ function collectWatchers(mainRoot, configInfo, configPath, machine, addIssue) {
         if (last === null || currentAt > lastAt) last = record;
       }
     }
+    const driver = getWakeDriverForKind(wakeKind);
     return {
       waitExpected: false,
       resolved,
       thread,
       wake: {
-        kind: 'codex-queue',
+        kind: wakeKind,
         waitExpected: false,
         threadIdPrefix: typeof wake.threadId === 'string' ? wake.threadId.slice(0, 8) : null,
         binaryReady,
@@ -827,6 +868,8 @@ function collectWatchers(mainRoot, configInfo, configPath, machine, addIssue) {
         lastWakeAt: last?.at ?? null,
         lastWakeRc: last?.rc ?? null,
         lastWakeStatus: last?.status ?? null,
+        targetCheck: precheck.targetCheck,
+        targetVerified: driver?.precheckStrategy === 'codex-thread' ? thread?.found === true : false,
       },
     };
   };
@@ -933,13 +976,13 @@ function collectWatchers(mainRoot, configInfo, configPath, machine, addIssue) {
           `${mode}/${agent}：未观测到常驻 worker 运行${json.stopRequested === true ? '（存在 stop 请求）' : ''}`, source);
         if (!wakeReady) {
           addIssue('warning', 'WAKE_CHANNEL_NOT_READY',
-            wakeNotReadyDetail(mode, agent, resolved, thread, wake), source);
+            wakeNotReadyDetail(mode, agent, resolved, thread, wake, wakeKind), source);
         }
       } else if (!wakeReady) {
         status = 'wake-blocked';
         armed = false;
         addIssue('warning', 'WAKE_CHANNEL_NOT_READY',
-          wakeNotReadyDetail(mode, agent, resolved, thread, wake), source);
+          wakeNotReadyDetail(mode, agent, resolved, thread, wake, wakeKind), source);
       } else if (record && (record.status === 'failed' || staleInflight)) {
         status = 'push-failed';
         armed = false;
@@ -952,7 +995,7 @@ function collectWatchers(mainRoot, configInfo, configPath, machine, addIssue) {
       }
       if (waitObserved) {
         addIssue('warning', 'WATCH_UNEXPECTED_WAIT',
-          `${mode}/${agent}：wake 模式 codex-queue（外部推送）不挂 wait，但观测到本机 alive wait 进程——请引导成员结束会话内残留 wait 并复核 waitObserved=false`, source);
+          `${mode}/${agent}：wake 模式 ${wakeKind}（外部推送）不挂 wait，但观测到本机 alive wait 进程——请引导成员结束会话内残留 wait 并复核 waitObserved=false`, source);
       }
       if (wakeReady && workerRunning && pendingJson?.id && record?.status === 'ok') {
         const parsedNotified = Date.parse(pendingJson.firstNotifiedAt);

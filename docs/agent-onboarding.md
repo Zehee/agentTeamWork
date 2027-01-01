@@ -152,8 +152,10 @@ node "<FW_TMP>/scripts/init.mjs" --yes --answers "<ANSWERS>" --dir "<REPO>"
 ```json
 { "kind": "codex-queue", "threadId": "01a2cb88-d06a-7960-8b8c-864dbeaf6afd", "binaryPath": "" }
 ```
-`threadId` 为通用 UUID（含 v7）且全仓唯一，`binaryPath` 建议留空自动解析；`session-wait`/`manual-pending` 只允许 `kind`（非 push 带专属键等非法字段会让整份配置报错），`subagent` 禁配 `wake`、`codex-queue` 仅 `executor` 可声明。切模式先 `stop --agent <成员>`；改完按 **改 `teamwork.config.json` → 重跑 `init` → commit `teamwork.config.json` 与 `AGENTS.md` → `ensure`** 执行，只改 `wake` 不重跑 `init` 会继续按旧文案催挂 `wait`。
+`threadId` 为通用 UUID（含 v7）且全仓唯一，`binaryPath` 建议留空自动解析；`session-wait`/`manual-pending` 只允许 `kind`（非 push 带专属键等非法字段会让整份配置报错），`subagent` 禁配 `wake`、`codex-queue` 仅 `executor` 可声明。切模式先 `stop --agent <成员>`；首选 `bind-wake`（自动校验/互锁/同步 `AGENTS.md`，涉及 push 且 worker 在跑时须加 `--restart`），或手工按 **改 `teamwork.config.json` → 重跑 `init` → commit `teamwork.config.json` 与 `AGENTS.md` → `ensure`** 执行——**手工直接编辑名册**改 `wake` 而不重跑 `init` 会继续按旧文案催挂 `wait`。
 布防验收 = worker `ensure` + `doctor` 该成员 `push-armed`（`armed:true`、`waitExpected:false`）+ 受控 smoke 验证 `turn_trigger=='queue'`，不要求会话 `wait`；push 会话内 `wait` 会被代码护栏拒绝并返回 `WATCH_WAIT_NOT_EXPECTED`。推送只发最小短指针（唤醒头 + 完整 `notificationId` 与 `sequence` + 一行可执行 `pending` 命令），固定同一 `threadId` 滚动多轮自然积累上下文；成员先运行 `pending`（或 `pending --brief`）取完整批次 `id` 与任务书 `file` → 读任务书全文 → 保存计划 → 按完整 `id` 执行 `ack --notification` → 施工 → 原子报告到主仓 `report/` → **结束回合不挂 `wait`**。休眠/断网时 queued ≠ consumed，恢复后队列自消费；下线流程：`stop --agent codex` → 核对 `activeChains` 与最后链归档合入 → 名册保留不派单（worker 已停不再推）。
+**主脑选层探测与显式绑推（v0.7.1，`codex-queue`/`command-argv` 等 push 驱动）**：升级 push 前主脑先跑 `node "<ATW_SCRIPTS>/mailbox-watch.mjs" probe-wake`（严格只读、不发试推、不改名册，看本机可用 push 驱动/建议与 `switchPreview` blockers）；push 端点必须由成员在**自己会话**自报 `threadId`（Codex 成员核对主会话 UUID，绝不按最新 rollout/文件猜）。
+主脑再执行 `node "<ATW_SCRIPTS>/mailbox-watch.mjs" bind-wake --agent <成员> --kind codex-queue --thread-id <THREAD_ID>`（`command-argv` 另传 `--binary-path <绝对可执行文件>` 与 `--argv-template '<JSON数组>'`；worker 在跑时必须加 `--restart`，先停后写再启）写名册并同步 `AGENTS.md` 核心/治理段、重启 worker；`bind-wake` 不要与并发 `init`/手工保存名册同时执行，失败按 `watch_error=` 码处理并重试，push 失败不自动降级挂 `wait`。
 
 人工 `pending` 轮询模式下不要求 `wait`：doctor 的 `worker-only` 属预期（显式声明 `manual-pending` 才报 `manual-armed`；未声明 `wake` 的旧「人工 pending 散文约定」仍为 `worker-only` 兼容），确认 worker 运行后按第 3 档操作卡或已有会话开始手动轮询即可（不挂 `wait`）。
 
@@ -176,7 +178,7 @@ node "<FW_TMP>/scripts/init.mjs" --yes --answers "<ANSWERS>" --dir "<REPO>"
      - 读 `<REPO>/AGENTS.md` 协作段；
      - 在 `<WT_DIR>` 运行 `node "<ATW_SCRIPTS>/identity.mjs" whoami` 确认执行者身份（未识别则运行 `node "<ATW_SCRIPTS>/identity.mjs" init --agent` 并传入本人花名）；
      - 运行 `node "<ATW_SCRIPTS>/mailbox-watch.mjs" ensure`；`pending` 查看并接住整批、`ack --notification` 传入实际输出中的 `id`（不因 `status.pending` 未刷新而重试）；
-     - 自动模式下用刚 ack 返回的 `nextAfterSequence`（无批次可 ack 且已处理到最新时才用 `status.sequence`，均不 +1）把 `node "<ATW_SCRIPTS>/mailbox-watch.mjs" wait --after-sequence` 挂为**该会话自己的受跟踪后台任务**；人工 `pending` 轮询模式不挂 `wait`，每轮手动 `pending` → 保存计划 → `ack` → 处理；push 模式（`codex-queue`）也不挂 `wait`，收到推送先跑 `pending`（或 `pending --brief`）取完整 id 与任务书 → 读任务书全文 → 保存计划 → `ack` → 施工 → 原子报告到主仓 `report/` → 结束回合；
+     - 自动模式下用刚 ack 返回的 `nextAfterSequence`（无批次可 ack 且已处理到最新时才用 `status.sequence`，均不 +1）把 `node "<ATW_SCRIPTS>/mailbox-watch.mjs" wait --after-sequence` 挂为**该会话自己的受跟踪后台任务**；人工 `pending` 轮询模式不挂 `wait`，每轮手动 `pending` → 保存计划 → `ack` → 处理；push 模式（`codex-queue`/`command-argv`）也不挂 `wait`，收到推送先跑 `pending`（或 `pending --brief`）取完整 id 与任务书 → 读任务书全文 → 保存计划 → `ack` → 施工 → 原子报告到主仓 `report/` → 结束回合；
      - 之后按 `AGENTS.md` 循环执行。
 
 ## 10. 验收：doctor 只读体检

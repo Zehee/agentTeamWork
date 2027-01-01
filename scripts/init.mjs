@@ -51,6 +51,7 @@ import {
   AGENT_ID_RE,
   MACHINE_ID_RE,
   allAgentsOf,
+  coordinatorOf,
   hostKey,
   isFederated,
   isMainModule,
@@ -63,7 +64,7 @@ import {
 import { resolveRoadmapPaths } from './lib/roadmap.mjs';
 
 export const FRAMEWORK_NAME = 'agentTeamWork';
-export const FRAMEWORK_VERSION = '0.7.0';
+export const FRAMEWORK_VERSION = '0.7.1';
 
 const scriptsSrc = path.dirname(fileURLToPath(import.meta.url));
 const frameworkRoot = path.resolve(scriptsSrc, '..');
@@ -864,6 +865,77 @@ function renderGovernanceMd(content, governance) {
 
 export function renderFullAgentsMd(content, section, governance = '') {
   return renderGovernanceMd(renderAgentsMd(content, section), governance);
+}
+
+function agentsSectionParamsForConfig(finalConfig, options = {}) {
+  const machines = machinesOf(finalConfig);
+  let targetSection = null;
+  if (isFederated(finalConfig)) {
+    if (options.machineId !== undefined && options.machineId !== null) {
+      targetSection = machines.find((machine) => machine.id === options.machineId) ?? null;
+      if (!targetSection) {
+        const err = new Error(`AGENTS 渲染目标机器域不存在：${options.machineId}`);
+        err.code = 'WAKE_BIND_CONFIG_INVALID';
+        throw err;
+      }
+    }
+    if (!targetSection) targetSection = machines[0] ?? null;
+  } else {
+    targetSection = machines[0] ?? null;
+  }
+  const scriptRel = options.scriptRel ?? path.join('scripts', 'agentTeamWork');
+  const scopeRel = options.scopeRel ?? mailboxScopeDir(finalConfig, targetSection);
+  const machineIdArg = targetSection?.id ?? null;
+  const coordinator = targetSection?.agents?.find((agent) => agent.role === 'coordinator') ?? null;
+  const coordinatorHost = targetSection
+    ? (!isFederated(finalConfig) ? (coordinator?.host ?? null) : (targetSection.host ?? null))
+    : null;
+  const answers = {
+    coordinator: coordinator?.id ?? coordinatorOf(finalConfig)?.id ?? null,
+    host: options.host ?? coordinatorHost ?? os.hostname(),
+  };
+  return {
+    scriptRel,
+    scopeRel,
+    machineIdArg,
+    answers,
+    roadmap: finalConfig?.roadmap ?? null,
+    wakePlan: computeWakePlan(finalConfig),
+  };
+}
+
+/** 按已验证名册生成核心受管段（与 init 的 agentsSection 参数同源）。 */
+export function coreAgentsSectionForConfig(finalConfig, options = {}) {
+  const params = agentsSectionParamsForConfig(finalConfig, options);
+  return agentsSection(
+    params.answers,
+    params.scriptRel,
+    params.scopeRel,
+    params.machineIdArg,
+    params.roadmap,
+    params.wakePlan,
+  );
+}
+
+/** 按已验证名册渲染完整 AGENTS.md（含核心段与治理段；段外手写内容逐字节保留）。 */
+export function renderFullAgentsForConfig(existingContent, finalConfig, options = {}) {
+  if (!checkAgentsMarkers(existingContent).ok) {
+    const error = new Error('AGENTS 受管标记损坏');
+    error.code = 'WAKE_BIND_AGENTS_MARKERS_INVALID';
+    throw error;
+  }
+  const params = agentsSectionParamsForConfig(finalConfig, options);
+  const section = agentsSection(
+    params.answers,
+    params.scriptRel,
+    params.scopeRel,
+    params.machineIdArg,
+    params.roadmap,
+    params.wakePlan,
+  );
+  const governance = governanceSection(finalConfig, params.scriptRel);
+  const content = renderFullAgentsMd(existingContent, section, governance);
+  return { content, section };
 }
 
 function buildAgentsBlockBudget(coreText, governanceText, config, coreAvailable = Boolean(coreText)) {
@@ -3111,7 +3183,7 @@ function buildPlanInternal(base, answers, options = {}) {
   const wakePlan = computeWakePlan(finalConfig);
   if (wakePlan.hasPush || wakePlan.hasManual) {
     const wakeNotes = [];
-    if (wakePlan.hasPush) wakeNotes.push('push（codex-queue）成员 ensure 后无需挂 wait，走队列推送唤醒：收到推送先跑 pending（或 pending --brief）取完整 id/任务书 → 读任务书全文 → 保存计划 → ack → 施工 → 原子报告 → 结束回合');
+    if (wakePlan.hasPush) wakeNotes.push('push（codex-queue / command-argv 等驱动）成员 ensure 后无需挂 wait，走队列推送唤醒：收到推送先跑 pending（或 pending --brief）取完整 id/任务书 → 读任务书全文 → 保存计划 → ack → 施工 → 原子报告 → 结束回合');
     if (wakePlan.hasManual) wakeNotes.push('manual-pending 成员 ensure 后不挂 wait，手动 pending → 保存计划 → ack 轮询');
     wakeNotes.push('session-wait 成员仍需在会话里挂受跟踪的 wait 才算布防完成');
     nextActions.push(`主脑布防：node ${scriptsRel}/mailbox-watch.mjs ensure（幂等；事件退出自动继任）——${wakeNotes.join('；')}`);

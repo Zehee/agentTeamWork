@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/badge/license-MIT-6366F1.svg?style=flat)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%E2%89%A518-22D3EE.svg?style=flat&logo=nodedotjs&logoColor=white)](#mechanisms)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-FBBF24.svg?style=flat)](#features)
-[![Tests](https://img.shields.io/badge/tests-485%20passed-22C55E.svg?style=flat)](#verification)
+[![Tests](https://img.shields.io/badge/tests-513%20passed-22C55E.svg?style=flat)](#verification)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-8E9BD0.svg?style=flat)](#)
 [![Tag](https://img.shields.io/github/v/tag/Zehee/agentTeamWork?label=tag&color=6366F1&style=flat)](https://github.com/Zehee/agentTeamWork/tags)
 
@@ -61,7 +61,7 @@ agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报
 
 **适合你，如果：** 你有多个 Agent 会话、多台机器要并行改同一个仓库；你要每一次派单、每一份报告、每一条命令证据都留在 Git 里可审计；你不接受「Agent 说它做完了」这种自述。
 
-> 从一个真实电商中台项目的多 Agent 协作实践中提炼而来。全部机制经 **485 项端到端测试**实测：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次、同名工作树，预期全部被显式拒绝。
+> 从一个真实电商中台项目的多 Agent 协作实践中提炼而来。全部机制经 **513 项端到端测试**实测：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次、同名工作树，预期全部被显式拒绝。
 
 <a id="features"></a>
 
@@ -86,7 +86,7 @@ agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报
 </tr>
 <tr>
 <td>⚙️ <b>零依赖开箱即用</b><br>仅 Node ≥ 18 内置模块 + git；<code>init</code> 一条命令接入目标仓库，运行所需框架副本随仓分发、仓内自洽。</td>
-<td>🧪 <b>测试即契约</b><br>485 项端到端测试：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次，预期全部显式拒绝。</td>
+<td>🧪 <b>测试即契约</b><br>513 项端到端测试：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次，预期全部显式拒绝。</td>
 </tr>
 </table>
 
@@ -177,9 +177,14 @@ Git 边界由计划显式表达：`init` 只生成文件与计划，`commitPaths
 
 运行时的身份与布防也分层：执行树用 `.teamwork-identity.json` 声明「这棵树是谁」；`ensure` 维持常驻 worker，
 当前会话的受跟踪 `wait` 负责唤醒，两者齐全才是自动布防闭环。`worker-only` 表示未完全布防，
-名册可选 `wake.kind` 分层唤醒通道：默认 `session-wait`（上述 worker + `wait`）；`codex-queue`（仅执行者）由常驻 worker 投递确认后走 `codex queue` 队列推送唤醒固定会话、成员侧不挂 `wait`，`manual-pending`（执行者/主脑）手动 `pending` → `ack` 轮询不挂 `wait`（两者会话内挂 `wait` 会被 `WATCH_WAIT_NOT_EXPECTED` 拒绝），闭环以 `doctor` 的 `push-armed`/`manual-armed`（`armed:true`）为准，推送失败可用 `mailbox-watch.mjs wake --agent <花名>` 补推（配置与预检见 `docs/protocol.md` §5），
+名册可选 `wake.kind` 分层唤醒通道：默认 `session-wait`（上述 worker + `wait`）；push 驱动（`codex-queue` 走 `codex queue` 队列推送、`command-argv` 走显式绝对 `binaryPath`+受控 `argvTemplate`，均仅执行者）由常驻 worker 投递确认后推送唤醒固定会话、成员侧不挂 `wait`，`manual-pending`（执行者/主脑）手动 `pending` → `ack` 轮询不挂 `wait`（两者会话内挂 `wait` 会被 `WATCH_WAIT_NOT_EXPECTED` 拒绝），闭环以 `doctor` 的 `push-armed`/`manual-armed`（`armed:true`）为准，推送失败可用 `mailbox-watch.mjs wake --agent <花名>` 补推（配置与预检见 `docs/protocol.md` §5），
 `doctor` 的 `summary.ok` 仅在无行动 warning/error 时为 true（纯归档审计在 `auditNotes` / `auditNotesCount` 中透明保留，默认不影响退出码；`--audit` 可升级为告警）。
 默认 watcher 状态目录是 `<主仓>/<config.stateDir>/mailbox-watch`；执行者显式 `--agent` 优先于身份文件，主脑身份只能由主树/身份文件解析。
+
+主脑选层与显式换层走 `mailbox-watch.mjs probe-wake`（严格只读的选层探测：看本机可用 push 驱动、`advisory` 建议与 `switchPreview` 互锁 blockers，不发试推、不改名册）
+→ 成员在自己会话自报 `threadId`（不按最新文件猜）→ `mailbox-watch.mjs bind-wake --agent <花名> --kind <kind> [--thread-id <ID>] [--binary-path <绝对路径|auto>] [--argv-template '<JSON数组>'] [--extra-args '<JSON数组>'] [--restart]`
+（只改本机名册槽位，自动做预检/互锁并按需同步 `AGENTS.md`；涉及 push 且 worker 在跑须加 `--restart`，先停后写再启）。push 失败不自动降级挂 `wait`，worker 也不会自动升降层；
+`status`/`pending` 默认 JSON 不变，`doctor --json` 的 push `wake` 摘要新增 `targetCheck`/`targetVerified`，以区分 `codex-queue` 文件系统精确预检与 `command-argv` 仅格式预检。
 
 下游项目治理规则无需再 patch `init.mjs`：`teamwork.config.json`（或 `--answers`）支持 `governanceProfile: "default" | "review-strict"`
 与 `extraGovernanceRules: [...]`。它们生成在核心精简段之外的**独立受管治理段**，不挤占核心段 4500B/50 行预算；`init --inspect` 与 `--plan`
@@ -287,14 +292,14 @@ POSIX 按独立进程组（含 SIGHUP/SIGQUIT 转发）、Windows 按进程树�
 |---|---|---|
 | `smoke.mjs` | 251 | 身份 / 监控 / 锁 / 换基 / 链状态 / init / roadmap / fail-closed |
 | `lifecycle.test.mjs` | 17 | 版本更新 / notice 生命周期 / 取消 / 归档 / 快照 / ack / 自动继任 / 异步收信 |
-| `watcher-review.test.mjs` | 138 | 通知可见性 / ack 游标 / 排队与撤回后报告分类 / `--work-root` 身份解耦 / 并发 wait 租约接管 / 扫描竞态 / presence / 交接状态机 / wake 决策与短锁互斥 |
-| `integration-review.test.mjs` | 79 | roadmap / init（治理 profile 与标记安全）/ chain blocking / doctor 审计 / gate-lock 超时与历史 / mailbox-task 撤回归档 / 推送通道 doctor 与手动/自动 wake 端到端 / 发布一致性 |
+| `watcher-review.test.mjs` | 161 | 通知可见性 / ack 游标 / 排队与撤回后报告分类 / `--work-root` 身份解耦 / 并发 wait 租约接管 / 扫描竞态 / presence / 交接状态机 / wake 决策与短锁互斥 |
+| `integration-review.test.mjs` | 84 | roadmap / init（治理 profile 与标记安全）/ chain blocking / doctor 审计 / gate-lock 超时与历史 / mailbox-task 撤回归档 / 推送通道 doctor 与手动/自动 wake 端到端 / 发布一致性 |
 
 ```bash
 node scripts/test/smoke.mjs              # 251 例端到端冒烟
 node --test scripts/test/lifecycle.test.mjs        # 17 例生命周期
-node --test scripts/test/watcher-review.test.mjs   # 138 例 watcher 审查回归
-node --test scripts/test/integration-review.test.mjs   # 79 例集成审查回归
+node --test scripts/test/watcher-review.test.mjs   # 161 例 watcher 审查回归
+node --test scripts/test/integration-review.test.mjs   # 84 例集成审查回归
 ```
 
 临时仓真跑（不是 mock），含故障注入：破坏身份、删锁文件、伪造轮次、同名工作树等，

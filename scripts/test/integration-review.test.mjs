@@ -1657,7 +1657,7 @@ test('init --inspect：fresh/existing/自定义机器段/损坏配置结构化�
   assert.equal(freshJson.local.machineId, sanitizeMachineId(HERE));
   assert.equal(freshJson.local.registered, false);
   assert.equal(freshJson.installedFramework.exists, false);
-  assert.equal(freshJson.sourceFramework.version, '0.7.0');
+  assert.equal(freshJson.sourceFramework.version, '0.7.1');
   assert.ok(freshJson.sourceFramework.commit === null || /^[0-9a-f]{40}$/.test(freshJson.sourceFramework.commit));
   assert.deepEqual(snapshotTree(fresh), freshBefore, 'inspect 不得写盘或改 git index');
 
@@ -6869,8 +6869,8 @@ test('引导与协议一致性：nextSteps 紧凑巡检、AGENTS 模板、protoc
   }
 
   const initSource = fs.readFileSync(path.join(waiRepoRoot, 'scripts', 'init.mjs'), 'utf8');
-  assert.match(initSource, /export const FRAMEWORK_VERSION = '0\.7\.0';/);
-  assert.equal(initI2.FRAMEWORK_VERSION, '0.7.0');
+  assert.match(initSource, /export const FRAMEWORK_VERSION = '0\.7\.1';/);
+  assert.equal(initI2.FRAMEWORK_VERSION, '0.7.1');
 
   const answers = { coordinator: 'boss', host: 'host-a' };
   const scriptRel = 'scripts/agentTeamWork';
@@ -7021,4 +7021,2102 @@ test('阶段 A/B 默认输出契约：chain-status --json 与 v0.6.0 黄金基�
   assert.equal(statusAppended.schedulable, false);
   assert.deepEqual(statusAppended.blockingChains, ['live']);
   assert.equal(Object.prototype.hasOwnProperty.call(statusAppended, 'blockingTasksTotal'), false);
+});
+
+import w71iAssert from 'node:assert/strict';
+import { spawn as w71iSpawn, spawnSync as w71iSpawnSync } from 'node:child_process';
+import w71iFs from 'node:fs';
+import w71iOs from 'node:os';
+import w71iPath from 'node:path';
+
+import {
+  FRAMEWORK_VERSION as W71I_FRAMEWORK_VERSION,
+  agentsSection as w71iAgentsSection,
+  computeWakePlan as w71iComputeWakePlan,
+  coreAgentsSectionForConfig as w71iCoreAgentsSectionForConfig,
+  normalizeAnswers as w71iNormalizeAnswers,
+  renderFullAgentsForConfig as w71iRenderFullAgentsForConfig,
+  renderFullAgentsMd as w71iRenderFullAgentsMd,
+} from '../init.mjs';
+import * as w71iWatch from '../mailbox-watch.mjs';
+import * as w71iWake from '../lib/wake.mjs';
+import * as w71iCfg from '../lib/teamwork-config.mjs';
+import * as w71iSnap from '../lib/mailbox-snapshot.mjs';
+
+const W71I_REPO_ROOT = path.resolve(scriptsDir, '..');
+const W71I_SCRIPTS_DIR = w71iPath.join(W71I_REPO_ROOT, 'scripts');
+const W71I_HOST = w71iOs.hostname();
+
+function w71iSleep(ms) {
+  return new Promise((resolve) => { setTimeout(resolve, ms); });
+}
+
+function w71iSetup(t) {
+  const created = w71iFs.mkdtempSync(w71iPath.join(w71iOs.tmpdir(), 'atw-w71i-'));
+  let root = created;
+  try { root = w71iFs.realpathSync.native(created); } catch { root = created; }
+  const cleanups = [];
+  const children = new Set();
+  const trackChild = (child) => {
+    if (!child) return child;
+    children.add(child);
+    child.once('exit', () => { children.delete(child); });
+    return child;
+  };
+  const addCleanup = (fn) => { cleanups.push(fn); };
+  const setup = {
+    root, trackChild, addCleanup, codexHome: null, programFiles: null, localAppData: null,
+  };
+  t.after(async () => {
+    for (const fn of cleanups.reverse()) {
+      try { await fn(); } catch { /* best-effort */ }
+    }
+    for (const child of [...children]) {
+      try {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      } catch { /* ignore */ }
+    }
+    await w71iSleep(100);
+    try {
+      w71iFs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    } catch { /* best-effort */ }
+  });
+  return setup;
+}
+
+function w71iIsolatedDirs(setup) {
+  if (!setup.codexHome) {
+    setup.codexHome = w71iPath.join(setup.root, 'isolated-codex-home');
+    setup.programFiles = w71iPath.join(setup.root, 'isolated-ProgramFiles');
+    setup.localAppData = w71iPath.join(setup.root, 'isolated-LocalAppData');
+    for (const dir of [setup.codexHome, setup.programFiles, setup.localAppData]) {
+      w71iFs.mkdirSync(dir, { recursive: true });
+    }
+  }
+  return setup;
+}
+
+function w71iBaseEnv(setup, extra = {}) {
+  const s = w71iIsolatedDirs(setup);
+  return {
+    ...process.env,
+    TEAMWORK_CONFIG: '',
+    TEAMWORK_AGENT: '',
+    TEAMWORK_HOST: '',
+    TEAMWORK_WATCH_NO_REARM: '1',
+    CODEX_HOME: s.codexHome,
+    ProgramFiles: s.programFiles,
+    LOCALAPPDATA: s.localAppData,
+    ...extra,
+  };
+}
+
+function w71iScriptPath(script) {
+  return w71iPath.isAbsolute(script) ? script : w71iPath.join(W71I_SCRIPTS_DIR, script);
+}
+
+function w71iCli(script, args, options = {}) {
+  const env = options.env ?? {
+    ...process.env,
+    TEAMWORK_CONFIG: '',
+    TEAMWORK_AGENT: '',
+    TEAMWORK_HOST: '',
+    TEAMWORK_WATCH_NO_REARM: '1',
+  };
+  return w71iSpawnSync(process.execPath, [w71iScriptPath(script), ...args], {
+    cwd: options.cwd ?? W71I_REPO_ROOT,
+    env,
+    encoding: 'utf8',
+    shell: false,
+    windowsHide: true,
+    timeout: options.timeout ?? 120_000,
+    maxBuffer: 32 * 1024 * 1024,
+  });
+}
+
+function w71iSpawnCliAsync(script, args, options = {}) {
+  const env = options.env ?? {
+    ...process.env,
+    TEAMWORK_CONFIG: '',
+    TEAMWORK_AGENT: '',
+    TEAMWORK_HOST: '',
+    TEAMWORK_WATCH_NO_REARM: '1',
+  };
+  const child = w71iSpawn(process.execPath, [w71iScriptPath(script), ...args], {
+    cwd: options.cwd ?? W71I_REPO_ROOT,
+    env,
+    shell: false,
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (chunk) => { stdout += String(chunk); });
+  child.stderr.on('data', (chunk) => { stderr += String(chunk); });
+  const done = new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+    }, options.timeout ?? 60_000);
+    child.once('error', (error) => {
+      clearTimeout(timer);
+      resolve({ status: null, signal: null, error, stdout, stderr });
+    });
+    child.once('close', (code, signal) => {
+      clearTimeout(timer);
+      resolve({ status: code, signal, error: null, stdout, stderr });
+    });
+  });
+  return { child, done };
+}
+
+function w71iGit(cwd, args) {
+  const env = { ...process.env };
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  Object.assign(env, {
+    GIT_CONFIG_COUNT: '3',
+    GIT_CONFIG_KEY_0: 'user.email',
+    GIT_CONFIG_VALUE_0: 'w71i@test',
+    GIT_CONFIG_KEY_1: 'user.name',
+    GIT_CONFIG_VALUE_1: 'w71i',
+    GIT_CONFIG_KEY_2: 'maintenance.auto',
+    GIT_CONFIG_VALUE_2: 'false',
+  });
+  const result = w71iSpawnSync('git', args, {
+    cwd,
+    env,
+    encoding: 'utf8',
+    shell: false,
+    windowsHide: true,
+    timeout: 60_000,
+  });
+  w71iAssert.equal(result.status, 0, `git ${args.join(' ')}: ${result.stderr ?? result.error?.message}`);
+  return (result.stdout ?? '').trim();
+}
+
+function w71iInitGitRepo(dir) {
+  w71iFs.mkdirSync(dir, { recursive: true });
+  w71iGit(dir, ['init', '-q', '-b', 'master']);
+  return dir;
+}
+
+function w71iWriteJson(file, value) {
+  w71iFs.mkdirSync(w71iPath.dirname(file), { recursive: true });
+  w71iFs.writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+}
+
+function w71iReadJson(file) {
+  return JSON.parse(w71iFs.readFileSync(file, 'utf8'));
+}
+
+function w71iMakeRepo(setup, name, rawConfig, options = {}) {
+  const repo = w71iPath.join(setup.root, name);
+  w71iInitGitRepo(repo);
+  w71iFs.writeFileSync(w71iPath.join(repo, 'README.md'), `# ${name}\n`, 'utf8');
+  if (rawConfig !== null) w71iWriteJson(w71iPath.join(repo, 'teamwork.config.json'), rawConfig);
+  if (options.agentsText !== undefined) {
+    w71iFs.writeFileSync(w71iPath.join(repo, 'AGENTS.md'), options.agentsText, 'utf8');
+  }
+  w71iGit(repo, ['add', '-A']);
+  w71iGit(repo, ['commit', '-q', '-m', 'init']);
+  return repo;
+}
+
+function w71iFileSig(file) {
+  const stat = w71iFs.statSync(file);
+  return { bytes: w71iFs.readFileSync(file), mtimeMs: stat.mtimeMs };
+}
+
+function w71iAssertFileSame(file, sig, label = file) {
+  const now = w71iFileSig(file);
+  w71iAssert.ok(now.bytes.equals(sig.bytes), `${label} 字节应保持不变`);
+  w71iAssert.equal(now.mtimeMs, sig.mtimeMs, `${label} mtime 应保持不变`);
+}
+
+function w71iParse(result) {
+  try { return JSON.parse(result.stdout); } catch { return null; }
+}
+
+function w71iCloneNodeBinary(dir, name = null) {
+  w71iFs.mkdirSync(dir, { recursive: true });
+  const fileName = name ?? (process.platform === 'win32' ? 'w71i-node.exe' : 'w71i-node');
+  const dest = w71iPath.join(dir, fileName);
+  w71iFs.copyFileSync(process.execPath, dest);
+  if (process.platform !== 'win32') {
+    try { w71iFs.chmodSync(dest, 0o755); } catch { /* ignore */ }
+  }
+  return dest;
+}
+
+function w71iWriteRecorder(file) {
+  w71iFs.mkdirSync(w71iPath.dirname(file), { recursive: true });
+  const lines = [
+    "const fs = require('node:fs');",
+    "const log = process.env.FAKE_ARGV_LOG;",
+    "if (log) fs.appendFileSync(log, JSON.stringify(process.argv.slice(2)) + '\\n');",
+    'process.exit(0);',
+  ];
+  w71iFs.writeFileSync(file, `${lines.join('\n')}\n`, 'utf8');
+  return file;
+}
+
+function w71iFakePe(dir, name = 'w71i-fake.exe') {
+  w71iFs.mkdirSync(dir, { recursive: true });
+  const file = w71iPath.join(dir, name);
+  w71iFs.writeFileSync(file, Buffer.concat([Buffer.from('MZ'), Buffer.from('w71i-fake-pe-payload')]));
+  try { w71iFs.chmodSync(file, 0o755); } catch { /* ignore */ }
+  return file;
+}
+
+function w71iReadJsonl(file) {
+  if (!w71iFs.existsSync(file)) return [];
+  return w71iFs.readFileSync(file, 'utf8')
+    .split(/\r?\n/)
+    .filter((line) => line.trim() !== '')
+    .map((line) => JSON.parse(line));
+}
+
+function w71iLockPath(stateDir, agent = 'neko', mode = 'task') {
+  return w71iPath.join(stateDir, `${mode}-${agent}.lock`);
+}
+
+function w71iWriteLock(stateDir, agent, pid, extra = {}) {
+  w71iFs.mkdirSync(stateDir, { recursive: true });
+  w71iWriteJson(w71iLockPath(stateDir, agent), {
+    pid,
+    startedAt: Date.now() - 60_000,
+    mode: 'task',
+    agent,
+    token: `w71i-token-${pid}`,
+    hostname: 'w71i-host',
+    ...extra,
+  });
+}
+
+function w71iReadLockPid(stateDir, agent = 'neko') {
+  try {
+    const record = JSON.parse(w71iFs.readFileSync(w71iLockPath(stateDir, agent), 'utf8'));
+    return Number.isInteger(record?.pid) && record.pid > 0 ? record.pid : null;
+  } catch {
+    return null;
+  }
+}
+
+function w71iPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+async function w71iWaitFor(fn, timeoutMs = 10_000, intervalMs = 100) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    let value = false;
+    try { value = await fn(); } catch { value = false; }
+    if (value) return true;
+    if (Date.now() >= deadline) return false;
+    await w71iSleep(intervalMs);
+  }
+}
+
+function w71iPatchEnv(patches) {
+  const saved = {};
+  for (const [key, value] of Object.entries(patches)) {
+    saved[key] = Object.prototype.hasOwnProperty.call(process.env, key) ? process.env[key] : undefined;
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  let restored = false;
+  return () => {
+    if (restored) return;
+    restored = true;
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
+}
+
+function w71iWrapFs(overrides = {}) {
+  return Object.assign({}, w71iFs, overrides);
+}
+
+function w71iMakeSpawnFake(handlers = {}) {
+  const calls = [];
+  const fake = (command, args, options = {}) => {
+    const kind = args[1] === 'stop' ? 'stop' : (args[1] === 'ensure' ? 'ensure' : String(args[1]));
+    const call = { kind, command, args, options };
+    calls.push(call);
+    if (kind === 'stop' && typeof handlers.stop === 'function') return handlers.stop(call);
+    if (kind === 'ensure' && typeof handlers.ensure === 'function') return handlers.ensure(call);
+    return { status: 0, signal: null, error: null, stdout: '', stderr: '' };
+  };
+  return { calls, fake };
+}
+
+function w71iEnsureStarted(spec = {}) {
+  return {
+    status: 0,
+    signal: null,
+    error: null,
+    stderr: '',
+    stdout: JSON.stringify({
+      status: 'started', agent: 'neko', mode: 'task', spawned: true, ...spec,
+    }),
+  };
+}
+
+function w71iCapture() {
+  const out = [];
+  return { out, write: (text) => { out.push(text); } };
+}
+
+async function w71iRunBind(args, options = {}) {
+  return w71iWatch.runBindWakeCommand(args, options);
+}
+
+function w71iEnsureWorker({ repo, configPath, stateDir, agent = 'neko', env, intervalMs = null }) {
+  const args = [
+    'ensure', '--mode', 'task', '--agent', agent, '--state-dir', stateDir,
+    '--config', configPath, '--work-root', repo,
+  ];
+  if (Number.isInteger(intervalMs)) args.push('--interval-ms', String(intervalMs));
+  const res = w71iCli('mailbox-watch.mjs', args, { cwd: repo, env, timeout: 30_000 });
+  w71iAssert.equal(res.status, 0, `ensure 失败：${res.stdout}\n${res.stderr}`);
+  const json = w71iParse(res);
+  w71iAssert.ok(json && ['started', 'delivered', 'already_running'].includes(json.status), res.stdout);
+  return json;
+}
+
+function w71iGetStatus({ repo, configPath, stateDir, agent = 'neko', env }) {
+  const res = w71iCli('mailbox-watch.mjs', [
+    'status', '--mode', 'task', '--agent', agent, '--state-dir', stateDir,
+    '--config', configPath, '--work-root', repo,
+  ], { cwd: repo, env, timeout: 30_000 });
+  w71iAssert.equal(res.status, 0, `status 失败：${res.stdout}\n${res.stderr}`);
+  return w71iParse(res);
+}
+
+async function w71iStopWorker({ repo, configPath, stateDir, agent = 'neko', env, knownPids = [] }) {
+  try {
+    w71iCli('mailbox-watch.mjs', [
+      'stop', '--mode', 'task', '--agent', agent, '--state-dir', stateDir,
+      '--config', configPath, '--work-root', repo,
+    ], { cwd: repo, env, timeout: 20_000 });
+  } catch { /* best-effort */ }
+  const lockPid = w71iReadLockPid(stateDir, agent);
+  await w71iWaitFor(() => {
+    const pid = w71iReadLockPid(stateDir, agent);
+    return !pid || !w71iPidAlive(pid);
+  }, 8000, 100);
+  const leftovers = new Set(knownPids.filter((pid) => Number.isInteger(pid) && pid > 0));
+  if (lockPid) leftovers.add(lockPid);
+  for (const pid of leftovers) {
+    if (!w71iPidAlive(pid)) continue;
+    if (pid === process.pid) continue;
+    try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ }
+  }
+  if (leftovers.size > 0) {
+    await w71iWaitFor(() => [...leftovers].every((pid) => !w71iPidAlive(pid)), 4000, 100);
+  }
+}
+
+function w71iManagedSlice(text) {
+  const startMarker = '<!-- agentTeamWork:START -->';
+  const endMarker = '<!-- agentTeamWork:END -->';
+  const start = text.indexOf(startMarker);
+  const end = text.indexOf(endMarker, start);
+  w71iAssert.ok(start >= 0 && end > start, 'AGENTS 受管段标记不完整');
+  return text.slice(start, end + endMarker.length);
+}
+
+function w71iGovernanceSlice(text) {
+  const startMarker = '<!-- agentTeamWork:governance:START -->';
+  const endMarker = '<!-- agentTeamWork:governance:END -->';
+  const start = text.indexOf(startMarker);
+  if (start < 0) return '';
+  const end = text.indexOf(endMarker, start);
+  w71iAssert.ok(end > start, 'AGENTS 治理段标记不完整');
+  return text.slice(start, end + endMarker.length);
+}
+
+function w71iAssertConciseAgentsSection(text) {
+  const managed = w71iManagedSlice(text);
+  const lines = managed.split(/\r?\n/).length;
+  const bytes = Buffer.byteLength(managed, 'utf8');
+  w71iAssert.ok(lines <= 50, `AGENTS 受管段应保持简洁：${lines} 行`);
+  w71iAssert.ok(bytes <= 4500, `AGENTS 受管段应保持简洁：${bytes} 字节`);
+  const headings = ['### 角色与信箱', '### 监控布防', '### 任务与交付', '### 工作树、路线与门禁'];
+  let cursor = -1;
+  for (const heading of headings) {
+    const index = managed.indexOf(heading);
+    w71iAssert.ok(index > cursor, `AGENTS 分节缺失或顺序错误：${heading}`);
+    cursor = index;
+  }
+  return managed;
+}
+
+function w71iListTmpFiles(root) {
+  const found = [];
+  const walk = (dir) => {
+    let entries;
+    try { entries = w71iFs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      if (entry.name === '.git') continue;
+      const full = w71iPath.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.name.endsWith('.tmp')) found.push(full);
+    }
+  };
+  walk(root);
+  return found;
+}
+
+async function w71iSeedPending({ repo, stateDir, rawConfig, agent = 'neko', taskName = 'live', taskText = '# live task\n' }) {
+  const taskDir = w71iPath.join(repo, 'agentTeamWork', 'task');
+  w71iFs.mkdirSync(taskDir, { recursive: true });
+  w71iFs.writeFileSync(w71iPath.join(taskDir, `task-${taskName}-boss@${agent}.md`), taskText, 'utf8');
+  const config = w71iCfg.validateTeamworkConfig(rawConfig);
+  const machine = w71iCfg.machineForHost(config, {});
+  const mailboxRoot = w71iPath.join(repo, w71iCfg.mailboxScopeDir(config, machine));
+  const delivery = await w71iWatch.scanMailboxOnce({
+    mode: 'task', agent, mailboxRoot, stateDir, config, machine, ackRetryMs: 60_000,
+  });
+  w71iAssert.ok(delivery, 'scanMailboxOnce 未返回投递事件');
+  await delivery.confirm({ requireAck: true });
+  const statePath = w71iPath.join(stateDir, `task-${agent}.json`);
+  const state = await w71iSnap.readDeliveryState(statePath);
+  w71iAssert.ok(state.pendingNotification?.id, '状态缺少 pendingNotification');
+  return { state, statePath, pendingId: state.pendingNotification.id, mailboxRoot };
+}
+
+function w71iFlatRaw(wakeByAgent = null) {
+  const neko = { id: 'neko', role: 'executor' };
+  if (wakeByAgent) neko.wake = wakeByAgent;
+  return { agents: [{ id: 'boss', role: 'coordinator', host: 'w71-host' }, neko] };
+}
+
+function w71iCommandWake(binaryPath, argvTemplate, threadId = 'MySess-01') {
+  return { kind: 'command-argv', threadId, binaryPath, argvTemplate };
+}
+
+function w71iWriteInflight(stateDir, id, agent = 'neko') {
+  const file = w71iPath.join(stateDir, 'wake', 'records', `${id}.json`);
+  w71iWriteJson(file, {
+    v: 1,
+    notificationId: id,
+    agent,
+    mode: 'task',
+    status: 'inflight',
+    decisionReason: 'direct',
+    spawnAt: Date.now(),
+    lastSpawnAt: Date.now(),
+    at: Date.now(),
+    attemptId: 'w71i-attempt',
+    pid: process.pid,
+    rc: null,
+    durationMs: null,
+    binaryResolved: null,
+    errorCode: null,
+  });
+  return file;
+}
+
+function w71iNf(ch) {
+  return `nf-${ch.repeat(20)}`;
+}
+
+function w71iStopMarkerPath(stateDir, agent = 'neko') {
+  return w71iPath.join(stateDir, `task-${agent}.stop`);
+}
+
+function w71iEnsureMailboxDirs(repo) {
+  for (const rel of ['task', 'task/archive', 'report', 'report/archive']) {
+    w71iFs.mkdirSync(w71iPath.join(repo, 'agentTeamWork', rel), { recursive: true });
+  }
+}
+
+test('v0.7.1 bind-wake worker 门禁、--restart 先停后写再启、ensure 三态成功判据与 restartEnv（含真实 worker）', async (t) => {
+  const setup = w71iSetup(t);
+  w71iIsolatedDirs(setup);
+  const binDir = w71iPath.join(setup.root, 'bin');
+  const nodeCopy = w71iCloneNodeBinary(binDir);
+  const recorder = w71iWriteRecorder(w71iPath.join(setup.root, 'recorder.cjs'));
+  const tpl = [recorder, '{threadId}', '{message}'];
+  const tplJson = JSON.stringify(tpl);
+  const baseEnv = w71iBaseEnv(setup);
+
+  // a) 进程内：worker 在跑时涉及 push 的切换必须被拒（session-wait→push 与 push→session-wait）
+  {
+    const repo = w71iMakeRepo(setup, 'inproc-a1', w71iFlatRaw(null));
+    const configPath = w71iPath.join(repo, 'teamwork.config.json');
+    const agentsPath = w71iPath.join(repo, 'AGENTS.md');
+    w71iFs.writeFileSync(agentsPath, '# sentinel agents\n', 'utf8');
+    const stateDir = w71iPath.join(setup.root, 'inproc-a1-state');
+    w71iWriteLock(stateDir, 'neko', process.pid);
+    const cfgSig = w71iFileSig(configPath);
+    const agentsSig = w71iFileSig(agentsPath);
+    const { calls, fake } = w71iMakeSpawnFake();
+    const capture = w71iCapture();
+    await w71iAssert.rejects(
+      w71iRunBind([
+        '--agent', 'neko', '--kind', 'command-argv', '--thread-id', 'Mix-01',
+        '--binary-path', nodeCopy, '--argv-template', tplJson,
+        '--config', configPath, '--state-dir', stateDir, '--work-root', repo,
+      ], { spawnSyncImpl: fake, stdoutWrite: capture.write, stopWaitMs: 200 }),
+      (err) => {
+        w71iAssert.equal(err.code, 'WAKE_LAYER_SWITCH_BLOCKED');
+        w71iAssert.match(err.message, /WAKE_SWITCH_WORKER_STALE/);
+        return true;
+      },
+    );
+    w71iAssert.equal(capture.out.length, 0);
+    w71iAssert.equal(calls.length, 0);
+    w71iAssertFileSame(configPath, cfgSig, 'session-wait→push 被拒后 config');
+    w71iAssertFileSame(agentsPath, agentsSig, 'session-wait→push 被拒后 AGENTS');
+  }
+  {
+    const repo = w71iMakeRepo(setup, 'inproc-a2', w71iFlatRaw(w71iCommandWake(nodeCopy, tpl, 'Old-01')));
+    const configPath = w71iPath.join(repo, 'teamwork.config.json');
+    const agentsPath = w71iPath.join(repo, 'AGENTS.md');
+    w71iFs.writeFileSync(agentsPath, '# sentinel agents\n', 'utf8');
+    const stateDir = w71iPath.join(setup.root, 'inproc-a2-state');
+    w71iWriteLock(stateDir, 'neko', process.pid);
+    const cfgSig = w71iFileSig(configPath);
+    const agentsSig = w71iFileSig(agentsPath);
+    const { calls, fake } = w71iMakeSpawnFake();
+    const capture = w71iCapture();
+    await w71iAssert.rejects(
+      w71iRunBind([
+        '--agent', 'neko', '--kind', 'session-wait',
+        '--config', configPath, '--state-dir', stateDir, '--work-root', repo,
+      ], { spawnSyncImpl: fake, stdoutWrite: capture.write, stopWaitMs: 200 }),
+      (err) => {
+        w71iAssert.equal(err.code, 'WAKE_LAYER_SWITCH_BLOCKED');
+        w71iAssert.match(err.message, /WAKE_SWITCH_WORKER_STALE/);
+        return true;
+      },
+    );
+    w71iAssert.equal(capture.out.length, 0);
+    w71iAssert.equal(calls.length, 0);
+    w71iAssertFileSame(configPath, cfgSig, 'push→session-wait 被拒后 config');
+    w71iAssertFileSame(agentsPath, agentsSig, 'push→session-wait 被拒后 AGENTS');
+  }
+  // a) 进程内：纯 session-wait↔manual-pending 在 worker 在跑时不加 --restart 允许成功
+  {
+    const repo = w71iMakeRepo(setup, 'inproc-a3', w71iFlatRaw(null));
+    const configPath = w71iPath.join(repo, 'teamwork.config.json');
+    const stateDir = w71iPath.join(setup.root, 'inproc-a3-state');
+    w71iWriteLock(stateDir, 'neko', process.pid);
+    const { calls, fake } = w71iMakeSpawnFake();
+    const capture1 = w71iCapture();
+    const code1 = await w71iRunBind([
+      '--agent', 'neko', '--kind', 'manual-pending',
+      '--config', configPath, '--state-dir', stateDir, '--work-root', repo,
+    ], { spawnSyncImpl: fake, stdoutWrite: capture1.write, stopWaitMs: 200 });
+    w71iAssert.equal(code1, 0);
+    w71iAssert.equal(capture1.out.length, 1);
+    const out1 = JSON.parse(capture1.out[0]);
+    w71iAssert.equal(out1.status, 'switched');
+    w71iAssert.equal(out1.previousKind, 'session-wait');
+    w71iAssert.equal(out1.kind, 'manual-pending');
+    w71iAssert.equal(out1.category, 'manual');
+    w71iAssert.equal(out1.waitExpected, false);
+    w71iAssert.equal(out1.changed, true);
+    w71iAssert.equal(out1.workerRunningBefore, true);
+    w71iAssert.equal(out1.workerRestartRequired, true);
+    w71iAssert.equal(out1.restart, null);
+    w71iAssert.equal(out1.agentsUpdated, true);
+    const stopCmd1 = out1.nextCommands.find((line) => /\bnode .* stop --mode task/.test(line));
+    const ensureCmd1 = out1.nextCommands.find((line) => /\bnode .* ensure --mode task/.test(line));
+    w71iAssert.ok(stopCmd1, JSON.stringify(out1.nextCommands));
+    w71iAssert.ok(ensureCmd1, JSON.stringify(out1.nextCommands));
+    for (const cmd of [stopCmd1, ensureCmd1]) {
+      w71iAssert.ok(cmd.includes(`--agent neko`), cmd);
+      w71iAssert.ok(cmd.includes(`--state-dir "${stateDir}"`), cmd);
+      w71iAssert.ok(cmd.includes(`--config "${configPath}"`), cmd);
+      w71iAssert.ok(cmd.includes(`--work-root "${repo}"`), cmd);
+    }
+    const capture2 = w71iCapture();
+    const code2 = await w71iRunBind([
+      '--agent', 'neko', '--kind', 'session-wait',
+      '--config', configPath, '--state-dir', stateDir, '--work-root', repo,
+    ], { spawnSyncImpl: fake, stdoutWrite: capture2.write, stopWaitMs: 200 });
+    w71iAssert.equal(code2, 0);
+    const out2 = JSON.parse(capture2.out[0]);
+    w71iAssert.equal(out2.status, 'switched');
+    w71iAssert.equal(out2.previousKind, 'manual-pending');
+    w71iAssert.equal(out2.kind, 'session-wait');
+    w71iAssert.equal(out2.category, 'session-wait');
+    w71iAssert.equal(out2.waitExpected, true);
+    w71iAssert.equal(out2.workerRestartRequired, true);
+    w71iAssert.ok(out2.nextCommands.some((line) => /\bnode .* stop --mode task/.test(line)));
+    w71iAssert.ok(out2.nextCommands.some((line) => /\bnode .* ensure --mode task/.test(line)));
+    w71iAssert.equal(calls.length, 0, '非 --restart 路径不得调用 stop/ensure');
+    w71iAssert.equal(w71iReadJson(configPath).agents.find((a) => a.id === 'neko').wake.kind, 'session-wait');
+  }
+
+  // b) ensure 返回 already_running 且 spawned 缺失或 false → 失败、配置不回滚
+  for (const variant of [
+    { status: 'already_running', agent: 'neko', mode: 'task' },
+    { status: 'already_running', agent: 'neko', mode: 'task', spawned: false },
+  ]) {
+    const repo = w71iMakeRepo(setup, `inproc-b-${variant.spawned === false ? 'false' : 'missing'}`, w71iFlatRaw(null));
+    const configPath = w71iPath.join(repo, 'teamwork.config.json');
+    const agentsPath = w71iPath.join(repo, 'AGENTS.md');
+    const stateDir = w71iPath.join(setup.root, `inproc-b-${variant.spawned === false ? 'false' : 'missing'}-state`);
+    const { calls, fake } = w71iMakeSpawnFake({
+      ensure: () => ({ status: 0, signal: null, error: null, stderr: '', stdout: JSON.stringify(variant) }),
+    });
+    const capture = w71iCapture();
+    await w71iAssert.rejects(
+      w71iRunBind([
+        '--agent', 'neko', '--kind', 'manual-pending', '--restart',
+        '--config', configPath, '--state-dir', stateDir, '--work-root', repo,
+      ], { spawnSyncImpl: fake, stdoutWrite: capture.write, stopWaitMs: 500 }),
+      (err) => {
+        w71iAssert.equal(err.code, 'WAKE_BIND_RESTART_FAILED');
+        w71iAssert.ok(err.message.includes('配置已写入成功'), err.message);
+        w71iAssert.ok(err.message.includes('已有非本次拉起的 worker'), err.message);
+        return true;
+      },
+    );
+    w71iAssert.equal(capture.out.length, 0);
+    w71iAssert.equal(calls.filter((c) => c.kind === 'stop').length, 1);
+    w71iAssert.equal(calls.filter((c) => c.kind === 'ensure').length, 1);
+    w71iAssert.equal(w71iReadJson(configPath).agents.find((a) => a.id === 'neko').wake.kind, 'manual-pending');
+    w71iAssert.ok(w71iFs.existsSync(agentsPath), 'AGENTS 应已同步且不回滚');
+    w71iAssert.ok(w71iFs.readFileSync(agentsPath, 'utf8').includes('push/manual 不挂 wait'));
+  }
+
+  // c) ensure 成功对照：delivered(spawned:true) 与 already_running(spawned:true)
+  for (const { variant, expectedStatus } of [
+    {
+      variant: { status: 'delivered', notificationId: w71iNf('a'), agent: 'neko', mode: 'task', spawned: true },
+      expectedStatus: 'delivered',
+    },
+    {
+      variant: { status: 'already_running', agent: 'neko', mode: 'task', spawned: true },
+      expectedStatus: 'already_running',
+    },
+  ]) {
+    const repo = w71iMakeRepo(setup, `inproc-c-${expectedStatus}`, w71iFlatRaw(null));
+    const configPath = w71iPath.join(repo, 'teamwork.config.json');
+    const stateDir = w71iPath.join(setup.root, `inproc-c-${expectedStatus}-state`);
+    const { calls, fake } = w71iMakeSpawnFake({
+      ensure: () => ({ status: 0, signal: null, error: null, stderr: '', stdout: JSON.stringify(variant) }),
+    });
+    const capture = w71iCapture();
+    const code = await w71iRunBind([
+      '--agent', 'neko', '--kind', 'manual-pending', '--restart',
+      '--config', configPath, '--state-dir', stateDir, '--work-root', repo,
+    ], { spawnSyncImpl: fake, stdoutWrite: capture.write, stopWaitMs: 500 });
+    w71iAssert.equal(code, 0);
+    w71iAssert.equal(capture.out.length, 1);
+    const out = JSON.parse(capture.out[0]);
+    w71iAssert.equal(out.status, 'switched');
+    w71iAssert.equal(out.changed, true);
+    w71iAssert.equal(out.workerRestartRequired, false);
+    w71iAssert.deepEqual(out.restart, {
+      ran: true, stopped: false, ensured: true, ensureStatus: expectedStatus,
+    });
+    w71iAssert.equal(calls.filter((c) => c.kind === 'stop').length, 1);
+    w71iAssert.equal(calls.filter((c) => c.kind === 'ensure').length, 1);
+  }
+
+  // c2) 预停成功后外部 worker 又被拉起：锁内门禁报 STALE，不误报成功、不调 ensure、清 stop 标记
+  {
+    const repo = w71iMakeRepo(setup, 'inproc-c-stale', w71iFlatRaw(null));
+    const configPath = w71iPath.join(repo, 'teamwork.config.json');
+    const agentsPath = w71iPath.join(repo, 'AGENTS.md');
+    w71iFs.writeFileSync(agentsPath, '# sentinel agents\n', 'utf8');
+    const stateDir = w71iPath.join(setup.root, 'inproc-c-stale-state');
+    const stopPath = w71iStopMarkerPath(stateDir);
+    w71iWriteLock(stateDir, 'neko', process.pid);
+    const cfgSig = w71iFileSig(configPath);
+    const agentsSig = w71iFileSig(agentsPath);
+    let preStopped = false;
+    let recreated = false;
+    const { calls, fake } = w71iMakeSpawnFake({
+      stop: () => {
+        w71iFs.rmSync(w71iLockPath(stateDir, 'neko'), { force: true });
+        w71iFs.writeFileSync(stopPath, `${new Date().toISOString()}\n`, 'utf8');
+        preStopped = true;
+        return { status: 0, signal: null, error: null, stdout: '', stderr: '' };
+      },
+    });
+    const fsImpl = w71iWrapFs({
+      readFileSync(target, ...rest) {
+        if (preStopped && !recreated && w71iPath.resolve(String(target)) === w71iPath.resolve(configPath)) {
+          recreated = true;
+          w71iWriteLock(stateDir, 'neko', process.pid);
+        }
+        return w71iFs.readFileSync(target, ...rest);
+      },
+    });
+    const capture = w71iCapture();
+    await w71iAssert.rejects(
+      w71iRunBind([
+        '--agent', 'neko', '--kind', 'command-argv', '--thread-id', 'Mix-02',
+        '--binary-path', nodeCopy, '--argv-template', tplJson, '--restart',
+        '--config', configPath, '--state-dir', stateDir, '--work-root', repo,
+      ], { spawnSyncImpl: fake, stdoutWrite: capture.write, stopWaitMs: 500, fsImpl }),
+      (err) => {
+        w71iAssert.equal(err.code, 'WAKE_LAYER_SWITCH_BLOCKED');
+        w71iAssert.ok(err.message.includes('WAKE_SWITCH_WORKER_STALE'), err.message);
+        w71iAssert.ok(err.message.includes('外部重新拉起'), err.message);
+        w71iAssert.ok(err.message.includes('[worker_restore]'), err.message);
+        w71iAssert.ok(!err.message.includes('配置已写入成功'), err.message);
+        return true;
+      },
+    );
+    w71iAssert.equal(capture.out.length, 0);
+    w71iAssert.equal(calls.filter((c) => c.kind === 'stop').length, 1);
+    w71iAssert.equal(calls.filter((c) => c.kind === 'ensure').length, 0);
+    w71iAssert.equal(w71iFs.existsSync(stopPath), false, '外部 worker 在跑分支应清掉本次预停 stop 标记');
+    w71iAssertFileSame(configPath, cfgSig, '锁内门禁失败后 config');
+    w71iAssertFileSame(agentsPath, agentsSig, '锁内门禁失败后 AGENTS');
+  }
+
+  // e) restartEnv 保留 CODEX_HOME/FAKE_ARGV_LOG，剥掉 TEAMWORK_CONFIG/TEAMWORK_AGENT
+  {
+    const repo = w71iMakeRepo(setup, 'inproc-env', w71iFlatRaw(null));
+    const configPath = w71iPath.join(repo, 'teamwork.config.json');
+    const stateDir = w71iPath.join(setup.root, 'inproc-env-state');
+    const restoreEnv = w71iPatchEnv({
+      CODEX_HOME: setup.codexHome,
+      FAKE_ARGV_LOG: w71iPath.join(setup.root, 'sentinel.log'),
+      TEAMWORK_CONFIG: w71iPath.join(setup.root, 'sentinel-config.json'),
+      TEAMWORK_AGENT: 'sentinel-agent',
+    });
+    try {
+      const { calls, fake } = w71iMakeSpawnFake({
+        ensure: () => w71iEnsureStarted(),
+      });
+      const capture = w71iCapture();
+      const code = await w71iRunBind([
+        '--agent', 'neko', '--kind', 'manual-pending', '--restart',
+        '--config', configPath, '--state-dir', stateDir, '--work-root', repo,
+      ], { spawnSyncImpl: fake, stdoutWrite: capture.write, stopWaitMs: 500 });
+      w71iAssert.equal(code, 0);
+      w71iAssert.equal(calls.length, 2);
+      for (const call of calls) {
+        const env = call.options.env;
+        w71iAssert.equal(env.CODEX_HOME, setup.codexHome);
+        w71iAssert.equal(env.FAKE_ARGV_LOG, w71iPath.join(setup.root, 'sentinel.log'));
+        w71iAssert.equal(Object.prototype.hasOwnProperty.call(env, 'TEAMWORK_CONFIG'), false, 'restartEnv 应删除 TEAMWORK_CONFIG');
+        w71iAssert.equal(Object.prototype.hasOwnProperty.call(env, 'TEAMWORK_AGENT'), false, 'restartEnv 应删除 TEAMWORK_AGENT');
+        w71iAssert.equal(env.TEAMWORK_CONFIG, undefined);
+        w71iAssert.equal(env.TEAMWORK_AGENT, undefined);
+      }
+    } finally {
+      restoreEnv();
+    }
+  }
+
+  // 真实 worker 部分
+  {
+    const repo = w71iMakeRepo(setup, 'real-worker-repo', w71iFlatRaw(null));
+    const configPath = w71iPath.join(repo, 'teamwork.config.json');
+    const agentsPath = w71iPath.join(repo, 'AGENTS.md');
+    const stateDir = w71iPath.join(setup.root, 'real-worker-state');
+    const logPath = w71iPath.join(setup.root, 'worker-argv.jsonl');
+    const taskDir = w71iPath.join(repo, 'agentTeamWork', 'task');
+    w71iFs.mkdirSync(taskDir, { recursive: true });
+    w71iFs.mkdirSync(w71iPath.join(repo, 'agentTeamWork', 'report'), { recursive: true });
+    const workerEnv = w71iBaseEnv(setup, { FAKE_ARGV_LOG: logPath });
+    const knownPids = [];
+    setup.addCleanup(async () => {
+      await w71iStopWorker({ repo, configPath, stateDir, agent: 'neko', env: workerEnv, knownPids });
+    });
+    const ensured = w71iEnsureWorker({ repo, configPath, stateDir, agent: 'neko', env: workerEnv, intervalMs: 1000 });
+    w71iAssert.equal(ensured.status, 'started');
+    if (Number.isInteger(ensured.pid)) knownPids.push(ensured.pid);
+    const statusBefore = w71iGetStatus({ repo, configPath, stateDir, agent: 'neko', env: workerEnv });
+    w71iAssert.equal(statusBefore.running, true);
+    w71iAssert.equal(statusBefore.wake.kind, 'session-wait');
+    const oldPid = statusBefore.pid;
+    w71iAssert.ok(Number.isInteger(oldPid) && oldPid > 0);
+
+    // 不加 --restart 切换 push 被拒，旧 worker 仍在跑、配置不变
+    const blocked = w71iCli('mailbox-watch.mjs', [
+      'bind-wake', '--agent', 'neko', '--kind', 'command-argv', '--thread-id', 'OldSess-01',
+      '--binary-path', nodeCopy, '--argv-template', tplJson,
+      '--config', configPath, '--state-dir', stateDir, '--work-root', repo,
+    ], { cwd: repo, env: workerEnv, timeout: 60_000 });
+    w71iAssert.equal(blocked.status, 1);
+    w71iAssert.equal(blocked.stdout, '');
+    w71iAssert.equal(blocked.stderr.replace(/\r\n/g, '\n').split('\n')[0], 'watch_error=WAKE_LAYER_SWITCH_BLOCKED');
+    w71iAssert.ok(blocked.stderr.includes('WAKE_SWITCH_WORKER_STALE'), blocked.stderr);
+    w71iAssert.equal(w71iReadJson(configPath).agents.find((a) => a.id === 'neko').wake, undefined);
+    w71iAssert.equal(w71iFs.existsSync(agentsPath), false);
+    const statusAfterBlocked = w71iGetStatus({ repo, configPath, stateDir, agent: 'neko', env: workerEnv });
+    w71iAssert.equal(statusAfterBlocked.running, true);
+    w71iAssert.equal(statusAfterBlocked.pid, oldPid);
+
+    // --restart 成功切换到新 threadId
+    const restarted = w71iCli('mailbox-watch.mjs', [
+      'bind-wake', '--agent', 'neko', '--kind', 'command-argv', '--thread-id', 'NewSess-02',
+      '--binary-path', nodeCopy, '--argv-template', tplJson, '--restart',
+      '--config', configPath, '--state-dir', stateDir, '--work-root', repo,
+    ], { cwd: repo, env: workerEnv, timeout: 60_000 });
+    w71iAssert.equal(restarted.status, 0, `${restarted.stdout}\n${restarted.stderr}`);
+    const restartOut = w71iParse(restarted);
+    w71iAssert.equal(restartOut.status, 'switched');
+    w71iAssert.equal(restartOut.previousKind, 'session-wait');
+    w71iAssert.equal(restartOut.kind, 'command-argv');
+    w71iAssert.equal(restartOut.changed, true);
+    w71iAssert.equal(restartOut.workerRunningBefore, true);
+    w71iAssert.equal(restartOut.workerRestartRequired, false);
+    w71iAssert.equal(restartOut.agentsUpdated, true);
+    w71iAssert.deepEqual(restartOut.restart, {
+      ran: true, stopped: true, ensured: true, ensureStatus: 'started',
+    });
+    const cfgAfterRestart = w71iReadJson(configPath);
+    w71iAssert.equal(cfgAfterRestart.agents.find((a) => a.id === 'neko').wake.threadId, 'NewSess-02');
+    const agentsAfterRestart = w71iFs.readFileSync(agentsPath, 'utf8');
+    w71iAssert.ok(agentsAfterRestart.includes('push/manual 不挂 wait'));
+    w71iAssert.ok(w71iAssertConciseAgentsSection(agentsAfterRestart));
+
+    const statusAfterRestart = w71iGetStatus({ repo, configPath, stateDir, agent: 'neko', env: workerEnv });
+    w71iAssert.equal(statusAfterRestart.running, true);
+    w71iAssert.ok(Number.isInteger(statusAfterRestart.pid) && statusAfterRestart.pid > 0);
+    w71iAssert.notEqual(statusAfterRestart.pid, oldPid, '新 worker pid 必须不同于旧 pid');
+    w71iAssert.equal(statusAfterRestart.wake.kind, 'command-argv');
+    w71iAssert.equal(statusAfterRestart.wake.waitExpected, false);
+    if (Number.isInteger(statusAfterRestart.pid)) knownPids.push(statusAfterRestart.pid);
+    const newPid = statusAfterRestart.pid;
+
+    // 写新任务触发新 worker 自动 push：fake 日志参数必须携带新 threadId
+    w71iFs.writeFileSync(
+      w71iPath.join(taskDir, 'task-auto-boss@neko.md'),
+      '# auto push task\n',
+      'utf8',
+    );
+    let pushed = false;
+    try {
+      pushed = await w71iWaitFor(() => w71iReadJsonl(logPath).length > 0, 30_000, 150);
+    } catch { pushed = false; }
+    w71iAssert.equal(pushed, true, '新 worker 应在扫描周期内自动推送并写 fake 日志');
+    const entries = w71iReadJsonl(logPath);
+    w71iAssert.equal(entries.length, 1);
+    const argvRecord = entries[0];
+    w71iAssert.ok(Array.isArray(argvRecord), JSON.stringify(argvRecord));
+    w71iAssert.equal(argvRecord.length, 2, JSON.stringify(argvRecord));
+    w71iAssert.equal(argvRecord[0], 'NewSess-02');
+    w71iAssert.equal(typeof argvRecord[1], 'string');
+    w71iAssert.ok(argvRecord[1].startsWith('[agentTeamWork 新任务推送]'), argvRecord[1].slice(0, 80));
+    w71iAssert.match(argvRecord[1], /id=nf-[a-f0-9]{20}/);
+    w71iAssert.match(argvRecord[1], /seq=\d+/);
+    const stateAfterPush = await w71iSnap.readDeliveryState(w71iPath.join(stateDir, 'task-neko.json'));
+    const pendingId = stateAfterPush.pendingNotification?.id;
+    w71iAssert.ok(pendingId, '自动 push 后应落盘 pendingNotification');
+    w71iAssert.ok(argvRecord[1].includes(`id=${pendingId}`));
+    const record = w71iReadJson(w71iWake.wakeRecordPathFor(stateDir, pendingId));
+    w71iAssert.equal(record.status, 'ok');
+    w71iAssert.equal(record.rc, 0);
+    if (Number.isInteger(record.pid) && record.pid > 0) {
+      w71iAssert.notEqual(record.pid, oldPid, '执行新 push 的 worker 不得是旧进程');
+      w71iAssert.equal(record.pid, newPid);
+    }
+    await w71iWaitFor(() => {
+      const pid = w71iReadLockPid(stateDir, 'neko');
+      return !pid || !w71iPidAlive(pid);
+    }, 5000, 100);
+    await w71iStopWorker({ repo, configPath, stateDir, agent: 'neko', env: workerEnv, knownPids });
+  }
+
+  // 自定义 --config 文件名 + --restart（真实 worker 读自定义配置；nextCommands 的 --config 为绝对路径）
+  {
+    const repo = w71iPath.join(setup.root, 'custom-config-repo');
+    w71iInitGitRepo(repo);
+    w71iFs.writeFileSync(w71iPath.join(repo, 'README.md'), '# custom config repo\n', 'utf8');
+    w71iEnsureMailboxDirs(repo);
+    const customCfgPath = w71iPath.join(repo, 'custom-wake.json');
+    w71iWriteJson(customCfgPath, w71iFlatRaw(null));
+    w71iGit(repo, ['add', '-A']);
+    w71iGit(repo, ['commit', '-q', '-m', 'init']);
+    const defaultCfgPath = w71iPath.join(repo, 'teamwork.config.json');
+    const stateDir = w71iPath.join(setup.root, 'custom-config-state');
+    const env = w71iBaseEnv(setup);
+    const knownPids = [];
+    setup.addCleanup(async () => {
+      await w71iStopWorker({ repo, configPath: customCfgPath, stateDir, agent: 'neko', env, knownPids });
+    });
+
+    const bind1 = w71iCli('mailbox-watch.mjs', [
+      'bind-wake', '--agent', 'neko', '--kind', 'command-argv', '--thread-id', 'Custom-01',
+      '--binary-path', nodeCopy, '--argv-template', tplJson,
+      '--config', customCfgPath, '--state-dir', stateDir, '--work-root', repo,
+    ], { cwd: repo, env, timeout: 60_000 });
+    w71iAssert.equal(bind1.status, 0, `${bind1.stdout}\n${bind1.stderr}`);
+    const out1 = w71iParse(bind1);
+    w71iAssert.equal(out1.configPath, customCfgPath);
+    w71iAssert.equal(out1.status, 'switched');
+    w71iAssert.equal(out1.workerRestartRequired, false);
+    w71iAssert.equal(out1.restart, null);
+    const ensureCmd = out1.nextCommands.find((line) => /\bnode .* ensure --mode task/.test(line));
+    w71iAssert.ok(ensureCmd, JSON.stringify(out1.nextCommands));
+    w71iAssert.ok(ensureCmd.includes(`--config "${customCfgPath}"`), ensureCmd);
+    w71iAssert.ok(ensureCmd.includes(`--state-dir "${stateDir}"`), ensureCmd);
+    w71iAssert.ok(ensureCmd.includes(`--work-root "${repo}"`), ensureCmd);
+    w71iAssert.equal(w71iFs.existsSync(defaultCfgPath), false, '自定义 --config 不得创建默认名册');
+    w71iAssert.equal(w71iReadJson(customCfgPath).agents.find((a) => a.id === 'neko').wake.kind, 'command-argv');
+
+    const bind2 = w71iCli('mailbox-watch.mjs', [
+      'bind-wake', '--agent', 'neko', '--kind', 'command-argv', '--thread-id', 'Custom-01',
+      '--binary-path', nodeCopy, '--argv-template', tplJson, '--restart',
+      '--config', customCfgPath, '--state-dir', stateDir, '--work-root', repo,
+    ], { cwd: repo, env, timeout: 60_000 });
+    w71iAssert.equal(bind2.status, 0, `${bind2.stdout}\n${bind2.stderr}`);
+    const out2 = w71iParse(bind2);
+    w71iAssert.equal(out2.status, 'unchanged');
+    w71iAssert.equal(out2.changed, false);
+    w71iAssert.equal(out2.workerRestartRequired, false);
+    w71iAssert.deepEqual(out2.restart, {
+      ran: true, stopped: false, ensured: true, ensureStatus: 'started',
+    });
+    const statusCustom = w71iGetStatus({
+      repo, configPath: customCfgPath, stateDir, agent: 'neko', env,
+    });
+    w71iAssert.equal(statusCustom.running, true);
+    w71iAssert.equal(statusCustom.wake.kind, 'command-argv');
+    if (Number.isInteger(statusCustom.pid)) knownPids.push(statusCustom.pid);
+    w71iAssert.equal(w71iFs.existsSync(defaultCfgPath), false);
+    await w71iStopWorker({
+      repo, configPath: customCfgPath, stateDir, agent: 'neko', env, knownPids,
+    });
+    const stoppedStatus = w71iGetStatus({
+      repo, configPath: customCfgPath, stateDir, agent: 'neko', env,
+    });
+    w71iAssert.equal(stoppedStatus.running, false, '测试结尾 stop 后 worker 应已退出');
+  }
+
+  w71iAssert.equal(typeof baseEnv, 'object');
+});
+
+test('v0.7.1 bind-wake 失败恢复、unchanged 单次恢复、stderr 首行、stop 标记清理与 commitBindWakeFiles 回滚', async (t) => {
+  const setup = w71iSetup(t);
+  w71iIsolatedDirs(setup);
+  const fakePe = w71iFakePe(w71iPath.join(setup.root, 'fake-bin'));
+  const simpleTpl = ['{threadId}', '{message}'];
+  const simpleTplJson = JSON.stringify(simpleTpl);
+
+  // a1) 预停 stop 非 0：配置零写盘，不进入恢复
+  {
+    const repo = w71iMakeRepo(setup, 'fail-a1', w71iFlatRaw(null));
+    const configPath = w71iPath.join(repo, 'teamwork.config.json');
+    const agentsPath = w71iPath.join(repo, 'AGENTS.md');
+    const stateDir = w71iPath.join(setup.root, 'fail-a1-state');
+    const cfgSig = w71iFileSig(configPath);
+    const { calls, fake } = w71iMakeSpawnFake({
+      stop: () => ({ status: 1, signal: null, error: null, stdout: '', stderr: 'watch_error=TEST_STOP_FAIL' }),
+    });
+    const capture = w71iCapture();
+    await w71iAssert.rejects(
+      w71iRunBind([
+        '--agent', 'neko', '--kind', 'manual-pending', '--restart',
+        '--config', configPath, '--state-dir', stateDir, '--work-root', repo,
+      ], { spawnSyncImpl: fake, stdoutWrite: capture.write, stopWaitMs: 500 }),
+      (err) => {
+        w71iAssert.equal(err.code, 'WAKE_BIND_RESTART_FAILED');
+        w71iAssert.ok(err.message.includes('配置未变更'), err.message);
+        w71iAssert.ok(err.message.includes('TEST_STOP_FAIL'), err.message);
+        return true;
+      },
+    );
+    w71iAssert.equal(capture.out.length, 0);
+    w71iAssert.equal(calls.length, 1);
+    w71iAssert.equal(calls[0].kind, 'stop');
+    w71iAssertFileSame(configPath, cfgSig, 'stop 非 0 后 config');
+    w71iAssert.equal(w71iFs.existsSync(agentsPath), false);
+    w71iAssert.equal(w71iFs.existsSync(w71iStopMarkerPath(stateDir)), false);
+  }
+  // a2) 轮询超时：锁指向真实存活但不响应 stop 的子进程 → 超时失败、配置零写盘
+  {
+    const repo = w71iMakeRepo(setup, 'fail-a2', w71iFlatRaw(null));
+    const configPath = w71iPath.join(repo, 'teamwork.config.json');
+    const stateDir = w71iPath.join(setup.root, 'fail-a2-state');
+    const sleeper = setup.trackChild(w71iSpawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {
+      stdio: 'ignore', windowsHide: true, shell: false,
+    }));
+    w71iWriteLock(stateDir, 'neko', sleeper.pid);
+    const cfgSig = w71iFileSig(configPath);
+    const { calls, fake } = w71iMakeSpawnFake();
+    const capture = w71iCapture();
+    await w71iAssert.rejects(
+      w71iRunBind([
+        '--agent', 'neko', '--kind', 'manual-pending', '--restart',
+        '--config', configPath, '--state-dir', stateDir, '--work-root', repo,
+      ], { spawnSyncImpl: fake, stdoutWrite: capture.write, stopWaitMs: 300 }),
+      (err) => {
+        w71iAssert.equal(err.code, 'WAKE_BIND_RESTART_FAILED');
+        w71iAssert.ok(err.message.includes('超时'), err.message);
+        w71iAssert.ok(err.message.includes('配置未变更'), err.message);
+        return true;
+      },
+    );
+    w71iAssert.equal(capture.out.length, 0);
+    w71iAssert.equal(calls.filter((c) => c.kind === 'stop').length, 1);
+    w71iAssert.equal(calls.filter((c) => c.kind === 'ensure').length, 0);
+    w71iAssertFileSame(configPath, cfgSig, '预停超时后 config');
+    w71iAssert.equal(w71iFs.existsSync(w71iPath.join(repo, 'AGENTS.md')), false);
+    try { sleeper.kill('SIGKILL'); } catch { /* ignore */ }
+  }
+
+  // b) 锁内 unchanged + --restart 恢复 ensure 失败：ensure 恰 1 次、message 含「配置未变更（unchanged）」
+  {
+    const repo = w71iMakeRepo(setup, 'fail-b', w71iFlatRaw(null));
+    const configPath = w71iPath.join(repo, 'teamwork.config.json');
+    const stateDir = w71iPath.join(setup.root, 'fail-b-state');
+    const targetRaw = w71iFlatRaw({ kind: 'manual-pending' });
+    const targetText = `${JSON.stringify(targetRaw, null, 2)}\n`;
+    const { calls, fake } = w71iMakeSpawnFake({
+      stop: () => {
+        w71iFs.writeFileSync(configPath, targetText, 'utf8');
+        return { status: 0, signal: null, error: null, stdout: '', stderr: '' };
+      },
+      ensure: () => ({ status: 1, signal: null, error: null, stdout: '', stderr: 'watch_error=TEST_ENSURE_FAIL' }),
+    });
+    const capture = w71iCapture();
+    await w71iAssert.rejects(
+      w71iRunBind([
+        '--agent', 'neko', '--kind', 'manual-pending', '--restart',
+        '--config', configPath, '--state-dir', stateDir, '--work-root', repo,
+      ], { spawnSyncImpl: fake, stdoutWrite: capture.write, stopWaitMs: 500 }),
+      (err) => {
+        w71iAssert.equal(err.code, 'WAKE_BIND_RESTART_FAILED');
+        w71iAssert.ok(err.message.includes('配置未变更（unchanged）'), err.message);
+        w71iAssert.ok(err.message.includes('TEST_ENSURE_FAIL'), err.message);
+        return true;
+      },
+    );
+    w71iAssert.equal(capture.out.length, 0);
+    w71iAssert.equal(calls.filter((c) => c.kind === 'stop').length, 1);
+    w71iAssert.equal(calls.filter((c) => c.kind === 'ensure').length, 1, '恢复 ensure 必须恰为 1 次');
+    w71iAssert.equal(w71iFs.readFileSync(configPath, 'utf8'), targetText);
+    w71iAssert.equal(w71iFs.existsSync(w71iPath.join(repo, 'AGENTS.md')), false);
+  }
+
+  // c1) 进程内：预停成功后互锁拒绝 + 恢复 ensure 失败 → note 进 message、首行语义仍是原始 code
+  {
+    const repo = w71iMakeRepo(setup, 'fail-c-inproc', w71iFlatRaw(null));
+    const configPath = w71iPath.join(repo, 'teamwork.config.json');
+    const agentsPath = w71iPath.join(repo, 'AGENTS.md');
+    w71iFs.writeFileSync(agentsPath, '# sentinel agents\n', 'utf8');
+    const stateDir = w71iPath.join(setup.root, 'fail-c-inproc-state');
+    w71iWriteLock(stateDir, 'neko', process.pid);
+    w71iWriteInflight(stateDir, w71iNf('1'));
+    const cfgSig = w71iFileSig(configPath);
+    const agentsSig = w71iFileSig(agentsPath);
+    const { calls, fake } = w71iMakeSpawnFake({
+      stop: () => {
+        w71iFs.rmSync(w71iLockPath(stateDir, 'neko'), { force: true });
+        w71iFs.writeFileSync(w71iStopMarkerPath(stateDir), `${new Date().toISOString()}\n`, 'utf8');
+        return { status: 0, signal: null, error: null, stdout: '', stderr: '' };
+      },
+      ensure: () => ({ status: 1, signal: null, error: null, stdout: '', stderr: 'watch_error=TEST_ENSURE_FAIL' }),
+    });
+    const capture = w71iCapture();
+    await w71iAssert.rejects(
+      w71iRunBind([
+        '--agent', 'neko', '--kind', 'command-argv', '--thread-id', 'Inproc-01',
+        '--binary-path', fakePe, '--argv-template', simpleTplJson, '--restart',
+        '--config', configPath, '--state-dir', stateDir, '--work-root', repo,
+      ], { spawnSyncImpl: fake, stdoutWrite: capture.write, stopWaitMs: 500 }),
+      (err) => {
+        w71iAssert.equal(err.code, 'WAKE_LAYER_SWITCH_BLOCKED');
+        w71iAssert.ok(err.message.includes('WAKE_SWITCH_INFLIGHT_PUSH'), err.message);
+        w71iAssert.ok(err.message.includes('\n[worker_restore] '), err.message);
+        w71iAssert.ok(err.message.includes('预停恢复 ensure 未成功'), err.message);
+        const firstLine = err.message.split('\n')[0];
+        w71iAssert.ok(!firstLine.includes('[worker_restore]'), '恢复 note 不得抢首行');
+        return true;
+      },
+    );
+    w71iAssert.equal(capture.out.length, 0);
+    w71iAssert.equal(calls.filter((c) => c.kind === 'stop').length, 1);
+    w71iAssert.equal(calls.filter((c) => c.kind === 'ensure').length, 1);
+    w71iAssertFileSame(configPath, cfgSig, '互锁失败后 config');
+    w71iAssertFileSame(agentsPath, agentsSig, '互锁失败后 AGENTS');
+  }
+  // c2) 真实 CLI：stderr 首行精确为原始 watch_error，恢复 note 只在后续行（正常恢复成功 + 恢复 ensure 失败两变体）
+  {
+    const helperScript = w71iPath.join(setup.root, 'helper-worker.cjs');
+    w71iFs.writeFileSync(helperScript, [
+      "const fs = require('node:fs');",
+      'const stopPath = process.argv[2];',
+      'const timer = setInterval(() => { try { if (fs.existsSync(stopPath)) process.exit(0); } catch {} }, 25);',
+      'setTimeout(() => process.exit(0), 30000);',
+      '',
+    ].join('\n'), 'utf8');
+    const runCase = async ({ name, corruptState, expectNote }) => {
+      const repo = w71iMakeRepo(setup, name, w71iFlatRaw(null));
+      w71iEnsureMailboxDirs(repo);
+      const configPath = w71iPath.join(repo, 'teamwork.config.json');
+      const stateDir = w71iPath.join(setup.root, `${name}-state`);
+      const stopPath = w71iStopMarkerPath(stateDir);
+      w71iWriteInflight(stateDir, w71iNf('2'));
+      if (corruptState) {
+        w71iFs.writeFileSync(w71iPath.join(stateDir, 'task-neko.json'), '{broken', 'utf8');
+      }
+      const helper = setup.trackChild(w71iSpawn(process.execPath, [helperScript, stopPath], {
+        stdio: 'ignore', windowsHide: true, shell: false,
+      }));
+      w71iWriteLock(stateDir, 'neko', helper.pid);
+      const env = w71iBaseEnv(setup);
+      if (!corruptState) {
+        setup.addCleanup(async () => {
+          await w71iStopWorker({ repo, configPath, stateDir, agent: 'neko', env });
+        });
+      }
+      const cfgSig = w71iFileSig(configPath);
+      const cli = w71iCli('mailbox-watch.mjs', [
+        'bind-wake', '--agent', 'neko', '--kind', 'command-argv', '--thread-id', 'CliSess-01',
+        '--binary-path', fakePe, '--argv-template', simpleTplJson, '--restart',
+        '--config', configPath, '--state-dir', stateDir, '--work-root', repo,
+      ], { cwd: repo, env, timeout: 60_000 });
+      w71iAssert.equal(cli.status, 1, `${cli.stdout}\n${cli.stderr}`);
+      w71iAssert.equal(cli.stdout, '');
+      const lines = cli.stderr.replace(/\r\n/g, '\n').split('\n');
+      w71iAssert.equal(lines[0], 'watch_error=WAKE_LAYER_SWITCH_BLOCKED');
+      w71iAssert.ok(cli.stderr.includes('[worker_restore]'), cli.stderr);
+      w71iAssert.ok(cli.stderr.includes(expectNote), cli.stderr);
+      w71iAssertFileSame(configPath, cfgSig, `${name} 失败后 config`);
+      w71iAssert.equal(w71iFs.existsSync(w71iPath.join(repo, 'AGENTS.md')), false);
+      try { helper.kill('SIGKILL'); } catch { /* ignore */ }
+      if (corruptState) {
+        const pid = w71iReadLockPid(stateDir, 'neko');
+        w71iAssert.equal(pid ? w71iPidAlive(pid) : false, false, '恢复 ensure 失败时不得留下存活 worker');
+      }
+    };
+    await runCase({
+      name: 'fail-c-real-ok', corruptState: false, expectNote: '已执行 ensure 恢复预停前的 worker',
+    });
+    await runCase({
+      name: 'fail-c-real-ensure-fail', corruptState: true, expectNote: '预停恢复 ensure 未成功',
+    });
+  }
+
+  // d) 原本无 worker 的预停成功后互锁失败 → ensure 0 次且清理 stop 标记；外部 worker 在跑分支不重复 ensure
+  {
+    const repo = w71iMakeRepo(setup, 'fail-d', w71iFlatRaw(null));
+    const configPath = w71iPath.join(repo, 'teamwork.config.json');
+    const stateDir = w71iPath.join(setup.root, 'fail-d-state');
+    w71iWriteInflight(stateDir, w71iNf('3'));
+    const stopPath = w71iStopMarkerPath(stateDir);
+    const { calls, fake } = w71iMakeSpawnFake({
+      stop: () => {
+        w71iFs.writeFileSync(stopPath, `${new Date().toISOString()}\n`, 'utf8');
+        return { status: 0, signal: null, error: null, stdout: '', stderr: '' };
+      },
+      ensure: () => ({ status: 0, signal: null, error: null, stdout: '{}', stderr: '' }),
+    });
+    const capture = w71iCapture();
+    await w71iAssert.rejects(
+      w71iRunBind([
+        '--agent', 'neko', '--kind', 'command-argv', '--thread-id', 'NoWorker-01',
+        '--binary-path', fakePe, '--argv-template', simpleTplJson, '--restart',
+        '--config', configPath, '--state-dir', stateDir, '--work-root', repo,
+      ], { spawnSyncImpl: fake, stdoutWrite: capture.write, stopWaitMs: 500 }),
+      (err) => {
+        w71iAssert.equal(err.code, 'WAKE_LAYER_SWITCH_BLOCKED');
+        w71iAssert.ok(err.message.includes('WAKE_SWITCH_INFLIGHT_PUSH'), err.message);
+        w71iAssert.ok(err.message.includes('[worker_restore] 未重启 worker（原本未运行）'), err.message);
+        return true;
+      },
+    );
+    w71iAssert.equal(capture.out.length, 0);
+    w71iAssert.equal(calls.filter((c) => c.kind === 'stop').length, 1);
+    w71iAssert.equal(calls.filter((c) => c.kind === 'ensure').length, 0, '原本无 worker 不得启动 ensure');
+    w71iAssert.equal(w71iFs.existsSync(stopPath), false, '原本无 worker 分支应清理 stop 标记');
+    w71iAssert.equal(w71iFs.existsSync(w71iPath.join(repo, 'AGENTS.md')), false);
+  }
+  {
+    const stateDir = w71iPath.join(setup.root, 'fail-d-helper-state');
+    w71iWriteLock(stateDir, 'neko', process.pid);
+    const stopPath = w71iStopMarkerPath(stateDir);
+    w71iFs.mkdirSync(stateDir, { recursive: true });
+    w71iFs.writeFileSync(stopPath, `${new Date().toISOString()}\n`, 'utf8');
+    let ensureCalls = 0;
+    const note = w71iWatch.restoreAfterPreStopIfNeeded(
+      { code: 'WAKE_LAYER_SWITCH_BLOCKED', message: 'blocked' },
+      {
+        stateDir,
+        agentId: 'neko',
+        workerRunningAtStart: true,
+        fsIO: w71iFs,
+        ensureOnce: () => {
+          ensureCalls += 1;
+          return { ok: true, status: 'started' };
+        },
+      },
+    );
+    w71iAssert.equal(ensureCalls, 0, '外部已有 worker 在跑不得重复 ensure');
+    w71iAssert.ok(note.includes('当前已有运行中的 worker'), note);
+    w71iAssert.equal(w71iFs.existsSync(stopPath), false, '外部 worker 分支应清理 stop 标记');
+  }
+
+  // e) 写后 ensure 失败：如实报「配置已写入成功」、不回滚、tmp 清干净
+  {
+    const repo = w71iMakeRepo(setup, 'fail-e', w71iFlatRaw(null));
+    const configPath = w71iPath.join(repo, 'teamwork.config.json');
+    const stateDir = w71iPath.join(setup.root, 'fail-e-state');
+    const { calls, fake } = w71iMakeSpawnFake({
+      ensure: () => ({ status: 1, signal: null, error: null, stdout: '', stderr: 'watch_error=TEST_ENSURE_FAIL' }),
+    });
+    const capture = w71iCapture();
+    await w71iAssert.rejects(
+      w71iRunBind([
+        '--agent', 'neko', '--kind', 'command-argv', '--thread-id', 'Write-01',
+        '--binary-path', fakePe, '--argv-template', simpleTplJson, '--restart',
+        '--config', configPath, '--state-dir', stateDir, '--work-root', repo,
+      ], { spawnSyncImpl: fake, stdoutWrite: capture.write, stopWaitMs: 500 }),
+      (err) => {
+        w71iAssert.equal(err.code, 'WAKE_BIND_RESTART_FAILED');
+        w71iAssert.ok(err.message.includes('配置已写入成功'), err.message);
+        w71iAssert.ok(err.message.includes('TEST_ENSURE_FAIL'), err.message);
+        return true;
+      },
+    );
+    w71iAssert.equal(capture.out.length, 0);
+    w71iAssert.equal(calls.filter((c) => c.kind === 'stop').length, 1);
+    w71iAssert.equal(calls.filter((c) => c.kind === 'ensure').length, 1);
+    const cfg = w71iReadJson(configPath);
+    const nekoWake = cfg.agents.find((a) => a.id === 'neko').wake;
+    w71iAssert.equal(nekoWake.kind, 'command-argv');
+    w71iAssert.equal(nekoWake.threadId, 'Write-01');
+    const agentsText = w71iFs.readFileSync(w71iPath.join(repo, 'AGENTS.md'), 'utf8');
+    w71iAssert.ok(agentsText.includes('push/manual 不挂 wait'));
+    w71iAssert.deepEqual(w71iListTmpFiles(repo), []);
+  }
+
+  // commitBindWakeFiles a) config rename 一直 EPERM，AGENTS 回滚成功
+  {
+    const dir = w71iPath.join(setup.root, 'commit-a');
+    w71iFs.mkdirSync(dir, { recursive: true });
+    const configPath = w71iPath.join(dir, 'teamwork.config.json');
+    const agentsPath = w71iPath.join(dir, 'AGENTS.md');
+    const configOld = '{"old":true}\n';
+    const configNew = '{"new":true}\n';
+    const agentsOld = '# old agents\n';
+    const agentsNew = '# new agents\n';
+    w71iFs.writeFileSync(configPath, configOld, 'utf8');
+    w71iFs.writeFileSync(agentsPath, agentsOld, 'utf8');
+    let configRenameAttempts = 0;
+    const fsImpl = w71iWrapFs({
+      renameSync(from, to) {
+        if (String(to) === configPath) {
+          configRenameAttempts += 1;
+          const error = new Error('EPERM config rename');
+          error.code = 'EPERM';
+          throw error;
+        }
+        return w71iFs.renameSync(from, to);
+      },
+    });
+    let caught = null;
+    try {
+      w71iWatch.commitBindWakeFiles({
+        configPath, configText: configNew, agentsPath, agentsText: agentsNew, fsImpl,
+      });
+    } catch (error) {
+      caught = error;
+    }
+    w71iAssert.ok(caught, '应抛出 WAKE_BIND_WRITE_FAILED');
+    w71iAssert.equal(caught.code, 'WAKE_BIND_WRITE_FAILED');
+    w71iAssert.equal(caught.configWritten, false);
+    w71iAssert.equal(caught.agentsRestored, true);
+    w71iAssert.ok(caught.message.includes('AGENTS 回滚成功'), caught.message);
+    w71iAssert.equal(configRenameAttempts, 5, 'rename 重试次数应恰为 5');
+    w71iAssert.equal(w71iFs.readFileSync(agentsPath, 'utf8'), agentsOld);
+    w71iAssert.equal(w71iFs.readFileSync(configPath, 'utf8'), configOld);
+    w71iAssert.deepEqual(w71iListTmpFiles(dir), []);
+  }
+  // commitBindWakeFiles b) config rename 与 AGENTS 回滚 rename 都失败；restore 不 ensure、提示先修 AGENTS
+  {
+    const dir = w71iPath.join(setup.root, 'commit-b');
+    w71iFs.mkdirSync(dir, { recursive: true });
+    const configPath = w71iPath.join(dir, 'teamwork.config.json');
+    const agentsPath = w71iPath.join(dir, 'AGENTS.md');
+    const configOld = '{"old":true}\n';
+    const configNew = '{"new":true}\n';
+    const agentsOld = '# old agents\n';
+    const agentsNew = '# new agents\n';
+    w71iFs.writeFileSync(configPath, configOld, 'utf8');
+    w71iFs.writeFileSync(agentsPath, agentsOld, 'utf8');
+    let agentsRenameCalls = 0;
+    const fsImpl = w71iWrapFs({
+      renameSync(from, to) {
+        if (String(to) === configPath) {
+          const error = new Error('EPERM config rename');
+          error.code = 'EPERM';
+          throw error;
+        }
+        if (String(to) === agentsPath) {
+          agentsRenameCalls += 1;
+          if (agentsRenameCalls === 1) return w71iFs.renameSync(from, to);
+          const error = new Error('EPERM agents rollback');
+          error.code = 'EPERM';
+          throw error;
+        }
+        return w71iFs.renameSync(from, to);
+      },
+    });
+    let caught = null;
+    try {
+      w71iWatch.commitBindWakeFiles({
+        configPath, configText: configNew, agentsPath, agentsText: agentsNew, fsImpl,
+      });
+    } catch (error) {
+      caught = error;
+    }
+    w71iAssert.ok(caught, '应抛出 WAKE_BIND_WRITE_FAILED');
+    w71iAssert.equal(caught.code, 'WAKE_BIND_WRITE_FAILED');
+    w71iAssert.equal(caught.configWritten, false);
+    w71iAssert.equal(caught.agentsRestored, false);
+    w71iAssert.ok(caught.message.includes('AGENTS 回滚失败'), caught.message);
+    w71iAssert.ok(agentsRenameCalls >= 2, '回滚 rename 应被尝试');
+    w71iAssert.equal(w71iFs.readFileSync(agentsPath, 'utf8'), agentsNew, '回滚失败时 AGENTS 停留在新内容');
+    w71iAssert.equal(w71iFs.readFileSync(configPath, 'utf8'), configOld);
+    w71iAssert.deepEqual(w71iListTmpFiles(dir), []);
+
+    const stateDir = w71iPath.join(setup.root, 'commit-b-state');
+    w71iFs.mkdirSync(stateDir, { recursive: true });
+    const stopPath = w71iStopMarkerPath(stateDir);
+    w71iFs.writeFileSync(stopPath, `${new Date().toISOString()}\n`, 'utf8');
+    let ensureCalls = 0;
+    const note = w71iWatch.restoreAfterPreStopIfNeeded(caught, {
+      stateDir,
+      agentId: 'neko',
+      workerRunningAtStart: true,
+      fsIO: w71iFs,
+      ensureOnce: () => {
+        ensureCalls += 1;
+        return { ok: true, status: 'started' };
+      },
+    });
+    w71iAssert.equal(ensureCalls, 0, 'AGENTS 回滚失败时绝不启动 worker');
+    w71iAssert.ok(note.includes('AGENTS 回滚失败'), note);
+    w71iAssert.ok(note.includes('worker 被刻意保持停止'), note);
+    w71iAssert.ok(note.includes('ensure'), note);
+  }
+});
+
+test('v0.7.1 AGENTS 与 init 零漂移对拍：flat、默认联邦、--host 保留、注入拒绝、治理与 wake 字段保留', async (t) => {
+  const setup = w71iSetup(t);
+  w71iIsolatedDirs(setup);
+  const env = w71iBaseEnv(setup);
+  const fakePe = w71iFakePe(w71iPath.join(setup.root, 'fake-bin'));
+  const tpl = ['{threadId}', '{message}'];
+  const tplJson = JSON.stringify(tpl);
+
+  // flat 夹具 A：先写 flat 配置（governance + roadmap + 合法 host）再 init 接入
+  const flatRepo = w71iPath.join(setup.root, 'flatA');
+  w71iInitGitRepo(flatRepo);
+  w71iFs.writeFileSync(w71iPath.join(flatRepo, 'README.md'), '# flat A\n', 'utf8');
+  w71iWriteJson(w71iPath.join(flatRepo, 'teamwork.config.json'), {
+    agents: [
+      { id: 'boss', role: 'coordinator', host: 'h-flat' },
+      { id: 'neko', role: 'executor' },
+    ],
+    roadmap: { designDir: 'design', file: 'roadmap.md', milestonesDir: 'milestones' },
+    governanceProfile: 'review-strict',
+    extraGovernanceRules: ['规则 A：先读码后下结论'],
+  });
+  w71iGit(flatRepo, ['add', '-A']);
+  w71iGit(flatRepo, ['commit', '-q', '-m', 'init']);
+  const flatInit = w71iCli('init.mjs', ['--yes', '--dir', flatRepo, '--coordinator', 'boss'], {
+    cwd: flatRepo, env, timeout: 120_000,
+  });
+  w71iAssert.equal(flatInit.status, 0, `${flatInit.stdout}\n${flatInit.stderr}`);
+  const flatAgentsPath = w71iPath.join(flatRepo, 'AGENTS.md');
+  const flatConfigPath = w71iPath.join(flatRepo, 'teamwork.config.json');
+  const flatAgentsInitial = w71iFs.readFileSync(flatAgentsPath, 'utf8');
+  w71iAssert.ok(flatAgentsInitial.includes('只能在 h-flat 上行动'));
+  w71iAssert.ok(!flatAgentsInitial.includes('push/manual 不挂 wait'));
+  const flatGovBefore = w71iGovernanceSlice(flatAgentsInitial);
+  w71iAssert.ok(flatGovBefore.includes('规则 A：先读码后下结论'));
+  w71iAssert.ok(flatGovBefore.includes('发布前事实核查'));
+  const handwrittenMarker = '\n手写段外标记句：W71I-HANDWRITTEN-OUTSIDE\n';
+  w71iFs.appendFileSync(flatAgentsPath, handwrittenMarker, 'utf8');
+  w71iGit(flatRepo, ['add', 'AGENTS.md']);
+  w71iGit(flatRepo, ['commit', '-q', '-m', 'agents handwritten']);
+  const flatState = w71iPath.join(setup.root, 'flatA-state');
+  const flatBind1 = w71iCli('mailbox-watch.mjs', [
+    'bind-wake', '--agent', 'neko', '--kind', 'command-argv', '--thread-id', 'Flat-01',
+    '--binary-path', fakePe, '--argv-template', tplJson,
+    '--config', flatConfigPath, '--state-dir', flatState, '--work-root', flatRepo,
+  ], { cwd: flatRepo, env, timeout: 60_000 });
+  w71iAssert.equal(flatBind1.status, 0, `${flatBind1.stdout}\n${flatBind1.stderr}`);
+  const flatOut1 = w71iParse(flatBind1);
+  w71iAssert.equal(flatOut1.agentsUpdated, true);
+  w71iAssert.equal(flatOut1.changed, true);
+  w71iAssert.equal(flatOut1.status, 'switched');
+  w71iAssert.equal(flatOut1.targetCheck, 'format-only');
+  w71iAssert.equal(flatOut1.targetVerified, false);
+  const flatAgentsAfterBind = w71iFs.readFileSync(flatAgentsPath, 'utf8');
+  w71iAssert.ok(flatAgentsAfterBind.endsWith(handwrittenMarker), '段外手写文本应逐字节保留在尾部');
+  w71iAssert.ok(flatAgentsAfterBind.includes('分层布防'));
+  w71iAssert.ok(flatAgentsAfterBind.includes('push/manual 不挂 wait'));
+  w71iAssert.ok(flatAgentsAfterBind.includes('只能在 h-flat 上行动'));
+  w71iAssert.equal(w71iGovernanceSlice(flatAgentsAfterBind), flatGovBefore, '治理段与 init 同源渲染应逐字节一致');
+  w71iAssert.ok(w71iAssertConciseAgentsSection(flatAgentsAfterBind));
+  const flatCfgAfter = w71iReadJson(flatConfigPath);
+  const flatNeko = flatCfgAfter.agents.find((a) => a.id === 'neko');
+  w71iAssert.equal(flatNeko.wake.kind, 'command-argv');
+  w71iAssert.equal(flatNeko.wake.threadId, 'Flat-01');
+  const flatPlan = w71iCli('init.mjs', ['--plan', '--dir', flatRepo, '--coordinator', 'boss'], {
+    cwd: flatRepo, env, timeout: 120_000,
+  });
+  w71iAssert.equal(flatPlan.status, 0, `${flatPlan.stdout}\n${flatPlan.stderr}`);
+  const flatPlanJson = w71iParse(flatPlan);
+  w71iAssert.equal(flatPlanJson.actions.agentsMd.action, 'unchanged', JSON.stringify(flatPlanJson.blockers));
+  w71iAssert.deepEqual(flatPlanJson.blockers, []);
+
+  // wakePlan 不变的重绑：agentsUpdated:false 且 AGENTS mtime 不变
+  const flatAgentsSig = w71iFileSig(flatAgentsPath);
+  const flatBind2 = w71iCli('mailbox-watch.mjs', [
+    'bind-wake', '--agent', 'neko', '--kind', 'command-argv', '--thread-id', 'Flat-02',
+    '--config', flatConfigPath, '--state-dir', flatState, '--work-root', flatRepo,
+  ], { cwd: flatRepo, env, timeout: 60_000 });
+  w71iAssert.equal(flatBind2.status, 0, `${flatBind2.stdout}\n${flatBind2.stderr}`);
+  const flatOut2 = w71iParse(flatBind2);
+  w71iAssert.equal(flatOut2.agentsUpdated, false);
+  w71iAssert.equal(flatOut2.changed, true);
+  w71iAssert.deepEqual(flatOut2.wakePlanBefore, { hasPush: true, hasManual: false });
+  w71iAssert.deepEqual(flatOut2.wakePlanAfter, { hasPush: true, hasManual: false });
+  w71iAssertFileSame(flatAgentsPath, flatAgentsSig, 'wakePlan 不变重绑后 AGENTS');
+  w71iAssert.equal(
+    w71iReadJson(flatConfigPath).agents.find((a) => a.id === 'neko').wake.threadId,
+    'Flat-02',
+  );
+
+  // 默认联邦夹具：fresh init --yes 生成的 machines 名册上直接 bind-wake 切 push 再切回
+  const fedRepo = w71iPath.join(setup.root, 'fedRepo');
+  w71iInitGitRepo(fedRepo);
+  w71iFs.writeFileSync(w71iPath.join(fedRepo, 'README.md'), '# fed\n', 'utf8');
+  w71iGit(fedRepo, ['add', '-A']);
+  w71iGit(fedRepo, ['commit', '-q', '-m', 'init']);
+  const fedInit = w71iCli('init.mjs', [
+    '--yes', '--dir', fedRepo, '--coordinator', 'boss', '--executor', 'neko',
+  ], { cwd: fedRepo, env, timeout: 120_000 });
+  w71iAssert.equal(fedInit.status, 0, `${fedInit.stdout}\n${fedInit.stderr}`);
+  const fedConfigPath = w71iPath.join(fedRepo, 'teamwork.config.json');
+  const fedAgentsPath = w71iPath.join(fedRepo, 'AGENTS.md');
+  const fedRaw = w71iReadJson(fedConfigPath);
+  w71iAssert.ok(Array.isArray(fedRaw.machines), '默认 init 应生成联邦 machines 名册');
+  w71iAssert.equal(Object.prototype.hasOwnProperty.call(fedRaw, 'agents'), false);
+  const fedMachine = fedRaw.machines[0];
+  const fedState = w71iPath.join(setup.root, 'fed-state');
+  const fedBind1 = w71iCli('mailbox-watch.mjs', [
+    'bind-wake', '--agent', 'neko', '--kind', 'command-argv', '--thread-id', 'Fed-01',
+    '--binary-path', fakePe, '--argv-template', tplJson,
+    '--config', fedConfigPath, '--state-dir', fedState, '--work-root', fedRepo,
+  ], { cwd: fedRepo, env, timeout: 60_000 });
+  w71iAssert.equal(fedBind1.status, 0, `${fedBind1.stdout}\n${fedBind1.stderr}`);
+  const fedOut1 = w71iParse(fedBind1);
+  w71iAssert.equal(fedOut1.agentsUpdated, true);
+  w71iAssert.equal(fedOut1.kind, 'command-argv');
+  w71iAssert.ok(w71iFs.readFileSync(fedAgentsPath, 'utf8').includes('push/manual 不挂 wait'));
+  const fedPlan1 = w71iCli('init.mjs', ['--plan', '--dir', fedRepo, '--coordinator', 'boss'], {
+    cwd: fedRepo, env, timeout: 120_000,
+  });
+  w71iAssert.equal(fedPlan1.status, 0, `${fedPlan1.stdout}\n${fedPlan1.stderr}`);
+  w71iAssert.equal(w71iParse(fedPlan1).actions.agentsMd.action, 'unchanged', JSON.stringify(w71iParse(fedPlan1).blockers));
+  const fedBind2 = w71iCli('mailbox-watch.mjs', [
+    'bind-wake', '--agent', 'neko', '--kind', 'session-wait',
+    '--config', fedConfigPath, '--state-dir', fedState, '--work-root', fedRepo,
+  ], { cwd: fedRepo, env, timeout: 60_000 });
+  w71iAssert.equal(fedBind2.status, 0, `${fedBind2.stdout}\n${fedBind2.stderr}`);
+  w71iAssert.equal(w71iParse(fedBind2).agentsUpdated, true);
+  w71iAssert.ok(!w71iFs.readFileSync(fedAgentsPath, 'utf8').includes('push/manual 不挂 wait'));
+  const fedPlan2 = w71iCli('init.mjs', ['--plan', '--dir', fedRepo, '--coordinator', 'boss'], {
+    cwd: fedRepo, env, timeout: 120_000,
+  });
+  w71iAssert.equal(fedPlan2.status, 0, `${fedPlan2.stdout}\n${fedPlan2.stderr}`);
+  w71iAssert.equal(w71iParse(fedPlan2).actions.agentsMd.action, 'unchanged', JSON.stringify(w71iParse(fedPlan2).blockers));
+  const fedRawAfter = w71iReadJson(fedConfigPath);
+  w71iAssert.ok(Array.isArray(fedRawAfter.machines), '联邦 namelist 不得迁移为 flat');
+  w71iAssert.equal(Object.prototype.hasOwnProperty.call(fedRawAfter, 'agents'), false);
+
+  // host 公共段与自定义 host 保留（init --host custom-host-x，名册 coordinator 无 host 的 flat 仓）
+  const hostRepo = w71iPath.join(setup.root, 'hostRepo');
+  w71iInitGitRepo(hostRepo);
+  w71iFs.writeFileSync(w71iPath.join(hostRepo, 'README.md'), '# host\n', 'utf8');
+  const hostConfigPath = w71iPath.join(hostRepo, 'teamwork.config.json');
+  w71iWriteJson(hostConfigPath, {
+    agents: [
+      { id: 'boss', role: 'coordinator' },
+      { id: 'neko', role: 'executor' },
+    ],
+  });
+  w71iGit(hostRepo, ['add', '-A']);
+  w71iGit(hostRepo, ['commit', '-q', '-m', 'init']);
+  const hostInit = w71iCli('init.mjs', [
+    '--yes', '--dir', hostRepo, '--coordinator', 'boss', '--host', 'custom-host-x',
+  ], { cwd: hostRepo, env, timeout: 120_000 });
+  w71iAssert.equal(hostInit.status, 0, `${hostInit.stdout}\n${hostInit.stderr}`);
+  const hostAgentsPath = w71iPath.join(hostRepo, 'AGENTS.md');
+  const hostAgentsInitial = w71iFs.readFileSync(hostAgentsPath, 'utf8');
+  w71iAssert.ok(hostAgentsInitial.includes('只能在 custom-host-x 上行动'));
+  const outsideFakeSentence = '\n手写示例：只能在 fake-host 上行动\n';
+  w71iFs.appendFileSync(hostAgentsPath, outsideFakeSentence, 'utf8');
+  w71iGit(hostRepo, ['add', 'AGENTS.md']);
+  w71iGit(hostRepo, ['commit', '-q', '-m', 'host agents']);
+  const hostState = w71iPath.join(setup.root, 'host-state');
+  const hostBindPush = w71iCli('mailbox-watch.mjs', [
+    'bind-wake', '--agent', 'neko', '--kind', 'command-argv', '--thread-id', 'Host-01',
+    '--binary-path', fakePe, '--argv-template', tplJson,
+    '--config', hostConfigPath, '--state-dir', hostState, '--work-root', hostRepo,
+  ], { cwd: hostRepo, env, timeout: 60_000 });
+  w71iAssert.equal(hostBindPush.status, 0, `${hostBindPush.stdout}\n${hostBindPush.stderr}`);
+  const hostPushAgents = w71iFs.readFileSync(hostAgentsPath, 'utf8');
+  const hostPushCore = w71iManagedSlice(hostPushAgents);
+  w71iAssert.ok(hostPushCore.includes('只能在 custom-host-x 上行动'), '分层 AGENTS 应保留核心段提取的自定义 host');
+  w71iAssert.ok(!hostPushCore.includes('fake-host'), '段外假句不得被 host 提取进核心段');
+  w71iAssert.ok(hostPushAgents.endsWith(outsideFakeSentence));
+  const hostBindBack = w71iCli('mailbox-watch.mjs', [
+    'bind-wake', '--agent', 'neko', '--kind', 'session-wait',
+    '--config', hostConfigPath, '--state-dir', hostState, '--work-root', hostRepo,
+  ], { cwd: hostRepo, env, timeout: 60_000 });
+  w71iAssert.equal(hostBindBack.status, 0, `${hostBindBack.stdout}\n${hostBindBack.stderr}`);
+  const hostBackAgents = w71iFs.readFileSync(hostAgentsPath, 'utf8');
+  w71iAssert.ok(w71iManagedSlice(hostBackAgents).includes('只能在 custom-host-x 上行动'));
+  w71iAssert.ok(w71iManagedSlice(hostBackAgents).includes('自动模式（默认）闭环'));
+  w71iAssert.ok(!w71iManagedSlice(hostBackAgents).includes('fake-host'));
+  w71iAssert.ok(hostBackAgents.endsWith(outsideFakeSentence));
+  const hostPlan = w71iCli('init.mjs', [
+    '--plan', '--dir', hostRepo, '--coordinator', 'boss', '--host', 'custom-host-x',
+  ], { cwd: hostRepo, env, timeout: 120_000 });
+  w71iAssert.equal(hostPlan.status, 0, `${hostPlan.stdout}\n${hostPlan.stderr}`);
+  w71iAssert.equal(w71iParse(hostPlan).actions.agentsMd.action, 'unchanged', JSON.stringify(w71iParse(hostPlan).blockers));
+
+  // --host 注入拒绝（进程内，含换行/空格/*）：WATCH_BAD_ARGS 零写
+  {
+    const repo = w71iMakeRepo(setup, 'inject-host-args', w71iFlatRaw(null), {
+      agentsText: '# sentinel agents\n',
+    });
+    const configPath = w71iPath.join(repo, 'teamwork.config.json');
+    const agentsPath = w71iPath.join(repo, 'AGENTS.md');
+    const stateDir = w71iPath.join(setup.root, 'inject-host-args-state');
+    const cfgSig = w71iFileSig(configPath);
+    const agentsSig = w71iFileSig(agentsPath);
+    for (const badHost of ['bad\n<!-- agentTeamWork:END -->', 'has space', 'x*y']) {
+      const { calls, fake } = w71iMakeSpawnFake();
+      const capture = w71iCapture();
+      await w71iAssert.rejects(
+        w71iRunBind([
+          '--agent', 'neko', '--kind', 'command-argv', '--thread-id', 'Inject-01',
+          '--binary-path', fakePe, '--argv-template', tplJson, '--host', badHost,
+          '--config', configPath, '--state-dir', stateDir, '--work-root', repo,
+        ], { spawnSyncImpl: fake, stdoutWrite: capture.write, stopWaitMs: 200 }),
+        (err) => {
+          w71iAssert.equal(err.code, 'WATCH_BAD_ARGS', `host=${JSON.stringify(badHost)}`);
+          return true;
+        },
+      );
+      w71iAssert.equal(capture.out.length, 0);
+      w71iAssert.equal(calls.length, 0);
+      w71iAssertFileSame(configPath, cfgSig, '非法 --host 后 config');
+      w71iAssertFileSame(agentsPath, agentsSig, '非法 --host 后 AGENTS');
+    }
+  }
+  // 名册 host 含非法字符（换行 / *）→ WAKE_BIND_CONFIG_INVALID 零写
+  for (const [name, badDeclaredHost] of [['inject-config-star', 'bad*host'], ['inject-config-nl', 'bad\nhost']]) {
+    const repo = w71iMakeRepo(setup, name, {
+      agents: [
+        { id: 'boss', role: 'coordinator', host: badDeclaredHost },
+        { id: 'neko', role: 'executor' },
+      ],
+    });
+    const configPath = w71iPath.join(repo, 'teamwork.config.json');
+    const stateDir = w71iPath.join(setup.root, `${name}-state`);
+    const cfgSig = w71iFileSig(configPath);
+    const res = w71iCli('mailbox-watch.mjs', [
+      'bind-wake', '--agent', 'neko', '--kind', 'command-argv', '--thread-id', 'Inject-02',
+      '--binary-path', fakePe, '--argv-template', tplJson,
+      '--config', configPath, '--state-dir', stateDir, '--work-root', repo,
+    ], { cwd: repo, env, timeout: 60_000 });
+    w71iAssert.equal(res.status, 1, `${res.stdout}\n${res.stderr}`);
+    w71iAssert.equal(res.stdout, '');
+    w71iAssert.equal(res.stderr.replace(/\r\n/g, '\n').split('\n')[0], 'watch_error=WAKE_BIND_CONFIG_INVALID');
+    w71iAssertFileSame(configPath, cfgSig, `${name} 后 config`);
+    w71iAssert.equal(w71iFs.existsSync(w71iPath.join(repo, 'AGENTS.md')), false);
+  }
+  // 坏 AGENTS 标记 + wakePlan 变化 → WAKE_BIND_AGENTS_MARKERS_INVALID 零写；直接调纯函数也抛同 code
+  {
+    const repo = w71iMakeRepo(setup, 'bad-markers', w71iFlatRaw(null), {
+      agentsText: '# bad\n<!-- agentTeamWork:START -->\nbroken no end\n',
+    });
+    const configPath = w71iPath.join(repo, 'teamwork.config.json');
+    const agentsPath = w71iPath.join(repo, 'AGENTS.md');
+    const stateDir = w71iPath.join(setup.root, 'bad-markers-state');
+    const cfgSig = w71iFileSig(configPath);
+    const agentsSig = w71iFileSig(agentsPath);
+    const res = w71iCli('mailbox-watch.mjs', [
+      'bind-wake', '--agent', 'neko', '--kind', 'command-argv', '--thread-id', 'BadMarker-01',
+      '--binary-path', fakePe, '--argv-template', tplJson,
+      '--config', configPath, '--state-dir', stateDir, '--work-root', repo,
+    ], { cwd: repo, env, timeout: 60_000 });
+    w71iAssert.equal(res.status, 1, `${res.stdout}\n${res.stderr}`);
+    w71iAssert.equal(res.stdout, '');
+    w71iAssert.equal(res.stderr.replace(/\r\n/g, '\n').split('\n')[0], 'watch_error=WAKE_BIND_AGENTS_MARKERS_INVALID');
+    w71iAssertFileSame(configPath, cfgSig, '坏 AGENTS 标记后 config');
+    w71iAssertFileSame(agentsPath, agentsSig, '坏 AGENTS 标记后 AGENTS');
+
+    const validated = w71iCfg.validateTeamworkConfig(w71iFlatRaw(null));
+    w71iAssert.throws(
+      () => w71iRenderFullAgentsForConfig('<!-- agentTeamWork:START -->\nno end\n', validated, { host: 'w71-host' }),
+      (err) => err && err.code === 'WAKE_BIND_AGENTS_MARKERS_INVALID',
+    );
+  }
+
+  // init 重跑完整保留 command-argv wake 字段 + wakeNotes 泛化文案 + 分层预算/顺序断言（复用联邦夹具仓库）
+  {
+    const configPath = fedConfigPath;
+    const stateDir = fedState;
+    const raw = w71iReadJson(configPath);
+    const machineId = raw.machines[0].id;
+    const host = raw.machines[0].host;
+    const bind = w71iCli('mailbox-watch.mjs', [
+      'bind-wake', '--agent', 'neko', '--kind', 'command-argv', '--thread-id', 'Keep-01',
+      '--binary-path', fakePe, '--argv-template', tplJson,
+      '--config', configPath, '--state-dir', stateDir, '--work-root', fedRepo,
+    ], { cwd: fedRepo, env, timeout: 60_000 });
+    w71iAssert.equal(bind.status, 0, `${bind.stdout}\n${bind.stderr}`);
+    const edited = w71iReadJson(configPath);
+    const editedWake = edited.machines[0].agents.find((a) => a.id === 'neko').wake;
+    editedWake.extraArgs = ['--extra-flag'];
+    editedWake.timeoutMs = 5000;
+    editedWake.minIntervalMs = 0;
+    w71iWriteJson(configPath, edited);
+    w71iGit(fedRepo, ['add', 'AGENTS.md']);
+    w71iGit(fedRepo, ['commit', '-q', '-m', 'agents layered']);
+    const rerun = w71iCli('init.mjs', [
+      '--yes', '--dir', fedRepo, '--coordinator', 'boss', '--executor', 'neko',
+      '--machine', machineId, '--host', host, '--force',
+    ], { cwd: fedRepo, env, timeout: 120_000 });
+    w71iAssert.equal(rerun.status, 0, `${rerun.stdout}\n${rerun.stderr}`);
+    const after = w71iReadJson(configPath);
+    w71iAssert.ok(Array.isArray(after.machines));
+    const afterNeko = after.machines[0].agents.find((a) => a.id === 'neko');
+    w71iAssert.deepEqual(afterNeko.wake, {
+      kind: 'command-argv',
+      threadId: 'Keep-01',
+      binaryPath: fakePe,
+      argvTemplate: tpl,
+      extraArgs: ['--extra-flag'],
+      timeoutMs: 5000,
+      minIntervalMs: 0,
+    });
+    const rerunJson = w71iParse(rerun);
+    const nextSteps = rerunJson.nextSteps ?? rerunJson.nextActions ?? [];
+    const wakeLine = nextSteps.find((line) => line.includes('队列推送唤醒'));
+    w71iAssert.ok(wakeLine, JSON.stringify(nextSteps));
+    w71iAssert.ok(wakeLine.includes('command-argv'), wakeLine);
+    const agentsText = w71iFs.readFileSync(fedAgentsPath, 'utf8');
+    const managed = w71iAssertConciseAgentsSection(agentsText);
+    w71iAssert.ok(managed.includes('push/manual 不挂 wait'));
+  }
+});
+
+test('v0.7.1 command-argv 真实执行端到端：含空格路径、recorder.cjs、双引号 nextCommands 与 TEAMWORK_CONFIG', async (t) => {
+  const setup = w71iSetup(t);
+  w71iIsolatedDirs(setup);
+  const binDir = w71iPath.join(setup.root, 'bin dir with space');
+  const nodeCopy = w71iCloneNodeBinary(binDir);
+  const recorder = w71iWriteRecorder(w71iPath.join(setup.root, 'recorder dir', 'recorder.cjs'));
+  const tpl = [recorder, '{threadId}', '{message}', '--static tag with space'];
+  const tplJson = JSON.stringify(tpl);
+  const threadId = 'MySess-01';
+  const logPath = w71iPath.join(setup.root, 'argv log.jsonl');
+  const repo = w71iMakeRepo(setup, 'repo with spaces', w71iFlatRaw(w71iCommandWake(nodeCopy, tpl, threadId)));
+  const configPath = w71iPath.join(repo, 'teamwork.config.json');
+  const stateDir = w71iPath.join(setup.root, 'state dir with spaces');
+  const restoreBaseEnv = w71iPatchEnv({
+    FAKE_ARGV_LOG: logPath,
+    CODEX_HOME: setup.codexHome,
+    TEAMWORK_CONFIG: undefined,
+  });
+  setup.addCleanup(restoreBaseEnv);
+  const env = w71iBaseEnv(setup, { FAKE_ARGV_LOG: logPath });
+
+  // a) 真实 CLI 手动 wake：真实 spawn 走 shell:false，argv 精确为模板替换结果
+  const seeded = await w71iSeedPending({
+    repo, stateDir, rawConfig: w71iFlatRaw(w71iCommandWake(nodeCopy, tpl, threadId)),
+  });
+  const manual = w71iCli('mailbox-watch.mjs', [
+    'wake', '--agent', 'neko', '--mode', 'task', '--state-dir', stateDir,
+    '--config', configPath, '--work-root', repo,
+  ], { cwd: repo, env, timeout: 60_000 });
+  w71iAssert.equal(manual.status, 0, `${manual.stdout}\n${manual.stderr}`);
+  const manualJson = w71iParse(manual);
+  w71iAssert.equal(manualJson.status, 'pushed');
+  w71iAssert.equal(manualJson.notificationId, seeded.pendingId);
+  const manualEntries = w71iReadJsonl(logPath);
+  w71iAssert.equal(manualEntries.length, 1, '手动 wake 应真实执行 fake binary 1 次');
+  const manualArgv = manualEntries[0];
+  w71iAssert.ok(Array.isArray(manualArgv));
+  w71iAssert.equal(manualArgv.length, 3, JSON.stringify(manualArgv));
+  w71iAssert.equal(manualArgv[0], threadId, 'threadId 必须保留原大小写');
+  w71iAssert.equal(typeof manualArgv[1], 'string');
+  w71iAssert.ok(manualArgv[1].startsWith('[agentTeamWork 新任务推送]'));
+  w71iAssert.ok(manualArgv[1].includes(`id=${seeded.pendingId}`));
+  w71iAssert.match(manualArgv[1], /seq=\d+/);
+  w71iAssert.equal(manualArgv[2], '--static tag with space', '含空格静态参数必须作为单一 argv 元素');
+  w71iAssert.equal(w71iReadJson(w71iWake.wakeRecordPathFor(stateDir, seeded.pendingId)).status, 'ok');
+  w71iAssert.equal(w71iFs.existsSync(w71iWake.wakePushLockPathFor(stateDir, 'task', 'neko')), false);
+
+  // b) 自动 runWakeHook 默认 runner 真实 spawn 路径（不注入 runner）
+  const hookStateDir = w71iPath.join(setup.root, 'hook state dir');
+  w71iFs.mkdirSync(hookStateDir, { recursive: true });
+  const nfB = w71iNf('b');
+  const taskName = 'task-auto-boss@neko.md';
+  const evB = { action: 'new_task', kind: 'task', chain: 'live', name: taskName };
+  const eventB = {
+    notificationId: nfB,
+    sequence: 1,
+    mode: 'task',
+    agent: 'neko',
+    directory: w71iPath.join(repo, 'agentTeamWork', 'task'),
+    isRetry: false,
+    previousPending: null,
+    freshEvents: [evB],
+    fresh: [],
+    events: [evB],
+    actionableTasks: [taskName],
+    currentAssignments: [{
+      chain: 'live',
+      version: 'R0v0',
+      baseline: null,
+      state: 'active',
+      file: w71iPath.join(repo, 'agentTeamWork', 'task', taskName),
+    }],
+  };
+  const validatedConfig = w71iCfg.validateTeamworkConfig(w71iFlatRaw(w71iCommandWake(nodeCopy, tpl, threadId)));
+  const hookResult = await w71iWake.runWakeHook({
+    config: validatedConfig,
+    agent: 'neko',
+    mode: 'task',
+    event: eventB,
+    mainRoot: repo,
+    workRoot: repo,
+    watchStateDir: hookStateDir,
+    stopFilePath: w71iPath.join(hookStateDir, 'task-neko.stop'),
+    stateFilePath: w71iPath.join(hookStateDir, 'task-neko.json'),
+    watchScriptAbsPosix: w71iWake.toPosixPath(w71iScriptPath('mailbox-watch.mjs')),
+    passthrough: { configAbs: configPath },
+    env,
+    homeDir: setup.root,
+    platform: process.platform,
+    arch: process.arch,
+    timeoutMs: 5000,
+    minIntervalMs: 0,
+    extraArgs: [],
+    threadId,
+    binaryPath: nodeCopy,
+  });
+  w71iAssert.equal(hookResult.action, 'spawn', JSON.stringify(hookResult));
+  w71iAssert.equal(hookResult.result, 'pushed', JSON.stringify(hookResult));
+  const autoEntries = w71iReadJsonl(logPath);
+  w71iAssert.equal(autoEntries.length, 2, '自动路径应追加第二次真实 spawn 日志');
+  const autoArgv = autoEntries[1];
+  w71iAssert.ok(Array.isArray(autoArgv));
+  w71iAssert.equal(autoArgv.length, 3, JSON.stringify(autoArgv));
+  w71iAssert.equal(autoArgv[0], threadId);
+  w71iAssert.ok(autoArgv[1].startsWith('[agentTeamWork 新任务推送]'));
+  w71iAssert.ok(autoArgv[1].includes(`id=${nfB}`));
+  w71iAssert.match(autoArgv[1], /seq=1/);
+  w71iAssert.equal(autoArgv[2], '--static tag with space');
+  w71iAssert.equal(w71iReadJson(w71iWake.wakeRecordPathFor(hookStateDir, nfB)).status, 'ok');
+
+  // c) bind-wake 在含空格 stateDir/config 与非 mainRoot cwd（靠 --work-root）下跑通；nextCommands 路径双引号包裹
+  const bindFromOutside = w71iCli('mailbox-watch.mjs', [
+    'bind-wake', '--agent', 'neko', '--kind', 'manual-pending',
+    '--config', configPath, '--state-dir', stateDir, '--work-root', repo,
+  ], { cwd: setup.root, env, timeout: 60_000 });
+  w71iAssert.equal(bindFromOutside.status, 0, `${bindFromOutside.stdout}\n${bindFromOutside.stderr}`);
+  const bindOutsideJson = w71iParse(bindFromOutside);
+  w71iAssert.equal(bindOutsideJson.status, 'switched');
+  w71iAssert.equal(bindOutsideJson.kind, 'manual-pending');
+  w71iAssert.equal(bindOutsideJson.configPath, configPath);
+  const ensureCmd = bindOutsideJson.nextCommands.find((line) => /\bnode .* ensure --mode task/.test(line));
+  w71iAssert.ok(ensureCmd, JSON.stringify(bindOutsideJson.nextCommands));
+  for (const [flag, value] of [['--state-dir', stateDir], ['--config', configPath], ['--work-root', repo]]) {
+    const quoted = `${flag} "${value}"`;
+    w71iAssert.ok(ensureCmd.includes(quoted), `nextCommands 缺少双引号包裹的 ${flag}: ${ensureCmd}`);
+  }
+  const quoteCount = (ensureCmd.match(/"/g) ?? []).length;
+  w71iAssert.equal(quoteCount % 2, 0, `nextCommands 双引号应配对：${ensureCmd}`);
+  w71iAssert.equal(w71iReadJson(configPath).agents.find((a) => a.id === 'neko').wake.kind, 'manual-pending');
+
+  // d) TEAMWORK_CONFIG 指向自定义配置：不传 --config 的 bind-wake / probe-wake 作用于自定义文件，
+  //    且 restart 子进程 env 不带残留 TEAMWORK_CONFIG（in-process fake 观测）
+  {
+    const envRepo = w71iPath.join(setup.root, 'env-repo');
+    w71iInitGitRepo(envRepo);
+    w71iFs.writeFileSync(w71iPath.join(envRepo, 'README.md'), '# env repo\n', 'utf8');
+    w71iEnsureMailboxDirs(envRepo);
+    const customRel = 'custom-env.json';
+    const customAbs = w71iPath.join(envRepo, customRel);
+    const raw = {
+      agents: [
+        { id: 'boss', role: 'coordinator', host: 'h-env' },
+        { id: 'neko', role: 'executor' },
+      ],
+    };
+    w71iWriteJson(customAbs, raw);
+    w71iWriteJson(w71iPath.join(envRepo, 'teamwork.config.json'), raw);
+    w71iGit(envRepo, ['add', '-A']);
+    w71iGit(envRepo, ['commit', '-q', '-m', 'init']);
+    const defaultPath = w71iPath.join(envRepo, 'teamwork.config.json');
+    const defaultSig = w71iFileSig(defaultPath);
+    const envState = w71iPath.join(setup.root, 'env-state');
+    const restoreTeamworkConfig = w71iPatchEnv({ TEAMWORK_CONFIG: customAbs });
+    setup.addCleanup(restoreTeamworkConfig);
+    const envCustom = w71iBaseEnv(setup, { TEAMWORK_CONFIG: customAbs });
+
+    const envBind = w71iCli('mailbox-watch.mjs', [
+      'bind-wake', '--agent', 'neko', '--kind', 'manual-pending', '--restart',
+      '--state-dir', envState, '--work-root', envRepo,
+    ], { cwd: envRepo, env: envCustom, timeout: 60_000 });
+    w71iAssert.equal(envBind.status, 0, `${envBind.stdout}\n${envBind.stderr}`);
+    const envBindJson = w71iParse(envBind);
+    w71iAssert.equal(envBindJson.configPath, customAbs);
+    w71iAssert.equal(envBindJson.status, 'switched');
+    w71iAssert.equal(envBindJson.kind, 'manual-pending');
+    w71iAssert.equal(envBindJson.restart.ensured, true);
+    w71iAssert.equal(w71iReadJson(customAbs).agents.find((a) => a.id === 'neko').wake.kind, 'manual-pending');
+    w71iAssertFileSame(defaultPath, defaultSig, 'TEAMWORK_CONFIG 场景默认名册');
+    setup.addCleanup(async () => {
+      await w71iStopWorker({
+        repo: envRepo,
+        configPath: customAbs,
+        stateDir: envState,
+        agent: 'neko',
+        env: envCustom,
+      });
+    });
+    const envStatus = w71iCli('mailbox-watch.mjs', [
+      'status', '--mode', 'task', '--agent', 'neko', '--state-dir', envState,
+      '--config', customAbs, '--work-root', envRepo,
+    ], { cwd: envRepo, env: envCustom, timeout: 30_000 });
+    w71iAssert.equal(envStatus.status, 0, `${envStatus.stdout}\n${envStatus.stderr}`);
+    const envStatusJson = w71iParse(envStatus);
+    w71iAssert.equal(envStatusJson.running, true);
+    w71iAssert.equal(envStatusJson.wake.kind, 'manual-pending');
+
+    const probe = w71iCli('mailbox-watch.mjs', [
+      'probe-wake', '--work-root', envRepo, '--state-dir', envState,
+    ], { cwd: envRepo, env: envCustom, timeout: 60_000 });
+    w71iAssert.equal(probe.status, 0, `${probe.stdout}\n${probe.stderr}`);
+    const probeJson = w71iParse(probe);
+    w71iAssert.equal(probeJson.status, 'ok');
+    w71iAssert.equal(probeJson.configPath, customAbs, 'probe-wake 应读取 TEAMWORK_CONFIG 指向的自定义配置');
+    w71iAssert.equal(probeJson.probed, 1);
+    w71iAssert.equal(probeJson.items[0].agent, 'neko');
+    w71iAssert.equal(probeJson.items[0].current.kind, 'manual-pending');
+    w71iAssert.equal(probeJson.items[0].runtime.statusOk, true);
+    w71iAssert.equal(probeJson.items[0].runtime.workerRunning, true);
+    w71iAssertFileSame(defaultPath, defaultSig, 'probe-wake 后默认名册');
+
+    await w71iStopWorker({
+      repo: envRepo, configPath: customAbs, stateDir: envState, agent: 'neko', env: envCustom,
+    });
+
+    const restoreAgentEnv = w71iPatchEnv({ TEAMWORK_AGENT: 'sentinel-agent' });
+    try {
+      const { calls, fake } = w71iMakeSpawnFake({ ensure: () => w71iEnsureStarted() });
+      const capture = w71iCapture();
+      const code = await w71iRunBind([
+        '--agent', 'neko', '--kind', 'session-wait', '--restart',
+        '--work-root', envRepo, '--state-dir', envState,
+      ], { spawnSyncImpl: fake, stdoutWrite: capture.write, stopWaitMs: 500 });
+      w71iAssert.equal(code, 0);
+      w71iAssert.equal(capture.out.length, 1);
+      const inprocOut = JSON.parse(capture.out[0]);
+      w71iAssert.equal(inprocOut.configPath, customAbs, '不传 --config 时应由 TEAMWORK_CONFIG 解析');
+      w71iAssert.equal(inprocOut.status, 'switched');
+      w71iAssert.equal(inprocOut.kind, 'session-wait');
+      w71iAssert.equal(calls.length, 2);
+      for (const call of calls) {
+        const childEnv = call.options.env;
+        w71iAssert.equal(Object.prototype.hasOwnProperty.call(childEnv, 'TEAMWORK_CONFIG'), false, 'restart 子进程 env 不得残留 TEAMWORK_CONFIG');
+        w71iAssert.equal(Object.prototype.hasOwnProperty.call(childEnv, 'TEAMWORK_AGENT'), false, 'restart 子进程 env 不得残留 TEAMWORK_AGENT');
+        w71iAssert.equal(childEnv.CODEX_HOME, setup.codexHome, 'restartEnv 应保留 CODEX_HOME');
+        w71iAssert.equal(childEnv.FAKE_ARGV_LOG, logPath, 'restartEnv 应保留 FAKE_ARGV_LOG');
+      }
+      w71iAssert.equal(w71iReadJson(customAbs).agents.find((a) => a.id === 'neko').wake.kind, 'session-wait');
+      w71iAssertFileSame(defaultPath, defaultSig, 'TEAMWORK_CONFIG 场景 in-process 后默认名册');
+    } finally {
+      restoreAgentEnv();
+    }
+  }
+});
+
+test('v0.7.1 init 纯函数与文档/版本契约断言', () => {
+  // 1) init.mjs 纯函数导出与直接调用一致
+  w71iAssert.equal(typeof w71iCoreAgentsSectionForConfig, 'function');
+  w71iAssert.equal(typeof w71iRenderFullAgentsForConfig, 'function');
+  w71iAssert.equal(W71I_FRAMEWORK_VERSION, '0.7.1');
+  const scriptRel = 'scripts/agentTeamWork';
+  const flatCfg = w71iCfg.validateTeamworkConfig({
+    agents: [
+      { id: 'boss', role: 'coordinator', host: 'h-a' },
+      { id: 'neko', role: 'executor', wake: { kind: 'manual-pending' } },
+    ],
+    roadmap: { designDir: 'design', file: 'roadmap.md', milestonesDir: 'milestones' },
+  });
+  const flatOpts = { machineId: undefined, host: 'h-override', scriptRel };
+  const flatCore = w71iCoreAgentsSectionForConfig(flatCfg, flatOpts);
+  const flatExpected = w71iAgentsSection(
+    { coordinator: 'boss', host: 'h-override' },
+    scriptRel,
+    'agentTeamWork',
+    null,
+    flatCfg.roadmap,
+    w71iComputeWakePlan(flatCfg),
+  );
+  w71iAssert.equal(flatCore, flatExpected);
+  const existingContent = '# repo\n\n手写前言\n';
+  const flatRendered = w71iRenderFullAgentsForConfig(existingContent, flatCfg, flatOpts);
+  w71iAssert.equal(flatRendered.section, flatExpected);
+  w71iAssert.equal(flatRendered.content, w71iRenderFullAgentsMd(existingContent, flatExpected, ''));
+  const flatDefaultHostCore = w71iCoreAgentsSectionForConfig(flatCfg, { scriptRel });
+  w71iAssert.equal(
+    flatDefaultHostCore,
+    w71iAgentsSection(
+      { coordinator: 'boss', host: 'h-a' },
+      scriptRel,
+      'agentTeamWork',
+      null,
+      flatCfg.roadmap,
+      w71iComputeWakePlan(flatCfg),
+    ),
+  );
+  const fedCfg = w71iCfg.validateTeamworkConfig({
+    machines: [
+      {
+        id: 'm1', host: 'h1',
+        agents: [
+          { id: 'boss', role: 'coordinator' },
+          { id: 'neko', role: 'executor' },
+        ],
+      },
+      {
+        id: 'm2', host: 'h2',
+        agents: [
+          { id: 'boss2', role: 'coordinator' },
+          { id: 'puma', role: 'executor', wake: { kind: 'manual-pending' } },
+        ],
+      },
+    ],
+  });
+  const fedTarget = fedCfg.machines.find((machine) => machine.id === 'm2');
+  const fedScope = w71iCfg.mailboxScopeDir(fedCfg, fedTarget);
+  const fedCore = w71iCoreAgentsSectionForConfig(fedCfg, { machineId: 'm2', host: 'h2', scriptRel });
+  const fedExpected = w71iAgentsSection(
+    { coordinator: 'boss2', host: 'h2' },
+    scriptRel,
+    fedScope,
+    'm2',
+    fedCfg.roadmap,
+    w71iComputeWakePlan(fedCfg),
+  );
+  w71iAssert.equal(fedCore, fedExpected);
+  const fedRendered = w71iRenderFullAgentsForConfig(existingContent, fedCfg, { machineId: 'm2', host: 'h2', scriptRel });
+  w71iAssert.equal(fedRendered.section, fedExpected);
+  w71iAssert.equal(fedRendered.content, w71iRenderFullAgentsMd(existingContent, fedExpected, ''));
+  w71iAssert.throws(
+    () => w71iRenderFullAgentsForConfig('<!-- agentTeamWork:START -->\nno end\n', flatCfg, { host: 'h-a', scriptRel }),
+    (err) => err && err.code === 'WAKE_BIND_AGENTS_MARKERS_INVALID',
+  );
+
+  // 2) docs/protocol.md 关键契约字符串与已删旧错误码
+  const protocol = w71iFs.readFileSync(w71iPath.join(W71I_REPO_ROOT, 'docs', 'protocol.md'), 'utf8');
+  for (const required of [
+    'command-argv', 'argvTemplate', 'probe-wake', 'bind-wake', 'targetCheck', 'targetVerified',
+    'config_changed', 'WAKE_CONFIG_CHANGED', 'WAKE_SWITCH_WORKER_STALE', 'WAKE_SWITCH_CONFIG_LOCK_BUSY',
+    'pidAlive', 'config-bind.lock', 'TEAMWORK_BIND_STOP_WAIT_MS', 'HOST_TEXT_RE',
+  ]) {
+    w71iAssert.ok(protocol.includes(required), `protocol.md 缺少关键字符串：${required}`);
+  }
+  for (const removedCode of ['WAKE_BIND_FEDERATED_UNSUPPORTED', 'WAKE_BIND_AGENTS_HOST_UNKNOWN']) {
+    w71iAssert.equal(protocol.includes(removedCode), false, `protocol.md 不得残留已删错误码：${removedCode}`);
+  }
+  const scriptFiles = [];
+  const walkScripts = (dir) => {
+    for (const entry of w71iFs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === 'test') continue;
+      const full = w71iPath.join(dir, entry.name);
+      if (entry.isDirectory()) walkScripts(full);
+      else if (entry.isFile()) scriptFiles.push(full);
+    }
+  };
+  walkScripts(W71I_SCRIPTS_DIR);
+  w71iAssert.ok(scriptFiles.length > 5);
+  for (const file of scriptFiles) {
+    const text = w71iFs.readFileSync(file, 'utf8');
+    for (const removedCode of ['WAKE_BIND_FEDERATED_UNSUPPORTED', 'WAKE_BIND_AGENTS_HOST_UNKNOWN']) {
+      w71iAssert.equal(text.includes(removedCode), false, `scripts/ 非测试源码残留已删错误码：${file} (${removedCode})`);
+    }
+  }
+
+  // 3) 模板、onboarding、wake-channels 历史注记、CHANGELOG、版本
+  const agentsTemplate = w71iFs.readFileSync(w71iPath.join(W71I_REPO_ROOT, 'templates', 'AGENTS.teamwork.md'), 'utf8');
+  w71iAssert.ok(agentsTemplate.includes('command-argv'));
+  for (const required of [
+    '任务版本（R/v）', '修订字段', '实际执行的任务版本（R/v）与执行批次',
+    '监控布防（闭环）= 常驻 worker', '仅执行 `ensure` 不算布防完成',
+    '结束回合 / 交报告前必检', '本机成员 watcher 异常兜底闭环', 'Computer Use',
+    '人工 `pending` 轮询模式不挂 `wait`', '单独明确授权', '目标 Agent 对话',
+    '保留现场并上报', '不反复 `ensure`', '一成员一张恢复卡',
+    '继续手动 pending 轮询，不挂 `wait`',
+  ]) {
+    w71iAssert.ok(agentsTemplate.includes(required), `AGENTS 模板缺少必留子串：${required}`);
+  }
+  w71iAssert.match(agentsTemplate, /自动模式以该成员\s+`armed` 闭合/);
+
+  const onboarding = w71iFs.readFileSync(w71iPath.join(W71I_REPO_ROOT, 'docs', 'agent-onboarding.md'), 'utf8')
+    .replace(/\r\n/g, '\n');
+  const onboardingLines = onboarding.split('\n').length - (onboarding.endsWith('\n') ? 1 : 0);
+  w71iAssert.ok(onboardingLines >= 150 && onboardingLines <= 220, `Runbook 行数应在 150～220，实际 ${onboardingLines}`);
+  const firstJson = /```json\n([\s\S]*?)\n```/.exec(onboarding);
+  w71iAssert.ok(firstJson, '未找到 Runbook answers JSON 示例');
+  const sampleAnswers = JSON.parse(firstJson[1]);
+  w71iAssert.doesNotThrow(() => w71iNormalizeAnswers(sampleAnswers, 'Runbook 示例'));
+  w71iAssert.deepEqual(sampleAnswers.executors, ['neko']);
+  for (const forbidden of [
+    'validateTeamworkConfig', '--force', 'WATCH_ACK_MISMATCH', '确认单', '522 行',
+  ]) {
+    w71iAssert.equal(onboarding.includes(forbidden), false, `Runbook 不得回流禁词：${forbidden}`);
+  }
+
+  const wakeChannels = w71iFs.readFileSync(w71iPath.join(W71I_REPO_ROOT, 'docs', 'wake-channels-design.md'), 'utf8');
+  w71iAssert.ok(wakeChannels.includes('v0.7.1 演进注记'), 'wake-channels-design.md 缺少顶部 v0.7.1 注记');
+  w71iAssert.ok(wakeChannels.includes('## 附：v0.7.1 泛化推送后端与探测选层变更注记'), '缺少文末 v0.7.1 注记节');
+  w71iAssert.ok(wakeChannels.includes('## 6. 第一期范围裁剪（明确不做）'), '§6 历史原文应保留');
+  w71iAssert.ok(wakeChannels.includes('- 不做 `command-argv` 通用占位符后端'), '§6 历史原文应保留');
+  w71iAssert.ok(wakeChannels.includes('现行契约以 `docs/protocol.md` 与 `docs/wake-backend-generalization-design.md` 为准'));
+
+  const changelog = w71iFs.readFileSync(w71iPath.join(W71I_REPO_ROOT, 'CHANGELOG.md'), 'utf8');
+  const sectionMatches = [...changelog.matchAll(/^## \[([^\]]+)\]/gm)];
+  w71iAssert.ok(sectionMatches.length > 0);
+  w71iAssert.equal(sectionMatches[0][1], '0.7.1', 'CHANGELOG 首节必须为 [0.7.1]');
+  w71iAssert.match(changelog, /^## \[0\.7\.1\](?: - \d{4}-\d{2}-\d{2})?\s*$/m);
+  w71iAssert.ok(
+    changelog.includes('[0.7.1]: https://github.com/Zehee/agentTeamWork/compare/v0.7.0...v0.7.1'),
+    'CHANGELOG 底部缺少 0.7.1 compare 链接',
+  );
+  w71iAssert.ok(
+    changelog.indexOf('[0.7.1]: https://github.com/Zehee/agentTeamWork/compare/v0.7.0...v0.7.1')
+      < changelog.indexOf('[0.7.0]: https://github.com/Zehee/agentTeamWork/compare/v0.6.0...v0.7.0'),
+    '0.7.1 compare 链接应在 0.7.0 上方',
+  );
+  w71iAssert.equal(W71I_HOST.length > 0, true);
 });
