@@ -72,6 +72,7 @@ import {
   cleanupRecordsBestEffort,
   createDefaultRunner,
   executeManualWake,
+  isReportNonActionableDelivery,
   listWakeRecordsReadOnly,
   maskHome,
   precheckDriverTarget,
@@ -1168,13 +1169,14 @@ export function ensureNextHint(sequence, pendingId, pendingSequence = null) {
 }
 
 /** 纯函数：push / manual 模式的下一步提示——不挂 wait，改为外部推送/手动轮询闭环。 */
-export function ensurePassiveHint(sequence, pendingId, pendingSequence = null) {
+export function ensurePassiveHint(sequence, pendingId, pendingSequence = null, mode = 'task') {
   const passiveTail = '本身份 wake 模式不挂 wait（push 模式后续等外部队列推送唤醒；'
     + 'manual 模式请手动执行 pending 轮询；运行 mailbox-watch.mjs wait 会被拒并返回 WATCH_WAIT_NOT_EXPECTED）。';
   if (pendingId) {
+    const pendingNoun = mode === 'report' ? '报告' : '任务';
     return `ensure 仅启动常驻 worker，不会直接唤醒会话。当前有未确认批次 ${pendingId}`
       + `${Number.isInteger(pendingSequence) ? `（序号 ${pendingSequence}）` : ''}：`
-      + `先执行 pending 读取本批任务并保存计划，再执行 ack --notification ${pendingId}。${passiveTail}`;
+      + `先执行 pending 读取本批${pendingNoun}并保存计划，再执行 ack --notification ${pendingId}。${passiveTail}`;
   }
   return `ensure 仅启动常驻 worker，不会直接唤醒会话。当前无未确认批次（本次返回的 sequence=${sequence} 是读取时的最大序号）。${passiveTail}`;
 }
@@ -1184,7 +1186,7 @@ export function ensurePassiveHint(sequence, pendingId, pendingSequence = null) {
  * 交接窗口与找锁轮询期间 worker 可能已投递新批次或消费 ack，开头快照会过时；
  * 重读失败（瞬时损坏/竞争）退回开头快照，绝不让一次观测读把已经布好防的 ensure 拖成失败。
  */
-export async function ensureReport(statePath, baselineState, delivered = null, waitExpected = true) {
+export async function ensureReport(statePath, baselineState, delivered = null, waitExpected = true, mode = 'task') {
   let state = baselineState;
   let fresh = true;
   try {
@@ -1213,7 +1215,7 @@ export async function ensureReport(statePath, baselineState, delivered = null, w
     pendingSequence,
     next: ensureNextHint(sequence, pendingId, pendingSequence),
   };
-  if (!waitExpected) result.next = ensurePassiveHint(sequence, pendingId, pendingSequence);
+  if (!waitExpected) result.next = ensurePassiveHint(sequence, pendingId, pendingSequence, mode);
   result.nextAction = waitExpected
     ? {
       action: 'rearm_wait',
@@ -4147,9 +4149,9 @@ async function main() {
   }
   if (command === 'wake') {
     const wakeKind = resolveWakeKind(config, mode, agent);
-    if (mode !== 'task' || WAKE_KIND_META[wakeKind]?.category !== 'push') {
+    if (WAKE_KIND_META[wakeKind]?.category !== 'push') {
       fail('WAKE_NOT_CONFIGURED',
-        `${agent}（mode=${mode}）未配置可推送的 wake 通道（需要 task 模式 executor 且 wake.kind 为已注册 push 驱动（codex-queue / command-argv））`);
+        `${agent}（mode=${mode}）未配置可推送的 wake 通道（需要 task 执行者或 report 主脑配置 push 驱动（codex-queue / command-argv））`);
     }
     const rawConfigArg = arg(args, 'config', null);
     const rawMailboxRootArg = arg(args, 'mailbox-root', null);
@@ -4210,7 +4212,7 @@ async function main() {
     if (before.running) {
       console.log(JSON.stringify({
         status: 'already_running', pid: before.record.pid, agent, mode, spawned: false,
-        ...(await ensureReport(statePath, baselineState, null, waitExpected)),
+        ...(await ensureReport(statePath, baselineState, null, waitExpected, automatic.mode)),
       }));
       return 0;
     }
@@ -4225,7 +4227,7 @@ async function main() {
         console.log(JSON.stringify({
           status: mine ? 'started' : 'already_running',
           pid: current.record.pid, agent, mode, spawned: true,
-          ...(await ensureReport(statePath, baselineState, null, waitExpected)),
+          ...(await ensureReport(statePath, baselineState, null, waitExpected, automatic.mode)),
         }));
         return 0;
       }
@@ -4236,7 +4238,7 @@ async function main() {
           status: 'delivered', notificationId: delivered.event.notificationId, agent, mode, spawned: true,
           ...(await ensureReport(statePath, baselineState, {
             sequence: deliveredSequence, notificationId: delivered.event.notificationId,
-          }, waitExpected)),
+          }, waitExpected, automatic.mode)),
         }));
         return 0;
       }
@@ -4321,11 +4323,12 @@ async function main() {
           ? JSON.stringify(delivery.event, null, 2)
           : formatMailboxEvent(delivery.event);
         await writeOutput(output);
-        await delivery.confirm({ requireAck: true });
         const deliveryAgent = agentById(config, agent);
-        const deliveryWakeKind = deliveryAgent?.wake?.kind ?? 'session-wait';
-        const pushMode = mode === 'task' && WAKE_KIND_META[deliveryWakeKind]?.category === 'push';
-        if (pushMode) {
+        const deliveryWakeKind = resolveWakeKind(config, mode, agent);
+        const pushMode = WAKE_KIND_META[deliveryWakeKind]?.category === 'push';
+        const noWorkFreeAck = pushMode && mode === 'report' && isReportNonActionableDelivery(delivery.event);
+        await delivery.confirm({ requireAck: !noWorkFreeAck });
+        if (pushMode && !noWorkFreeAck) {
           const rawConfigArg = arg(args, 'config', null);
           const rawMailboxRootArg = arg(args, 'mailbox-root', null);
           const wake = deliveryAgent?.wake ?? {};

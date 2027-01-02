@@ -142,8 +142,8 @@ function commandForbiddenExtraArgRe(wake) {
 
 function validateCodexQueueWake(rawWake, role, where) {
   const kind = 'codex-queue';
-  if (role !== 'executor') {
-    throw configError(`${where}：${kind} 仅允许 role=executor`);
+  if (role !== 'executor' && role !== 'coordinator') {
+    throw configError(`${where}：${kind} 仅允许 role=executor 或 coordinator`);
   }
   if (!isPlainObject(rawWake)) {
     throw configError(`${where} 必须是对象`);
@@ -206,8 +206,8 @@ function validateCodexQueueWake(rawWake, role, where) {
 
 function validateCommandArgvWake(rawWake, role, where) {
   const kind = 'command-argv';
-  if (role !== 'executor') {
-    throw configError(`${where}：${kind} 仅允许 role=executor`);
+  if (role !== 'executor' && role !== 'coordinator') {
+    throw configError(`${where}：${kind} 仅允许 role=executor 或 coordinator`);
   }
   if (!isPlainObject(rawWake)) {
     throw configError(`${where} 必须是对象`);

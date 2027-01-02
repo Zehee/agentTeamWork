@@ -18,6 +18,7 @@ import {
   taskSchedulingSummary, writeAcknowledgement,
 } from '../lib/mailbox-snapshot.mjs';
 import * as wakeW from '../lib/wake.mjs';
+import * as wakeDrvWk80 from '../lib/wake-drivers.mjs';
 import * as cfgW from '../lib/teamwork-config.mjs';
 import * as snapW from '../lib/mailbox-snapshot.mjs';
 import * as watchW from '../mailbox-watch.mjs';
@@ -3068,9 +3069,19 @@ test('wake 配置：抛错矩阵（键/角色/kind/threadId 全仓重复/binaryP
       agents: [{ id: 'boss', role: 'coordinator' }, { id: 'sub', role: 'subagent', wake }],
     }, /subagent 禁止声明 wake/);
   }
-  wkwExpectConfigError({
+  const coordQueueOk = cfgW.validateTeamworkConfig({
     agents: [{ id: 'boss', role: 'coordinator', wake: { kind: 'codex-queue', threadId: wkwThreadV7 } }],
-  }, /codex-queue 仅允许 role=executor/);
+  });
+  assert.equal(coordQueueOk.agents[0].wake.kind, 'codex-queue');
+  assert.equal(coordQueueOk.agents[0].wake.threadId, wkwThreadV7);
+  let queueRoleErr = null;
+  try {
+    wakeDrvWk80.getWakeDriverForKind('codex-queue').validateConfig(
+      { kind: 'codex-queue', threadId: wkwThreadV7 }, 'subagent', 'agents[1].wake',
+    );
+  } catch (error) { queueRoleErr = error; }
+  assert.ok(queueRoleErr, '驱动直调 subagent 应拒绝');
+  assert.match(queueRoleErr.message, /仅允许 role=executor 或 coordinator/);
 
   wkwExpectConfigError(wkwExecCfg({ kind: 'codex-queue' }), /threadId/);
   wkwExpectConfigError(wkwExecCfg({ kind: 'codex-queue', threadId: 'not-a-uuid' }), /threadId/);
@@ -3211,8 +3222,8 @@ test('resolveWakeKind / resolveWaitExpected：task 与 report 口径、subagent 
       { id: 'sub', role: 'subagent', wake: { kind: 'manual-pending' } },
     ],
   };
-  assert.equal(cfgW.resolveWakeKind(rawCfg, 'report', 'boss'), 'session-wait');
-  assert.equal(cfgW.resolveWaitExpected(rawCfg, 'report', 'boss'), true);
+  assert.equal(cfgW.resolveWakeKind(rawCfg, 'report', 'boss'), 'codex-queue');
+  assert.equal(cfgW.resolveWaitExpected(rawCfg, 'report', 'boss'), false);
   assert.equal(cfgW.resolveWakeKind(rawCfg, 'task', 'sub'), 'session-wait');
   assert.equal(cfgW.resolveWaitExpected(rawCfg, 'task', 'sub'), true);
   assert.equal(cfgW.resolveWakeKind(rawCfg, 'report', 'sub'), 'session-wait');
@@ -8368,15 +8379,23 @@ test('v0.7.1 3 command-argv 配置正反矩阵：角色/threadId/binaryPath/argv
   const bin = w71wAbsPath('/opt/tools/my tool/run.exe');
   const base = { kind: 'command-argv', threadId: 'MySession_A', binaryPath: bin, argvTemplate: ['deliver', '{threadId}', '{message}'] };
 
-  // role 非 executor
-  w71wExpectConfigError({
+  // role：coordinator 合法（保留 threadId 大小写）；驱动直调 subagent 拒绝（新文案）
+  const coordCfg = cfgW.validateTeamworkConfig({
     agents: [{ id: 'boss', role: 'coordinator', wake: { ...base } }],
-  }, /command-argv 仅允许 role=executor/);
+  });
+  assert.equal(coordCfg.agents[0].wake.kind, 'command-argv');
+  assert.equal(coordCfg.agents[0].wake.threadId, 'MySession_A');
   let roleErr = null;
   try {
     w71wSingleExecutorCfg(base);
   } catch (error) { roleErr = error; }
   assert.equal(roleErr, null);
+  let cmdSubagentErr = null;
+  try {
+    wakeDrvWk80.getWakeDriverForKind('command-argv').validateConfig({ ...base }, 'subagent', 'agents[1].wake');
+  } catch (error) { cmdSubagentErr = error; }
+  assert.ok(cmdSubagentErr, '驱动直调 subagent 应拒绝');
+  assert.match(cmdSubagentErr.message, /仅允许 role=executor 或 coordinator/);
 
   // threadId：保留大小写 + 边界 1/128 合法，129/前导 -/分隔符/空白/换行拒绝
   const one = w71wSingleExecutorCfg({ ...base, threadId: 'A' });
@@ -9415,7 +9434,7 @@ test('v0.7.1 13 doctor：command-argv JSON 只增两键、WATCH_UNEXPECTED_WAIT 
   const docCompact = w71wRunCli(w71wDoctorScript, ['--dir', root, '--compact'], { cwd: root, env: iso.env, timeout: 90_000 });
   assert.ok(docDefault.stdout.length > 0, docDefault.stderr);
   assert.equal(docDefault.stdout, docCompact.stdout, 'doctor 默认文本与 --compact 逐字节一致');
-  assert.ok(docDefault.stdout.includes('agentTeamWork doctor v0.7.1（只读体检）'));
+  assert.ok(docDefault.stdout.includes('agentTeamWork doctor v0.8.0（只读体检）'));
 
   // 严格只读快照（默认文本运行前后）：文件树/内容/mtime、.git/index、未建 stateDir/wake、fake binary 未执行
   assert.deepEqual(w71wTreeSnapshot(root), snapBefore, 'doctor 运行前后文件树（路径/内容/mtime）完全不变');
@@ -9445,7 +9464,7 @@ test('v0.7.1 13 doctor：command-argv JSON 只增两键、WATCH_UNEXPECTED_WAIT 
   assert.equal(docJson.status, report.summary.exitCode, 'doctor 退出码与 summary.exitCode 一致');
   assert.equal(report.summary.ok, docJson.status === 0);
   assert.equal(report.readOnly, true);
-  assert.equal(report.version, '0.7.1');
+  assert.equal(report.version, '0.8.0');
 
   const expectedWakeKeys = [
     'binaryReady', 'binaryResolved', 'kind', 'lastWakeAt', 'lastWakeRc', 'lastWakeStatus',
@@ -9544,7 +9563,7 @@ test('v0.7.1 13 doctor：command-argv JSON 只增两键、WATCH_UNEXPECTED_WAIT 
   const installedDoc = runInstallDoctor();
   assert.equal(installedDoc.runtimeFiles.ok, true, JSON.stringify(installedDoc.runtimeFiles));
   assert.equal(installedDoc.runtimeFiles.mode, 'installed');
-  assert.equal(installedDoc.runtimeFiles.version, '0.7.1');
+  assert.equal(installedDoc.runtimeFiles.version, '0.8.0');
   assert.equal(installedDoc.runtimeFiles.versionStatus, 'ok');
   assert.deepEqual(installedDoc.runtimeFiles.missing, []);
   assert.deepEqual(installedDoc.runtimeFiles.legacyResidue, []);
@@ -9572,7 +9591,7 @@ test('v0.7.1 13 doctor：command-argv JSON 只增两键、WATCH_UNEXPECTED_WAIT 
   assert.equal(fs.existsSync(installedDrivers), true, '升级 init 后缺失的新文件恢复');
   const upgradedDoc = runInstallDoctor();
   assert.equal(upgradedDoc.runtimeFiles.ok, true);
-  assert.equal(upgradedDoc.runtimeFiles.version, '0.7.1');
+  assert.equal(upgradedDoc.runtimeFiles.version, '0.8.0');
   assert.equal(upgradedDoc.runtimeFiles.versionStatus, 'ok');
   assert.equal(upgradedDoc.runtimeFiles.missing.length, 0);
   assert.deepEqual(upgradedDoc.runtimeFiles.legacyResidue, []);
@@ -11009,4 +11028,1029 @@ test('v0.7.1 23 并发 bind-wake 防丢更新：两子进程改不同 executor �
   assert.equal(fs.existsSync(path.join(wakeW.wakeDirFor(stateDir), 'config-bind.lock')), false, 'config-bind.lock 已释放');
   assert.equal(fs.existsSync(wakeW.wakePushLockPathFor(stateDir, 'task', 'a-one')), false, 'a-one push.lock 已释放');
   assert.equal(fs.existsSync(wakeW.wakePushLockPathFor(stateDir, 'task', 'a-two')), false, 'a-two push.lock 已释放');
+});
+
+// ---------------------------------------------------------------------------
+// v0.8.0 watcher 层（report 主脑 push）测试夹具
+// ---------------------------------------------------------------------------
+const wk80ThreadCoord = '2b7e4c1a-9d3f-4a6b-8e2c-1f5a7b9c0d3e';
+const wk80ResumeWarning = (id = '09a2cb88-d06a-7960-8b8c-864dbeaf6afd') =>
+  `Warning: message was queued, but could not resume thread ${id}: start a local daemon or specify a server with --remote`;
+
+function wk80Fixture(t, options = {}) {
+  const {
+    wakeKind = 'codex-queue', wakeExtra = {}, wake = undefined,
+    extraAgents = [], registerThread = true, writeConfigFile = false,
+  } = options;
+  const root = wkwTemp(t, 'atw-wk80-');
+  const mailboxRoot = path.join(root, 'mailbox');
+  for (const kind of ['task', 'report']) fs.mkdirSync(path.join(mailboxRoot, kind, 'archive'), { recursive: true });
+  const watchStateDir = path.join(root, 'state');
+  fs.mkdirSync(watchStateDir, { recursive: true });
+  const mainRoot = path.join(root, 'repo');
+  fs.mkdirSync(mainRoot, { recursive: true });
+  const workRoot = path.join(root, 'work');
+  fs.mkdirSync(workRoot, { recursive: true });
+  const codexHome = path.join(root, 'codex-home');
+  fs.mkdirSync(codexHome, { recursive: true });
+  const fakeBinary = w71wFakeBinary(path.join(root, 'bin'), 'wk80-tool');
+  const coordWake = wake !== undefined
+    ? wake
+    : wakeKind === 'codex-queue'
+      ? { kind: 'codex-queue', threadId: wk80ThreadCoord, ...wakeExtra }
+      : wakeKind === 'command-argv'
+        ? {
+          kind: 'command-argv', threadId: 'MySession_A', binaryPath: fakeBinary,
+          argvTemplate: ['deliver', '{threadId}', '{message}'], ...wakeExtra,
+        }
+        : wakeKind === null
+          ? null
+          : { kind: wakeKind, ...wakeExtra };
+  if (coordWake?.kind === 'codex-queue' && registerThread) {
+    fs.writeFileSync(
+      path.join(codexHome, 'session_index.jsonl'),
+      `${JSON.stringify({ id: coordWake.threadId })}\n`,
+      'utf8',
+    );
+  }
+  const rawConfig = {
+    agents: [
+      { id: 'boss', role: 'coordinator', ...(coordWake ? { wake: coordWake } : {}) },
+      { id: 'neko', role: 'executor' },
+      ...extraAgents,
+    ],
+  };
+  const config = cfgW.validateTeamworkConfig(rawConfig);
+  const configPath = path.join(mainRoot, 'teamwork.config.json');
+  if (writeConfigFile) wkwWriteJson(configPath, rawConfig);
+  const env = {
+    CODEX_HOME: codexHome,
+    PATH: '',
+    ProgramFiles: path.join(root, 'pf-empty'),
+    LOCALAPPDATA: '',
+  };
+  const statePath = path.join(watchStateDir, 'report-boss.json');
+  const stopFilePath = path.join(watchStateDir, 'report-boss.stop');
+  const scanReport = (overrides = {}) => watchW.scanMailboxOnce({
+    mode: 'report', agent: 'boss', mailboxRoot, stateDir: watchStateDir, config, ...overrides,
+  });
+  const hookOptions = (overrides = {}) => ({
+    config,
+    agent: 'boss',
+    mode: 'report',
+    mainRoot,
+    workRoot,
+    watchStateDir,
+    stopFilePath,
+    stateFilePath: statePath,
+    watchScriptAbsPosix: wakeW.toPosixPath(wkwWatchScript),
+    env,
+    homeDir: root,
+    platform: process.platform,
+    arch: process.arch,
+    runner: async () => ({ rc: 0, timedOut: false, durationMs: 2 }),
+    ...(coordWake?.threadId ? { threadId: coordWake.threadId } : {}),
+    binaryPath: coordWake?.binaryPath ?? fakeBinary,
+    ...overrides,
+  });
+  const writeReport = (name, content = '# report\n') => {
+    const file = path.join(mailboxRoot, 'report', name);
+    fs.writeFileSync(file, content, 'utf8');
+    return file;
+  };
+  const archiveReport = (name) => {
+    const from = path.join(mailboxRoot, 'report', name);
+    const to = path.join(mailboxRoot, 'report', 'archive', name);
+    fs.renameSync(from, to);
+    return to;
+  };
+  const workerConfirm = async (delivery, confirmOptions = {}) => {
+    const mode = confirmOptions.mode ?? 'report';
+    const agent = confirmOptions.agent ?? 'boss';
+    const kind = cfgW.resolveWakeKind(config, mode, agent);
+    const pushMode = cfgW.WAKE_KIND_META[kind]?.category === 'push';
+    const noWorkFreeAck = pushMode && mode === 'report' && wakeW.isReportNonActionableDelivery(delivery.event);
+    await delivery.confirm({ requireAck: !noWorkFreeAck });
+    return { kind, pushMode, noWorkFreeAck };
+  };
+  return {
+    root, mailboxRoot, watchStateDir, mainRoot, workRoot, codexHome, fakeBinary, env,
+    config, configPath, coordWake, statePath, stopFilePath, scanReport, hookOptions,
+    writeReport, archiveReport, workerConfirm,
+  };
+}
+
+function wk80ReadOutbox(statePath, notificationId) {
+  const dir = path.join(path.dirname(statePath), `${path.basename(statePath, '.json')}.notifications`);
+  const names = fs.readdirSync(dir).filter((name) => name.endsWith('.json'));
+  const match = names.find((name) => name.includes(notificationId));
+  assert.ok(match, `outbox 应保留通知 ${notificationId}`);
+  return JSON.parse(fs.readFileSync(path.join(dir, match), 'utf8'));
+}
+
+function wk80MakeRunner(calls, resultFactory = () => ({ rc: 0, timedOut: false, durationMs: 2 })) {
+  return async (binary, argv, options) => {
+    calls.push({ binary, argv, options });
+    return resultFactory(binary, argv, options);
+  };
+}
+
+test('v0.8.0 W1 config 与 resolveWakeKind report push 矩阵：双驱动合法、跨域判重与 subagent 新文案', () => {
+  const fakeBin = w71wAbsPath('/opt/tools/wk80-run.exe');
+  const queueCfg = cfgW.validateTeamworkConfig({
+    agents: [
+      { id: 'boss', role: 'coordinator', wake: { kind: 'codex-queue', threadId: wk80ThreadCoord.toUpperCase() } },
+    ],
+  });
+  assert.deepEqual(queueCfg.agents[0].wake, {
+    kind: 'codex-queue', threadId: wk80ThreadCoord, timeoutMs: 15000, minIntervalMs: 10000,
+  });
+  assert.deepEqual(Object.keys(queueCfg.agents[0].wake), ['kind', 'threadId', 'timeoutMs', 'minIntervalMs']);
+  assert.equal(cfgW.resolveWakeKind(queueCfg, 'report', 'boss'), 'codex-queue');
+  assert.equal(cfgW.resolveWaitExpected(queueCfg, 'report', 'boss'), false);
+  assert.equal(cfgW.resolveWakeKind(queueCfg, 'task', 'boss'), 'session-wait', 'task 模式仍仅 executor 可 push');
+  assert.equal(cfgW.resolveWaitExpected(queueCfg, 'task', 'boss'), true);
+
+  const cmdCfg = cfgW.validateTeamworkConfig({
+    agents: [
+      {
+        id: 'boss',
+        role: 'coordinator',
+        wake: {
+          kind: 'command-argv', threadId: 'MySession_A', binaryPath: fakeBin,
+          argvTemplate: ['deliver', '{threadId}', '{message}'], extraArgs: ['--flag'],
+        },
+      },
+    ],
+  });
+  assert.deepEqual(cmdCfg.agents[0].wake, {
+    kind: 'command-argv', threadId: 'MySession_A', binaryPath: fakeBin,
+    argvTemplate: ['deliver', '{threadId}', '{message}'], extraArgs: ['--flag'],
+    timeoutMs: 15000, minIntervalMs: 10000,
+  });
+  assert.equal(cfgW.resolveWakeKind(cmdCfg, 'report', 'boss'), 'command-argv');
+  assert.equal(cfgW.resolveWaitExpected(cmdCfg, 'report', 'boss'), false);
+  assert.equal(cfgW.resolveWakeKind(cmdCfg, 'report', 'neko'), 'session-wait');
+  assert.equal(cfgW.resolveWaitExpected(cmdCfg, 'report', 'neko'), true);
+
+  const undeclared = cfgW.validateTeamworkConfig({ agents: [{ id: 'boss', role: 'coordinator' }] });
+  assert.equal(cfgW.resolveWakeKind(undeclared, 'report', 'boss'), 'session-wait');
+  assert.equal(cfgW.resolveWaitExpected(undeclared, 'report', 'boss'), true);
+  const sessionWait = cfgW.validateTeamworkConfig({
+    agents: [{ id: 'boss', role: 'coordinator', wake: { kind: 'session-wait' } }],
+  });
+  assert.equal(cfgW.resolveWakeKind(sessionWait, 'report', 'boss'), 'session-wait');
+  assert.equal(cfgW.resolveWaitExpected(sessionWait, 'report', 'boss'), true);
+  const manual = cfgW.validateTeamworkConfig({
+    agents: [{ id: 'boss', role: 'coordinator', wake: { kind: 'manual-pending' } }],
+  });
+  assert.equal(cfgW.resolveWakeKind(manual, 'report', 'boss'), 'manual-pending');
+  assert.equal(cfgW.resolveWaitExpected(manual, 'report', 'boss'), false);
+
+  for (const wake of [
+    { kind: 'codex-queue', threadId: wk80ThreadCoord },
+    { kind: 'command-argv', threadId: 'MySession_A', binaryPath: fakeBin, argvTemplate: ['deliver', '{threadId}', '{message}'] },
+  ]) {
+    w71wExpectConfigError({
+      agents: [{ id: 'boss', role: 'coordinator' }, { id: 'sub', role: 'subagent', wake }],
+    }, /subagent 禁止声明 wake/);
+    const driver = wakeDrvWk80.getWakeDriverForKind(wake.kind);
+    for (const role of ['executor', 'coordinator']) {
+      assert.doesNotThrow(() => driver.validateConfig(wake, role, 'agents[1].wake'));
+    }
+    let err = null;
+    try {
+      driver.validateConfig(wake, 'subagent', 'agents[1].wake');
+    } catch (error) { err = error; }
+    assert.ok(err, '驱动直调 subagent 应拒绝');
+    assert.equal(err.code, 'TEAMWORK_CONFIG_INVALID');
+    assert.match(err.message, /仅允许 role=executor 或 coordinator/);
+  }
+
+  const crossQueue = w71wExpectConfigError({
+    agents: [
+      { id: 'boss', role: 'coordinator', wake: { kind: 'codex-queue', threadId: wk80ThreadCoord } },
+      { id: 'neko', role: 'executor', wake: { kind: 'codex-queue', threadId: wk80ThreadCoord.toUpperCase() } },
+    ],
+  }, /全仓重复/);
+  assert.ok(crossQueue.message.includes(wk80ThreadCoord));
+  w71wExpectConfigError({
+    agents: [
+      {
+        id: 'boss', role: 'coordinator',
+        wake: { kind: 'command-argv', threadId: 'MySession_A', binaryPath: fakeBin, argvTemplate: ['deliver', '{threadId}', '{message}'] },
+      },
+      {
+        id: 'neko', role: 'executor',
+        wake: { kind: 'command-argv', threadId: 'MySession_A', binaryPath: fakeBin, argvTemplate: ['deliver', '{threadId}', '{message}'] },
+      },
+    ],
+  }, /端点绑定重复/);
+  assert.doesNotThrow(() => cfgW.validateTeamworkConfig({
+    agents: [
+      {
+        id: 'boss', role: 'coordinator',
+        wake: { kind: 'command-argv', threadId: 'MySession_A', binaryPath: fakeBin, argvTemplate: ['deliver', '{threadId}', '{message}'] },
+      },
+      {
+        id: 'neko', role: 'executor',
+        wake: {
+          kind: 'command-argv', threadId: 'MySession_A', binaryPath: w71wAbsPath('/opt/tools/wk80-other.exe'),
+          argvTemplate: ['deliver', '{threadId}', '{message}'],
+        },
+      },
+    ],
+  }));
+});
+
+test('v0.8.0 W2 decideReportAutoWake / isReportActionableEvent / isReportNonActionableDelivery 纯函数矩阵', () => {
+  const workActions = ['new_report', 'report_appended', 'report_reopened', 'report_updated', 'report_rework'];
+  for (const action of [...workActions, 'cancel_requested']) {
+    assert.equal(wakeW.isReportActionableEvent({ action }), true, action);
+    assert.equal(wakeW.isReportActionableEvent({ action, abnormal: false }), true, action);
+  }
+  for (const action of ['report_archived', 'mailbox_problems_resolved', 'notice_added', 'new_task', 'task_archived']) {
+    assert.equal(wakeW.isReportActionableEvent({ action }), false, action);
+  }
+  for (const action of ['report_vanished', 'version_regressed', 'mailbox_problem', 'same_version_file_changed']) {
+    assert.equal(wakeW.isReportActionableEvent({ action, abnormal: true }), true, action);
+    assert.equal(wakeW.isReportActionableEvent({ action }), false, `${action} 非 abnormal 不触发`);
+  }
+  assert.equal(wakeW.isReportActionableEvent(null), false);
+  assert.equal(wakeW.isReportActionableEvent(undefined), false);
+  assert.equal(wakeW.isReportActionableEvent({}), false);
+
+  for (const action of ['report_archived', 'mailbox_problems_resolved']) {
+    assert.equal(wakeW.isReportNonActionableDelivery({
+      isRetry: false, previousPending: null, freshEvents: [{ action }],
+    }), true, action);
+  }
+  for (const action of [...workActions, 'cancel_requested']) {
+    assert.equal(wakeW.isReportNonActionableDelivery({
+      isRetry: false, previousPending: null, freshEvents: [{ action }],
+    }), false, action);
+  }
+  const nonActionable = {
+    isRetry: false,
+    previousPending: null,
+    freshEvents: [{ action: 'report_archived' }, { action: 'mailbox_problems_resolved' }],
+  };
+  assert.equal(wakeW.isReportNonActionableDelivery(nonActionable), true);
+  assert.equal(wakeW.isReportNonActionableDelivery({ ...nonActionable, previousPending: wkwNf('00') }), false, 'previousPending 非空时 false');
+  assert.equal(wakeW.isReportNonActionableDelivery({ ...nonActionable, isRetry: true }), false, 'isRetry 时 false');
+  assert.equal(wakeW.isReportNonActionableDelivery({
+    ...nonActionable, freshEvents: [{ action: 'report_archived' }, { action: 'new_report' }],
+  }), false);
+  assert.equal(wakeW.isReportNonActionableDelivery({
+    ...nonActionable, freshEvents: [{ action: 'report_vanished', abnormal: true }],
+  }), false);
+  assert.equal(wakeW.isReportNonActionableDelivery({ ...nonActionable, freshEvents: [] }), false);
+  assert.equal(wakeW.isReportNonActionableDelivery({ isRetry: false, previousPending: null }), false);
+  assert.equal(wakeW.isReportNonActionableDelivery(null), false);
+  assert.equal(wakeW.isReportNonActionableDelivery(undefined), false);
+
+  const archived = { action: 'report_archived', chain: 'alpha', name: 'report-alpha-neko@boss.md' };
+  const newReport = { action: 'new_report', chain: 'alpha', name: 'report-alpha-neko@boss.md' };
+  const appended = { action: 'report_appended', chain: 'beta', name: 'report-beta-neko@boss.md' };
+  const pushShape = { decision: 'push', reason: 'report_work', targetFiles: [], nextSuppressionEntries: [] };
+  const skipShape = { decision: 'skip', reason: 'report_no_actionable_event', targetFiles: [], nextSuppressionEntries: [] };
+
+  assert.deepEqual(wakeW.decideReportAutoWake({
+    event: { events: [newReport], freshEvents: [newReport], previousPending: null, isRetry: false }, previousHasRecord: true,
+  }), pushShape);
+  assert.deepEqual(wakeW.decideReportAutoWake({
+    event: { events: [archived], freshEvents: [archived], previousPending: null, isRetry: false }, previousHasRecord: true,
+  }), skipShape);
+  assert.deepEqual(wakeW.decideReportAutoWake({
+    event: { events: [{ action: 'mailbox_problems_resolved' }], freshEvents: [{ action: 'mailbox_problems_resolved' }], previousPending: null },
+    previousHasRecord: true,
+  }), skipShape);
+  assert.deepEqual(wakeW.decideReportAutoWake({
+    event: { events: [{ action: 'mailbox_problem', abnormal: true }], freshEvents: [{ action: 'mailbox_problem', abnormal: true }] },
+  }), pushShape);
+  assert.deepEqual(wakeW.decideReportAutoWake({
+    event: { events: [{ action: 'report_vanished', abnormal: true }], freshEvents: [{ action: 'report_vanished', abnormal: true }] },
+  }), pushShape);
+  assert.deepEqual(wakeW.decideReportAutoWake({
+    event: { events: [{ action: 'report_reopened' }], freshEvents: [{ action: 'report_reopened' }] },
+  }), pushShape);
+  for (const action of workActions) {
+    assert.deepEqual(wakeW.decideReportAutoWake({
+      event: { events: [{ action }], freshEvents: [{ action }], previousPending: null },
+    }), pushShape, action);
+  }
+  assert.deepEqual(wakeW.decideReportAutoWake({ event: { events: [], freshEvents: [] } }), skipShape);
+  assert.deepEqual(wakeW.decideReportAutoWake({}), skipShape);
+  assert.deepEqual(wakeW.decideReportAutoWake(), skipShape);
+
+  const mixedEvent = {
+    previousPending: wkwNf('77'),
+    isRetry: false,
+    events: [archived, appended],
+    freshEvents: [archived],
+  };
+  assert.deepEqual(wakeW.decideReportAutoWake({ event: mixedEvent, previousHasRecord: true }), skipShape, 'previousHasRecord:true 只读 freshEvents');
+  assert.deepEqual(wakeW.decideReportAutoWake({ event: mixedEvent }), skipShape, 'previousHasRecord 默认 true');
+  assert.deepEqual(wakeW.decideReportAutoWake({ event: mixedEvent, previousHasRecord: false }), pushShape, 'previousHasRecord:false 看全量合并事件');
+  assert.deepEqual(wakeW.decideReportAutoWake({
+    event: { previousPending: wkwNf('77'), events: [archived, appended], freshEvents: [appended] },
+    previousHasRecord: true,
+  }), pushShape, 'freshEvents 含动作事件即 push');
+
+  const retryEvent = {
+    notificationId: wkwNf('78'),
+    previousPending: wkwNf('78'),
+    isRetry: true,
+    events: [newReport, appended],
+    freshEvents: [],
+  };
+  assert.deepEqual(wakeW.decideReportAutoWake({ event: retryEvent, previousHasRecord: false }), pushShape);
+  assert.deepEqual(wakeW.decideReportAutoWake({ event: { ...retryEvent, events: [archived] }, previousHasRecord: false }), skipShape);
+  assert.deepEqual(retryEvent.events, [newReport, appended], '纯函数不得修改输入');
+});
+
+test('v0.8.0 W3 report 非动作免 ack 与后续同链报告不漏不重、混批不免 ack', async (t) => {
+  const fx = wk80Fixture(t);
+  const nameA = 'report-alpha-neko@boss.md';
+  fx.writeReport(nameA, '# alpha v0\n');
+  const t0 = 100_000;
+  const d1 = await fx.scanReport({ now: t0 });
+  assert.ok(d1);
+  assert.equal(d1.event.freshEvents.some((item) => item.action === 'new_report' && item.chain === 'alpha'), true);
+  const c1 = await fx.workerConfirm(d1);
+  assert.equal(c1.pushMode, true);
+  assert.equal(c1.noWorkFreeAck, false);
+  await writeAcknowledgement(fx.statePath, d1.event.notificationId, d1.event.sequence);
+  const consumed = await fx.scanReport({ now: t0 + 10 });
+  assert.equal(consumed, null, 'ack 消费后无新事件');
+  assert.equal(snapW.readPendingStateSync(fx.statePath).pendingNotification, null);
+
+  fx.archiveReport(nameA);
+  const d2 = await fx.scanReport({ now: t0 + 100 });
+  assert.ok(d2);
+  assert.deepEqual(d2.event.freshEvents.map((item) => item.action), ['report_archived']);
+  assert.equal(d2.event.previousPending, null, '纯归档批无旧 pending');
+  assert.equal(d2.event.isRetry, false);
+  assert.equal(wakeW.isReportNonActionableDelivery(d2.event), true);
+  const c2 = await fx.workerConfirm(d2);
+  assert.equal(c2.noWorkFreeAck, true);
+  const state2 = await snapW.readDeliveryState(fx.statePath);
+  assert.equal(state2.pendingNotification, null, '免 ack 后 pending 为空');
+  assert.equal(state2.sequence, d2.event.sequence, 'sequence 推进到归档批');
+  assert.deepEqual(state2.notifiedSnapshot.chains, {}, 'notifiedSnapshot 推进到无活跃链');
+  const outbox2 = wk80ReadOutbox(fx.statePath, d2.event.notificationId);
+  assert.equal(outbox2.ackRequired, false, 'outbox 落 ackRequired:false');
+  assert.equal(outbox2.notificationId, d2.event.notificationId);
+  assert.equal(await wkwAsyncPending(fx.statePath), null, 'pending 读出为空');
+
+  fx.writeReport(nameA, '# alpha v1\n');
+  const d3 = await fx.scanReport({ now: t0 + 200 });
+  assert.ok(d3);
+  assert.equal(d3.event.previousPending, null);
+  assert.equal(d3.event.isRetry, false);
+  assert.equal(d3.event.freshEvents.some((item) => item.action === 'report_reopened' && item.chain === 'alpha'), true);
+  assert.equal(d3.event.events.some((item) => item.action === 'report_archived'), false, '不重播已归档旧事件');
+  assert.equal(wakeW.isReportNonActionableDelivery(d3.event), false);
+  const c3 = await fx.workerConfirm(d3);
+  assert.equal(c3.noWorkFreeAck, false);
+  assert.equal(snapW.readPendingStateSync(fx.statePath).pendingNotification.id, d3.event.notificationId);
+
+  const fxApp = wk80Fixture(t);
+  fxApp.writeReport('report-alpha-neko@boss.md', '# alpha\n');
+  const dA1 = await fxApp.scanReport({ now: 200_000 });
+  await fxApp.workerConfirm(dA1);
+  await writeAcknowledgement(fxApp.statePath, dA1.event.notificationId, dA1.event.sequence);
+  assert.equal(await fxApp.scanReport({ now: 200_010 }), null);
+  fxApp.writeReport('report-beta-neko@boss.md', '# beta\n');
+  const dA2 = await fxApp.scanReport({ now: 200_100 });
+  assert.ok(dA2);
+  assert.deepEqual(dA2.event.freshEvents.map((item) => item.action), ['report_appended']);
+  assert.equal(dA2.event.events.some((item) => item.action === 'new_report' && item.chain === 'alpha'), false, '已 ack 旧事件不重播');
+  const cA2 = await fxApp.workerConfirm(dA2);
+  assert.equal(cA2.noWorkFreeAck, false);
+  assert.equal(snapW.readPendingStateSync(fxApp.statePath).pendingNotification.id, dA2.event.notificationId);
+
+  const fxProb = wk80Fixture(t);
+  fxProb.writeReport('report-bad-Bad Name@boss.md', '# malformed\n');
+  const dP1 = await fxProb.scanReport({ now: 300_000 });
+  assert.ok(dP1);
+  assert.equal(dP1.event.freshEvents.some((item) => item.action === 'mailbox_problem' && item.abnormal === true), true);
+  await fxProb.workerConfirm(dP1);
+  await writeAcknowledgement(fxProb.statePath, dP1.event.notificationId, dP1.event.sequence);
+  assert.equal(await fxProb.scanReport({ now: 300_010 }), null);
+  fs.rmSync(path.join(fxProb.mailboxRoot, 'report', 'report-bad-Bad Name@boss.md'));
+  const dP2 = await fxProb.scanReport({ now: 300_100 });
+  assert.ok(dP2);
+  assert.deepEqual(dP2.event.freshEvents.map((item) => item.action), ['mailbox_problems_resolved']);
+  assert.equal(dP2.event.previousPending, null);
+  assert.equal(wakeW.isReportNonActionableDelivery(dP2.event), true);
+  const cProb = await fxProb.workerConfirm(dP2);
+  assert.equal(cProb.noWorkFreeAck, true);
+  const stateProb = await snapW.readDeliveryState(fxProb.statePath);
+  assert.equal(stateProb.pendingNotification, null);
+  assert.equal(stateProb.sequence, dP2.event.sequence);
+  assert.equal(wk80ReadOutbox(fxProb.statePath, dP2.event.notificationId).ackRequired, false);
+
+  const fxMix = wk80Fixture(t);
+  fxMix.writeReport('report-bad-Bad Name@boss.md', '# malformed\n');
+  const dM1 = await fxMix.scanReport({ now: 400_000 });
+  await fxMix.workerConfirm(dM1);
+  await writeAcknowledgement(fxMix.statePath, dM1.event.notificationId, dM1.event.sequence);
+  assert.equal(await fxMix.scanReport({ now: 400_010 }), null);
+  fs.rmSync(path.join(fxMix.mailboxRoot, 'report', 'report-bad-Bad Name@boss.md'));
+  fxMix.writeReport('report-alpha-neko@boss.md', '# alpha\n');
+  const dM2 = await fxMix.scanReport({ now: 400_100 });
+  assert.ok(dM2);
+  assert.equal(dM2.event.freshEvents.some((item) => item.action === 'new_report'), true);
+  assert.equal(dM2.event.freshEvents.some((item) => item.action === 'mailbox_problems_resolved'), true);
+  assert.equal(wakeW.isReportNonActionableDelivery(dM2.event), false, '混批含 new_report 不免 ack');
+  const cMix = await fxMix.workerConfirm(dM2);
+  assert.equal(cMix.noWorkFreeAck, false);
+  assert.equal(snapW.readPendingStateSync(fxMix.statePath).pendingNotification.id, dM2.event.notificationId);
+});
+
+test('v0.8.0 W4 runWakeHook report push：指针 3 行/主仓 work-root/无 suppression/agent 无 wake 兜底与 isRetry 短路', async (t) => {
+  const fx = wk80Fixture(t);
+  const statePath = fx.statePath;
+  fx.writeReport('report-alpha-neko@boss.md', '# alpha\n');
+  const t0 = 500_000;
+  const d1 = await fx.scanReport({ now: t0 });
+  assert.ok(d1);
+  await fx.workerConfirm(d1);
+  const calls = [];
+  const runner = wk80MakeRunner(calls, () => ({ rc: 0, timedOut: false, durationMs: 6 }));
+  const configAbs = wakeW.toPosixPath(path.join(fx.mainRoot, 'teamwork.config.json'));
+  const mailboxAbs = wakeW.toPosixPath(fx.mailboxRoot);
+  const result = await wakeW.runWakeHook(fx.hookOptions({
+    event: d1.event,
+    now: t0,
+    runner,
+    passthrough: { configAbs, mailboxRootOverrideAbs: mailboxAbs },
+  }));
+  assert.deepEqual(result, { action: 'spawn', result: 'pushed', reason: 'report_work', targetFiles: [] });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].binary, fx.fakeBinary);
+  assert.deepEqual(calls[0].argv.slice(0, 4), ['queue', '--thread', wk80ThreadCoord, '--message']);
+  assert.equal(calls[0].argv.length, 5);
+  assert.equal(calls[0].options.timeoutMs, 15000);
+  const pointer = calls[0].argv[4];
+  const pointerLines = pointer.split('\n');
+  assert.equal(pointerLines.length, 3, 'report 指针固定 3 行');
+  assert.equal(pointerLines[0], `[agentTeamWork 新报告推送] id=${d1.event.notificationId} seq=${d1.event.sequence}`);
+  assert.equal(
+    pointerLines[1],
+    `node "${wakeW.toPosixPath(wkwWatchScript)}" pending --mode report --state-dir "${wakeW.toPosixPath(fx.watchStateDir)}" --work-root "${wakeW.toPosixPath(fx.mainRoot)}" --config "${configAbs}" --mailbox-root "${mailboxAbs}"`,
+  );
+  assert.equal(pointerLines[2], '以 pending 输出为准，按 AGENTS 流程 ack 后复审合入。');
+  assert.equal(pointer.includes(' --agent '), false, 'report 指针不含 --agent');
+  assert.equal(pointer.includes(wakeW.toPosixPath(fx.workRoot)), false, 'report 指针 work-root 用主仓根而非 workRoot');
+
+  const record = wkwReadJson(wakeW.wakeRecordPathFor(fx.watchStateDir, d1.event.notificationId));
+  assert.equal(record.status, 'ok');
+  assert.equal(record.mode, 'report');
+  assert.equal(record.agent, 'boss');
+  assert.equal(record.rc, 0);
+  assert.equal(record.decisionReason, 'report_work');
+  assert.equal(fs.existsSync(wakeW.wakeSuppressionPathFor(fx.watchStateDir, 'report', 'boss')), false, 'report 不写 suppression');
+  const audit = wkwAuditEntries(fx.watchStateDir);
+  assert.equal(audit.at(-1).result, 'pushed');
+  assert.equal(audit.at(-1).mode, 'report');
+  assert.equal(audit.at(-1).trigger, 'auto');
+  assert.equal(audit.at(-1).triggerReason, 'report_work');
+
+  await writeAcknowledgement(statePath, d1.event.notificationId, d1.event.sequence);
+  assert.equal(await fx.scanReport({ now: t0 + 100 }), null);
+  fx.writeReport('report-beta-neko@boss.md', '# beta\n');
+  const t1 = t0 + 20_000;
+  const d2 = await fx.scanReport({ now: t1 });
+  assert.ok(d2);
+  await fx.workerConfirm(d2);
+  const noWakeResult = await wakeW.runWakeHook(fx.hookOptions({
+    event: d2.event,
+    now: t1,
+    agent: { id: 'boss', role: 'coordinator' },
+    runner,
+  }));
+  assert.equal(noWakeResult.result, 'pushed');
+  assert.equal(calls.length, 2);
+  const noConfigResult = await wakeW.runWakeHook({
+    ...fx.hookOptions({ event: d2.event, now: t1, runner }),
+    config: null,
+    agent: { id: 'boss', role: 'coordinator' },
+  });
+  assert.deepEqual(noConfigResult, { result: 'ignored', reason: 'not_push' });
+  assert.equal(calls.length, 2);
+
+  const retryAt = t1 + 61_000;
+  const retryDelivery = await fx.scanReport({ now: retryAt, ackRetryMs: 60_000 });
+  assert.ok(retryDelivery);
+  assert.equal(retryDelivery.event.isRetry, true);
+  assert.equal(retryDelivery.event.notificationId, d2.event.notificationId);
+  assert.equal(retryDelivery.event.previousPending, d2.event.notificationId);
+  const retryResult = await wakeW.runWakeHook(fx.hookOptions({
+    event: retryDelivery.event,
+    now: retryAt,
+    agent: { id: 'boss', role: 'coordinator' },
+    runner,
+  }));
+  assert.equal(retryResult.result, 'short_circuit');
+  assert.equal(retryResult.reason, 'retry_already_recorded');
+  assert.equal(calls.length, 2, 'isRetry 短路不新增 spawn');
+  assert.equal(fs.existsSync(wakeW.wakeSuppressionPathFor(fx.watchStateDir, 'report', 'boss')), false);
+
+  const pointerBase = {
+    agentId: 'neko',
+    watchScriptAbsPosix: '/repo/scripts/mailbox-watch.mjs',
+    watchStateDirPosix: '/repo/state',
+    workRootPosix: '/repo/work',
+    passthroughText: '--config "/repo/teamwork.config.json"',
+    targetFiles: ['/repo/agentTeamWork/task/task-a-boss@neko.md'],
+    directory: '/repo/agentTeamWork/task',
+    notificationId: 'nf-00000000000000000001',
+    totalTargetCount: 1,
+    sequence: 3,
+  };
+  const expectedTask = [
+    '[agentTeamWork 新任务推送] id=nf-00000000000000000001 seq=3',
+    'node "/repo/scripts/mailbox-watch.mjs" pending --mode task --agent neko --state-dir "/repo/state" --work-root "/repo/work" --config "/repo/teamwork.config.json"',
+    '以 pending 输出为准，按 AGENTS 流程 ack 后施工交报告。',
+  ].join('\n');
+  assert.equal(wakeW.buildPointerText(pointerBase), expectedTask);
+  assert.equal(wakeW.buildPointerText({ ...pointerBase, mode: 'task' }), expectedTask);
+  const expectedReport = [
+    '[agentTeamWork 新报告推送] id=nf-00000000000000000001 seq=3',
+    'node "/repo/scripts/mailbox-watch.mjs" pending --mode report --state-dir "/repo/state" --work-root "/repo/work" --config "/repo/teamwork.config.json"',
+    '以 pending 输出为准，按 AGENTS 流程 ack 后复审合入。',
+  ].join('\n');
+  assert.equal(wakeW.buildPointerText({ ...pointerBase, mode: 'report' }), expectedReport);
+  assert.equal(
+    wakeW.buildPointerText({ ...pointerBase, mode: 'report', passthroughText: '' }).split('\n')[1],
+    'node "/repo/scripts/mailbox-watch.mjs" pending --mode report --state-dir "/repo/state" --work-root "/repo/work"',
+  );
+});
+
+test('v0.8.0 W5 report minIntervalMs 节流不落盘、真实 scan 重投补推与锁忙无 suppression', async (t) => {
+  const fx = wk80Fixture(t, { wakeExtra: { minIntervalMs: 5000 } });
+  const t0 = 600_000;
+  fx.writeReport('report-alpha-neko@boss.md', '# alpha\n');
+  const d1 = await fx.scanReport({ now: t0 });
+  await fx.workerConfirm(d1);
+  const calls = [];
+  const runner = wk80MakeRunner(calls, () => ({ rc: 0, timedOut: false, durationMs: 3 }));
+  const p1 = await wakeW.runWakeHook(fx.hookOptions({ event: d1.event, now: t0, runner }));
+  assert.equal(p1.result, 'pushed');
+  assert.equal(calls.length, 1);
+  assert.equal(wkwReadJson(wakeW.wakeRecordPathFor(fx.watchStateDir, d1.event.notificationId)).status, 'ok');
+
+  fx.writeReport('report-beta-neko@boss.md', '# beta\n');
+  const t1 = t0 + 1000;
+  const d2 = await fx.scanReport({ now: t1 });
+  assert.ok(d2);
+  assert.equal(d2.event.notificationId === d1.event.notificationId, false, '新报告形成新 notificationId');
+  await fx.workerConfirm(d2);
+  const p2Throttled = await wakeW.runWakeHook(fx.hookOptions({ event: d2.event, now: t1, runner }));
+  assert.equal(p2Throttled.action, 'throttled');
+  assert.equal(p2Throttled.result, 'throttled');
+  assert.equal(p2Throttled.detail, 'min_interval');
+  assert.equal(p2Throttled.retryAfterMs, 4000);
+  assert.equal(calls.length, 1);
+  assert.equal(fs.existsSync(wakeW.wakeRecordPathFor(fx.watchStateDir, d2.event.notificationId)), false, '节流不落 P2 记录');
+  assert.equal(fs.existsSync(wakeW.wakeSuppressionPathFor(fx.watchStateDir, 'report', 'boss')), false, 'report 无 suppression');
+  const throttleAudit = wkwAuditEntries(fx.watchStateDir).at(-1);
+  assert.equal(throttleAudit.result, 'throttled');
+  assert.equal(throttleAudit.detail, 'min_interval');
+  assert.equal(throttleAudit.mode, 'report');
+
+  const t2 = t1 + 61_000;
+  const retry = await fx.scanReport({ now: t2, ackRetryMs: 60_000 });
+  assert.ok(retry);
+  assert.equal(retry.event.isRetry, true);
+  assert.equal(retry.event.previousPending, retry.event.notificationId);
+  assert.equal(retry.event.notificationId, d2.event.notificationId);
+  assert.equal(retry.event.freshEvents.length, 0);
+  const p2Retry = await wakeW.runWakeHook(fx.hookOptions({ event: retry.event, now: t2, runner }));
+  assert.equal(p2Retry.action, 'spawn');
+  assert.equal(p2Retry.result, 'pushed');
+  assert.equal(p2Retry.reason, 'report_work');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].argv[4].includes(`id=${d2.event.notificationId}`), true);
+  assert.equal(calls[1].argv[4].includes('pending --mode report'), true);
+  const p2Record = wkwReadJson(wakeW.wakeRecordPathFor(fx.watchStateDir, d2.event.notificationId));
+  assert.equal(p2Record.status, 'ok');
+  assert.equal(p2Record.mode, 'report');
+  assert.equal(p2Record.rc, 0);
+
+  const t3 = t2 + 61_000;
+  const retry2 = await fx.scanReport({ now: t3, ackRetryMs: 60_000 });
+  assert.ok(retry2);
+  assert.equal(retry2.event.isRetry, true);
+  assert.equal(retry2.event.notificationId, d2.event.notificationId);
+  const shortCircuit = await wakeW.runWakeHook(fx.hookOptions({ event: retry2.event, now: t3, runner }));
+  assert.equal(shortCircuit.result, 'short_circuit');
+  assert.equal(shortCircuit.reason, 'retry_already_recorded');
+  assert.equal(calls.length, 2);
+  assert.equal(fs.existsSync(wakeW.wakeSuppressionPathFor(fx.watchStateDir, 'report', 'boss')), false);
+
+  await writeAcknowledgement(fx.statePath, d2.event.notificationId, d2.event.sequence);
+  assert.equal(await fx.scanReport({ now: t3 + 10, ackRetryMs: 60_000 }), null);
+  fx.writeReport('report-gamma-neko@boss.md', '# gamma\n');
+  const t4 = t3 + 20_000;
+  const d3 = await fx.scanReport({ now: t4 });
+  assert.ok(d3);
+  await fx.workerConfirm(d3);
+  const lock = wakeW.acquirePushMutex(fx.watchStateDir, 'report', 'boss', { maxWaitMs: 0 });
+  assert.equal(lock.ok, true);
+  try {
+    const busy = await wakeW.runWakeHook(fx.hookOptions({ event: d3.event, now: t4, runner }));
+    assert.equal(busy.action, 'throttled');
+    assert.equal(busy.result, 'throttled');
+    assert.equal(busy.lockReason, 'lock_busy');
+    assert.equal(calls.length, 2);
+    assert.equal(fs.existsSync(wakeW.wakeRecordPathFor(fx.watchStateDir, d3.event.notificationId)), false);
+    assert.equal(fs.existsSync(wakeW.wakeSuppressionPathFor(fx.watchStateDir, 'report', 'boss')), false);
+    const lockAudit = wkwAuditEntries(fx.watchStateDir).at(-1);
+    assert.equal(lockAudit.result, 'throttled');
+    assert.equal(lockAudit.detail, 'lock_busy');
+  } finally {
+    lock.release();
+  }
+});
+
+test('v0.8.0 W6 report failed 不风暴与新事件合并补推、report skip 端到端', async (t) => {
+  const fx = wk80Fixture(t);
+  const t0 = 700_000;
+  fx.writeReport('report-alpha-neko@boss.md', '# alpha\n');
+  const d1 = await fx.scanReport({ now: t0 });
+  assert.ok(d1);
+  await fx.workerConfirm(d1);
+  const calls = [];
+  let fail = true;
+  const runner = wk80MakeRunner(calls, () => (fail
+    ? { rc: 1, timedOut: false, durationMs: 4 }
+    : { rc: 0, timedOut: false, durationMs: 4 }));
+  const failed = await wakeW.runWakeHook(fx.hookOptions({ event: d1.event, now: t0, runner }));
+  assert.equal(failed.action, 'spawn');
+  assert.equal(failed.result, 'failed');
+  assert.equal(failed.errorCode, 'WAKE_SPAWN_FAILED');
+  assert.equal(calls.length, 1);
+  const failedRecord = wkwReadJson(wakeW.wakeRecordPathFor(fx.watchStateDir, d1.event.notificationId));
+  assert.equal(failedRecord.status, 'failed');
+  assert.equal(failedRecord.errorCode, 'WAKE_SPAWN_FAILED');
+  assert.equal(failedRecord.mode, 'report');
+  assert.equal(fs.existsSync(wakeW.wakeSuppressionPathFor(fx.watchStateDir, 'report', 'boss')), false);
+
+  const tRetry = t0 + 61_000;
+  const retry = await fx.scanReport({ now: tRetry, ackRetryMs: 60_000 });
+  assert.ok(retry);
+  assert.equal(retry.event.isRetry, true);
+  assert.equal(retry.event.notificationId, d1.event.notificationId);
+  assert.equal(retry.event.previousPending, d1.event.notificationId);
+  const retryResult = await wakeW.runWakeHook(fx.hookOptions({ event: retry.event, now: tRetry, runner }));
+  assert.equal(retryResult.result, 'short_circuit');
+  assert.equal(retryResult.reason, 'retry_already_recorded');
+  assert.equal(calls.length, 1, 'failed 记录存在时重投不风暴（0 新 spawn）');
+
+  fx.writeReport('report-beta-neko@boss.md', '# beta\n');
+  const tNext = tRetry + 1000;
+  const d2 = await fx.scanReport({ now: tNext, ackRetryMs: 60_000 });
+  assert.ok(d2);
+  assert.equal(d2.event.isRetry, false);
+  assert.equal(d2.event.previousPending, d1.event.notificationId);
+  assert.equal(d2.event.notificationId === d1.event.notificationId, false);
+  assert.equal(d2.event.freshEvents.some((item) => item.action === 'report_appended' && item.chain === 'beta'), true);
+  assert.equal(d2.event.events.some((item) => item.action === 'new_report' && item.chain === 'alpha'), true, '合并事件含旧未确认工作');
+  assert.equal(d2.event.events.some((item) => item.action === 'report_appended' && item.chain === 'beta'), true);
+  await fx.workerConfirm(d2);
+  fail = false;
+  const merged = await wakeW.runWakeHook(fx.hookOptions({ event: d2.event, now: tNext, runner }));
+  assert.equal(merged.action, 'spawn');
+  assert.equal(merged.result, 'pushed');
+  assert.equal(merged.reason, 'report_work');
+  assert.equal(calls.length, 2, '新 notificationId 合并补推恰好一次');
+  assert.equal(calls[1].argv[4].includes(`id=${d2.event.notificationId}`), true);
+  assert.equal(calls[1].argv[4].includes(`seq=${d2.event.sequence}`), true);
+  const okRecord = wkwReadJson(wakeW.wakeRecordPathFor(fx.watchStateDir, d2.event.notificationId));
+  assert.equal(okRecord.status, 'ok');
+  assert.equal(okRecord.mode, 'report');
+  assert.equal(fs.existsSync(wakeW.wakeSuppressionPathFor(fx.watchStateDir, 'report', 'boss')), false);
+
+  const fxSkip = wk80Fixture(t, { wakeExtra: { minIntervalMs: 0 } });
+  const s0 = 800_000;
+  fxSkip.writeReport('report-alpha-neko@boss.md', '# alpha\n');
+  const sd1 = await fxSkip.scanReport({ now: s0 });
+  await fxSkip.workerConfirm(sd1);
+  const skipCalls = [];
+  const skipRunner = wk80MakeRunner(skipCalls, () => ({ rc: 0, timedOut: false, durationMs: 3 }));
+  const sd1Push = await wakeW.runWakeHook(fxSkip.hookOptions({ event: sd1.event, now: s0, runner: skipRunner }));
+  assert.equal(sd1Push.result, 'pushed');
+  fxSkip.writeReport('report-beta-neko@boss.md', '# beta\n');
+  const sd2 = await fxSkip.scanReport({ now: s0 + 1000 });
+  assert.ok(sd2);
+  assert.equal(sd2.event.freshEvents.some((item) => item.action === 'report_appended' && item.chain === 'beta'), true);
+  await fxSkip.workerConfirm(sd2);
+  const sd2Push = await wakeW.runWakeHook(fxSkip.hookOptions({ event: sd2.event, now: s0 + 1000, runner: skipRunner }));
+  assert.equal(sd2Push.result, 'pushed');
+  assert.equal(skipCalls.length, 2);
+  assert.equal(wkwReadJson(wakeW.wakeRecordPathFor(fxSkip.watchStateDir, sd2.event.notificationId)).status, 'ok');
+
+  fxSkip.archiveReport('report-alpha-neko@boss.md');
+  const sd3 = await fxSkip.scanReport({ now: s0 + 2000 });
+  assert.ok(sd3);
+  assert.equal(sd3.event.isRetry, false);
+  assert.equal(sd3.event.previousPending, sd2.event.notificationId);
+  assert.deepEqual(sd3.event.freshEvents.map((item) => item.action), ['report_archived']);
+  assert.equal(sd3.event.events.some((item) => item.action === 'report_appended' && item.chain === 'beta'), true, '全量合并事件仍含可推事件');
+  assert.equal(wakeW.isReportNonActionableDelivery(sd3.event), false, 'previousPending 非空不免 ack');
+  const skipConfirm = await fxSkip.workerConfirm(sd3);
+  assert.equal(skipConfirm.noWorkFreeAck, false);
+  const skipResult = await wakeW.runWakeHook(fxSkip.hookOptions({ event: sd3.event, now: s0 + 2000, runner: skipRunner }));
+  assert.equal(skipResult.action, 'skip');
+  assert.equal(skipResult.result, 'skip');
+  assert.equal(skipResult.reason, 'report_no_actionable_event');
+  assert.deepEqual(skipResult.targetFiles, []);
+  assert.equal(skipCalls.length, 2, 'skip 不 spawn');
+  const skipRecord = wkwReadJson(wakeW.wakeRecordPathFor(fxSkip.watchStateDir, sd3.event.notificationId));
+  assert.equal(skipRecord.status, 'skip');
+  assert.equal(skipRecord.mode, 'report');
+  assert.equal(skipRecord.decisionReason, 'report_no_actionable_event');
+  assert.equal(skipRecord.spawnAt, null);
+  const skipAudit = wkwAuditEntries(fxSkip.watchStateDir).at(-1);
+  assert.equal(skipAudit.result, 'skip');
+  assert.equal(skipAudit.notificationId, sd3.event.notificationId);
+  assert.equal(fs.existsSync(wakeW.wakeSuppressionPathFor(fxSkip.watchStateDir, 'report', 'boss')), false, 'report skip 不写 suppression');
+
+  const skipRetryAt = s0 + 2000 + 61_000;
+  const skipRetry = await fxSkip.scanReport({ now: skipRetryAt, ackRetryMs: 60_000 });
+  assert.ok(skipRetry);
+  assert.equal(skipRetry.event.isRetry, true);
+  assert.equal(skipRetry.event.notificationId, sd3.event.notificationId);
+  const skipRetryResult = await wakeW.runWakeHook(fxSkip.hookOptions({ event: skipRetry.event, now: skipRetryAt, runner: skipRunner }));
+  assert.equal(skipRetryResult.result, 'short_circuit');
+  assert.equal(skipRetryResult.reason, 'retry_already_recorded');
+  assert.equal(skipCalls.length, 2, 'skip 记录存在时 isRetry 短路 0 spawn');
+  assert.equal(fs.existsSync(wakeW.wakeSuppressionPathFor(fxSkip.watchStateDir, 'report', 'boss')), false);
+});
+
+test('v0.8.0 W7 WAKE_RESUME_FAILED：completePushAttempt/自动/手动与 createDefaultRunner stderrTail', async (t) => {
+  const fx = wk80Fixture(t);
+  const warning = wk80ResumeWarning();
+  const outcome = (overrides) => ({ rc: 0, timedOut: false, spawnError: null, durationMs: 9, ...overrides });
+  const matrix = [
+    { id: 'e1', out: outcome({ stderrTail: warning }), res: { committed: true, ok: false, errorCode: 'WAKE_RESUME_FAILED' }, status: 'failed', errorCode: 'WAKE_RESUME_FAILED', rc: 0 },
+    { id: 'e2', out: outcome({ rc: 1, stderrTail: warning }), res: { committed: true, ok: false, errorCode: 'WAKE_SPAWN_FAILED' }, status: 'failed', errorCode: 'WAKE_SPAWN_FAILED', rc: 1 },
+    { id: 'e3', out: outcome({ timedOut: true, stderrTail: warning }), res: { committed: true, ok: false, errorCode: 'WAKE_TIMEOUT' }, status: 'failed', errorCode: 'WAKE_TIMEOUT', rc: 0 },
+    { id: 'e4', out: outcome({ spawnError: 'ENOENT', stderrTail: warning }), res: { committed: true, ok: false, errorCode: 'WAKE_SPAWN_FAILED' }, status: 'failed', errorCode: 'WAKE_SPAWN_FAILED', rc: 0 },
+    { id: 'e5', out: outcome({ stderrTail: 'Warning: some unrelated stderr line' }), res: { committed: true, ok: true, errorCode: null }, status: 'ok', errorCode: null, rc: 0 },
+    { id: 'e6', out: outcome({}), res: { committed: true, ok: true, errorCode: null }, status: 'ok', errorCode: null, rc: 0 },
+    { id: 'e7', out: outcome({ stderrTail: '' }), res: { committed: true, ok: true, errorCode: null }, status: 'ok', errorCode: null, rc: 0 },
+    { id: 'e8', out: outcome({ stderrTail: 123 }), res: { committed: true, ok: true, errorCode: null }, status: 'ok', errorCode: null, rc: 0 },
+  ];
+  for (const row of matrix) {
+    const id = wkwNf(row.id);
+    wkwPutRecord(fx.watchStateDir, id, wkwInflight(id, { agent: 'boss', mode: 'report', attemptId: 'att-7' }));
+    const res = wakeW.completePushAttempt({
+      watchStateDir: fx.watchStateDir, mode: 'report', agent: 'boss', notificationId: id,
+      attemptId: 'att-7', binaryResolved: 'fake', outcome: row.out, now: 1_000_000,
+    });
+    assert.deepEqual(res, row.res, row.id);
+    const rec = wkwReadJson(wakeW.wakeRecordPathFor(fx.watchStateDir, id));
+    assert.equal(rec.status, row.status, row.id);
+    assert.equal(rec.errorCode, row.errorCode, row.id);
+    assert.equal(rec.rc, row.rc, row.id);
+    assert.equal('stderrTail' in rec, false, '记录不落 stderrTail 全文');
+  }
+
+  const t0 = 1_100_000;
+  fx.writeReport('report-alpha-neko@boss.md', '# alpha\n');
+  const d1 = await fx.scanReport({ now: t0 });
+  assert.ok(d1);
+  await fx.workerConfirm(d1);
+  const autoCalls = [];
+  const autoRunner = wk80MakeRunner(autoCalls, () => ({ rc: 0, timedOut: false, durationMs: 8, stderrTail: warning }));
+  const autoRes = await wakeW.runWakeHook(fx.hookOptions({ event: d1.event, now: t0, runner: autoRunner }));
+  assert.equal(autoRes.action, 'spawn');
+  assert.equal(autoRes.result, 'failed');
+  assert.equal(autoRes.errorCode, 'WAKE_RESUME_FAILED');
+  assert.equal(autoCalls.length, 1);
+  const autoRecord = wkwReadJson(wakeW.wakeRecordPathFor(fx.watchStateDir, d1.event.notificationId));
+  assert.equal(autoRecord.status, 'failed');
+  assert.equal(autoRecord.errorCode, 'WAKE_RESUME_FAILED');
+  assert.equal(autoRecord.rc, 0);
+  assert.equal(autoRecord.mode, 'report');
+  const autoAudit = wkwAuditEntries(fx.watchStateDir).at(-1);
+  assert.equal(autoAudit.result, 'failed');
+  assert.equal(autoAudit.errorCode, 'WAKE_RESUME_FAILED');
+  assert.equal(fs.existsSync(wakeW.wakeSuppressionPathFor(fx.watchStateDir, 'report', 'boss')), false);
+
+  const manualCalls = [];
+  const manualRunner = wk80MakeRunner(manualCalls, () => ({ rc: 0, timedOut: false, durationMs: 8, stderrTail: warning }));
+  const manual = await wakeW.executeManualWake({
+    config: fx.config,
+    mainRoot: fx.mainRoot,
+    watchStateDir: fx.watchStateDir,
+    stateFilePath: fx.statePath,
+    stopFilePath: fx.stopFilePath,
+    watchScriptAbsPosix: wakeW.toPosixPath(wkwWatchScript),
+    workRoot: fx.workRoot,
+    agent: 'boss',
+    mode: 'report',
+    binaryPath: fx.fakeBinary,
+    env: fx.env,
+    homeDir: fx.root,
+    platform: process.platform,
+    arch: process.arch,
+    now: t0 + 20_000,
+    runner: manualRunner,
+  });
+  assert.equal(manual.exitCode, 1);
+  assert.equal(manual.stdoutObj.status, 'failed');
+  assert.equal(manual.stdoutObj.code, 'WAKE_RESUME_FAILED');
+  assert.equal(manual.stdoutObj.notificationId, d1.event.notificationId);
+  assert.equal(manual.stdoutObj.rc, 0);
+  assert.equal(manual.stderrMessage.startsWith('watch_error=WAKE_RESUME_FAILED'), true, manual.stderrMessage);
+  assert.equal(manual.stderrMessage.includes('codex queue --resume 未能恢复线程'), true, manual.stderrMessage);
+  assert.equal(manual.auditResult, 'failed');
+  assert.equal(manualCalls.length, 1);
+  assert.equal(manualCalls[0].argv[4].includes('pending --mode report'), true);
+  assert.equal(manualCalls[0].argv[4].includes(' --agent '), false);
+  const manualRecord = wkwReadJson(wakeW.wakeRecordPathFor(fx.watchStateDir, d1.event.notificationId));
+  assert.equal(manualRecord.status, 'failed');
+  assert.equal(manualRecord.errorCode, 'WAKE_RESUME_FAILED');
+  assert.equal(manualRecord.rc, 0);
+
+  const manualCase = async (runnerOut) => {
+    const fx2 = wk80Fixture(t);
+    const now = 1_200_000;
+    fx2.writeReport('report-alpha-neko@boss.md', '# alpha\n');
+    const d = await fx2.scanReport({ now });
+    await fx2.workerConfirm(d);
+    return wakeW.executeManualWake({
+      config: fx2.config, mainRoot: fx2.mainRoot, watchStateDir: fx2.watchStateDir,
+      stateFilePath: fx2.statePath, stopFilePath: fx2.stopFilePath,
+      watchScriptAbsPosix: wakeW.toPosixPath(wkwWatchScript), workRoot: fx2.workRoot,
+      agent: 'boss', mode: 'report', binaryPath: fx2.fakeBinary,
+      env: fx2.env, homeDir: fx2.root,
+      platform: process.platform, arch: process.arch, now,
+      runner: async () => runnerOut,
+    });
+  };
+  const manualRc1 = await manualCase({ rc: 1, timedOut: false, durationMs: 2, stderrTail: warning });
+  assert.equal(manualRc1.exitCode, 1);
+  assert.equal(manualRc1.stdoutObj.code, 'WAKE_SPAWN_FAILED');
+  assert.equal(manualRc1.stderrMessage.startsWith('watch_error=WAKE_SPAWN_FAILED'), true);
+  const manualTimeout = await manualCase({ rc: null, timedOut: true, durationMs: 2, stderrTail: warning });
+  assert.equal(manualTimeout.exitCode, 1);
+  assert.equal(manualTimeout.stdoutObj.code, 'WAKE_TIMEOUT');
+  assert.equal(manualTimeout.stderrMessage.startsWith('watch_error=WAKE_TIMEOUT'), true);
+  const manualPlain = await manualCase({ rc: 0, timedOut: false, durationMs: 2, stderrTail: 'other stderr' });
+  assert.equal(manualPlain.exitCode, 0);
+  assert.equal(manualPlain.stdoutObj.status, 'pushed');
+
+  const runnerFake = wakeW.createDefaultRunner({
+    spawnImpl: () => {
+      const child = wkwFakeChild();
+      setImmediate(() => {
+        child.stderr.emit('data', Buffer.from(`${warning}\n`));
+        child.emit('close', 0);
+      });
+      return child;
+    },
+  });
+  const fakeRes = await runnerFake('/fake/bin', ['queue'], { timeoutMs: 1200 });
+  assert.equal(fakeRes.rc, 0);
+  assert.equal(fakeRes.timedOut, false);
+  assert.equal(typeof fakeRes.stderrTail, 'string');
+  assert.equal(fakeRes.stderrTail.includes('could not resume thread'), true);
+
+  const runnerEmpty = wakeW.createDefaultRunner({
+    spawnImpl: () => {
+      const child = wkwFakeChild();
+      setImmediate(() => child.emit('close', 0));
+      return child;
+    },
+  });
+  const emptyRes = await runnerEmpty('/fake/bin', ['queue'], { timeoutMs: 1200 });
+  assert.equal(emptyRes.rc, 0);
+  assert.equal('stderrTail' in emptyRes, false, '无 stderr 时不返回 stderrTail 键');
+
+  const realRunner = wakeW.createDefaultRunner();
+  const realRes = await realRunner(process.execPath, [
+    '-e',
+    'process.stderr.write("Warning: message was queued, but could not resume thread 09a2cb88-d06a-7960-8b8c-864dbeaf6afd: start a local daemon\\n"); process.exitCode = 0;',
+  ], { timeoutMs: 10_000 });
+  assert.equal(realRes.rc, 0);
+  assert.equal(realRes.timedOut, false);
+  assert.equal(typeof realRes.stderrTail, 'string');
+  assert.equal(realRes.stderrTail.includes('could not resume thread'), true, realRes.stderrTail);
+  const realId = wkwNf('e9');
+  wkwPutRecord(fx.watchStateDir, realId, wkwInflight(realId, { agent: 'boss', mode: 'report', attemptId: 'att-9' }));
+  const realCommit = wakeW.completePushAttempt({
+    watchStateDir: fx.watchStateDir, mode: 'report', agent: 'boss', notificationId: realId,
+    attemptId: 'att-9', binaryResolved: 'node', outcome: realRes, now: 1_300_000,
+  });
+  assert.deepEqual(realCommit, { committed: true, ok: false, errorCode: 'WAKE_RESUME_FAILED' });
+});
+
+test('v0.8.0 W8 coordinator command-argv report push：非空假二进制、混合大小写 threadId 与指针 3 行', async (t) => {
+  const fx = wk80Fixture(t, { wakeKind: 'command-argv', wakeExtra: { extraArgs: ['--extra'] } });
+  assert.equal(fx.config.agents[0].wake.kind, 'command-argv');
+  assert.equal(fx.config.agents[0].wake.threadId, 'MySession_A');
+  assert.deepEqual(fx.config.agents[0].wake.argvTemplate, ['deliver', '{threadId}', '{message}']);
+  assert.equal(cfgW.resolveWakeKind(fx.config, 'report', 'boss'), 'command-argv');
+  assert.equal(cfgW.resolveWaitExpected(fx.config, 'report', 'boss'), false);
+  assert.equal(fs.statSync(fx.fakeBinary).size > 0, true, '假二进制必须非空');
+  if (process.platform === 'win32') {
+    const head = fs.readFileSync(fx.fakeBinary).subarray(0, 2);
+    assert.equal(head[0], 0x4d);
+    assert.equal(head[1], 0x5a);
+  }
+
+  const t0 = 1_400_000;
+  fx.writeReport('report-alpha-neko@boss.md', '# alpha\n');
+  const d1 = await fx.scanReport({ now: t0 });
+  assert.ok(d1);
+  await fx.workerConfirm(d1);
+  const calls = [];
+  const runner = wk80MakeRunner(calls, () => ({ rc: 0, timedOut: false, durationMs: 4 }));
+  const result = await wakeW.runWakeHook(fx.hookOptions({ event: d1.event, now: t0, runner }));
+  assert.deepEqual(result, { action: 'spawn', result: 'pushed', reason: 'report_work', targetFiles: [] });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].binary, fx.fakeBinary);
+  assert.equal(calls[0].argv.length, 4);
+  assert.equal(calls[0].argv[0], 'deliver');
+  assert.equal(calls[0].argv[1], 'MySession_A', '{threadId} 保留原大小写');
+  assert.equal(calls[0].argv[3], '--extra', 'extraArgs 追加在末尾');
+  const pointer = calls[0].argv[2];
+  const lines = pointer.split('\n');
+  assert.equal(lines.length, 3);
+  assert.equal(lines[0], `[agentTeamWork 新报告推送] id=${d1.event.notificationId} seq=${d1.event.sequence}`);
+  assert.equal(
+    lines[1],
+    `node "${wakeW.toPosixPath(wkwWatchScript)}" pending --mode report --state-dir "${wakeW.toPosixPath(fx.watchStateDir)}" --work-root "${wakeW.toPosixPath(fx.mainRoot)}"`,
+  );
+  assert.equal(lines[1].includes(' --agent '), false);
+  assert.equal(lines[2], '以 pending 输出为准，按 AGENTS 流程 ack 后复审合入。');
+  assert.equal(calls[0].options.timeoutMs, 15000);
+  const record = wkwReadJson(wakeW.wakeRecordPathFor(fx.watchStateDir, d1.event.notificationId));
+  assert.equal(record.status, 'ok');
+  assert.equal(record.mode, 'report');
+  assert.equal(record.agent, 'boss');
+  assert.equal(record.binaryResolved, wakeW.maskHome(fx.fakeBinary, os.homedir()));
+  assert.equal(fs.existsSync(wakeW.wakeSuppressionPathFor(fx.watchStateDir, 'report', 'boss')), false);
+});
+
+test('v0.8.0 W9 ensurePassiveHint/ensureReport report 口径与 worker 免 ack 接线源码守卫', async (t) => {
+  const taskHint = watchW.ensurePassiveHint(5, 'n-1', 5);
+  assert.equal(watchW.ensurePassiveHint(5, 'n-1', 5, 'task'), taskHint, 'mode 缺省与显式 task 逐字节一致');
+  assert.equal(taskHint.includes('读取本批任务并保存计划'), true);
+  const reportHint = watchW.ensurePassiveHint(5, 'n-1', 5, 'report');
+  assert.equal(reportHint.includes('读取本批报告并保存计划'), true);
+  assert.equal(reportHint.includes('读取本批任务'), false);
+  assert.equal(reportHint.includes('ack --notification n-1'), true);
+  assert.equal(reportHint.includes('不挂 wait'), true);
+  assert.equal(reportHint.includes('WATCH_WAIT_NOT_EXPECTED'), true);
+  assert.equal(reportHint.includes('重挂受跟踪'), false);
+  assert.equal(reportHint.includes('wait --after-sequence'), false);
+  assert.equal(
+    watchW.ensurePassiveHint(9, null, null, 'report'),
+    watchW.ensurePassiveHint(9, null, null),
+    '无 pending 时 report/task 同文',
+  );
+
+  const root = wkwTemp(t, 'atw-wk80-hint-');
+  const statePath = path.join(root, 'state', 'report-boss.json');
+  fs.mkdirSync(path.dirname(statePath), { recursive: true });
+  wkwWriteJson(statePath, {
+    version: 2,
+    scope: 'scope-a',
+    notifiedSnapshot: { chains: {}, notices: {} },
+    pendingNotification: {
+      id: 'n-9',
+      sequence: 5,
+      events: [{ action: 'new_report', chain: 'alpha' }],
+      nextRetryAt: Date.now() + 60_000,
+    },
+    sequence: 5,
+  });
+  const baseline = await snapW.readDeliveryState(statePath);
+  const taskDefault = await watchW.ensureReport(statePath, baseline, null, false);
+  const taskExplicit = await watchW.ensureReport(statePath, baseline, null, false, 'task');
+  const reportOut = await watchW.ensureReport(statePath, baseline, null, false, 'report');
+  assert.deepEqual(taskDefault, taskExplicit, '不传 mode 与显式 task 逐字节一致');
+  assert.equal(taskDefault.next, watchW.ensurePassiveHint(5, 'n-9', 5));
+  assert.equal(taskDefault.next.includes('读取本批任务并保存计划'), true);
+  assert.equal(reportOut.next, watchW.ensurePassiveHint(5, 'n-9', 5, 'report'));
+  assert.equal(reportOut.next.includes('读取本批报告并保存计划'), true);
+  assert.deepEqual(reportOut.nextAction, { action: 'passive_poll' });
+  assert.deepEqual(Object.keys(reportOut.nextAction), ['action']);
+  assert.equal(reportOut.pendingNotificationId, 'n-9');
+  assert.equal(reportOut.pendingSequence, 5);
+  assert.equal(reportOut.sequence, 5);
+
+  const watchSrc = fs.readFileSync(wkwWatchScript, 'utf8');
+  assert.match(watchSrc, /const noWorkFreeAck = pushMode && mode === 'report' && isReportNonActionableDelivery\(delivery\.event\);/);
+  assert.match(watchSrc, /await delivery\.confirm\(\{ requireAck: !noWorkFreeAck \}\);/);
+  assert.match(watchSrc, /if \(pushMode && !noWorkFreeAck\) \{/);
+  assert.match(watchSrc, /if \(WAKE_KIND_META\[wakeKind\]\?\.category !== 'push'\)/);
+  assert.equal(watchSrc.includes('需要 task 模式 executor'), false, '旧 WAKE_NOT_CONFIGURED 表述已移除');
 });

@@ -6,6 +6,30 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)（1.0 前为 0.x，API/协议
 不保证兼容）；版本事实源 = git tag `v<semver>`（不另设 VERSION 文件，避免漂移）。
 
+## [0.8.0] - 2027-01-02
+
+> 主脑（report 域）主动推送唤醒与初始化提前选信道：`coordinator` 在名册显式声明 push 驱动（`codex-queue`/`command-argv`）时，报告投递后由 report worker 自动推送 3 行短指针唤醒主脑（缺省仍 `session-wait`，行为不变）；`init --answers` 新增可选顶层 `wake` 映射，Runbook 在写盘前一次定好主脑与成员信道并写入名册；`codex-queue --resume` 假成功识别为 `WAKE_RESUME_FAILED`；手动补推支持主树 `wake --mode report`。设计见 `docs/coordinator-push-design.md`（v1.2）。
+
+### 新增
+
+- **主脑 report push 唤醒**：`resolveWakeKind` 在 `report` 模式对显式声明且 category 为 `push` 的 `coordinator` 返回该驱动（默认仍 `session-wait`，`manual-pending` 不变）；`codex-queue`/`command-argv` 允许 `executor`（task）与 `coordinator`（report），`subagent` 仍禁配且 push `threadId` 仍全仓唯一。
+- **report 推送决策与免 ack**：新增 `isReportActionableEvent`/`isReportNonActionableDelivery`/`decideReportAutoWake`——可推事件为 `new_report`/`report_appended`/`report_reopened`/`report_updated`/`report_rework`、`cancel_requested` 与 `abnormal:true`；纯归档等非动作新批次（无旧 `previousPending`）由 worker 以 `confirm({ requireAck:false })` 落盘且不调用 `runWakeHook`（`pending`/`status` 只读 `pendingNotification`，不把 `ackRequired:false` 通知捞为待办）；report 路径不读写 suppression 文件，节流只写审计不落记录。
+- **report 指针与手动补推**：`buildPointerText` 在 `report` 模式输出 3 行指针（`[agentTeamWork 新报告推送]` + 主树 `pending --mode report` 命令**不带 `--agent`** + 复审合入提醒），task 指针逐字节不变；`mailbox-watch.mjs wake --mode report` 在主树 cwd（不带 `--agent`，传 `--agent <主脑>` 仍 `WATCH_BAD_ARGS`）补推，`executeManualWake` 放开 report push，`--force` 仍只越过 `already_pushed`（`skip` 记录不挡手动补推）。
+- **`init --answers` 顶层 `wake` 与 AGENTS/提示**：`ANSWER_KEYS` 与 `normalizeAnswers` 接受可选 `wake` 映射（key 限本机目标段 `coordinator`/本机固定 `executor`，值为 `agent.wake` 对象整对象替换或 `null` 清除；形状/目标错报 `INIT_BAD_ANSWERS`，内容非法进 `--plan` 的 `INIT_CONFIG_INVALID` blocker）；`--plan` 的 `answers.wake` 回显、落盘写规范化 `wake`；分层 AGENTS 受管段在身份与命令行追加主脑 push 规则（不增行/不增 bullet，最坏组合仍 ≤38 行/≤4500B）；`nextActions` 在名册含 push 成员且主脑自身为 push 时追加主脑布防提示。
+- **Runbook 提前选层**：`docs/agent-onboarding.md` 宿主能力契约区分「受跟踪后台任务」与「后台退出自动开新回合」，第 3 节与 answers 示例加入 `wake` 选层（含 `answers.wake` 契约与两种错误通道），第 8/9/10 节按实际信道分派布防与验收，全文保持 150–220 行。
+- **`--resume` 假成功识别（`WAKE_RESUME_FAILED`）**：`completePushAttempt` 在 `rc===0 && !timedOut && !spawnError` 且 `stderrTail` 含 `could not resume thread` 时判 `failed`/`WAKE_RESUME_FAILED`（记录保留 `rc:0`，不落 `stderrTail` 全文）；手动 `wake` 输出 `watch_error=WAKE_RESUME_FAILED` 前缀、exit 1；`rc!==0`/超时仍分别 `WAKE_SPAWN_FAILED`/`WAKE_TIMEOUT`。
+- **`doctor` report 补推文案**：`WAKE_PUSH_FAILED` 与 `WAKE_UNCONSUMED` 对 report 身份给出不含 `wake --agent` 的补推提示（`wake --mode report` 与 `批次 <id>` 片段保留），task 身份文案逐字节不变；`push-armed` 定义明确为通道就绪（Codex 自动收报告还需桌面打开、线程已加载、队列无积压）。
+
+### 变更
+
+- **文档与模板**：`templates/AGENTS.teamwork.md` 的 push 角色矩阵与补推命令按主脑/执行者分句并补主脑 report push 流程；`docs/protocol.md` §5 登记 report 指针/事件白名单/`srcEvents`/免 ack/手动补推边界/`WAKE_RESUME_FAILED`/`init --answers wake` 契约与主脑换层 SOP（6 步）；`docs/agent-onboarding.md` 主脑与执行者选层/补推/验收同步；`docs/wake-channels-design.md` 与 `docs/wake-backend-generalization-design.md` 顶部追加 v0.8.0 演进注记（修订「不放开主脑 push」历史非目标）；`README.md` 当前版本、特性表与核心机制补主脑 report push；`FRAMEWORK_VERSION` 升级为 `0.8.0`。
+- **兼容性与升级说明**：`bind-wake`/`probe-wake` 在 v0.8.0 仍**仅服务本机 executor**（主脑 `report` 域换层走协议 §5 主脑换层 SOP，不用 `bind-wake`）；未声明 `wake` 或声明 `session-wait`/`manual-pending` 的旧名册行为不变，`status`/`pending` 默认 JSON 结构不变；已接入的下游项目升级框架版本需重跑一次 `init` 同步仓内 `scripts/agentTeamWork/` 副本，否则会收到 `doctor` 的版本 mismatch 提示。
+
+### 已知边界（未验证项）
+
+- **控制面已在本机实证**：Codex（`0.180.0-alpha.5.1`）线程空闲已加载且队列空时，外部 `codex queue` 自动消费 SQLite 队列并开启新回合（rollout `turn_attribution.turn_trigger === 'queue'`）；忙时入队不强插当前回合。
+- **以下模型端到端链路未在本机真机跑通验证**（探索时本机代理未运行、模型 API 超时）：Codex 桌面版被推送叫醒后模型真实生成回复并完整执行 `pending`/`ack` 复审回合；以及桌面 GUI 在自然回合完成后对排队项的自动排空（裸 app-server 在中断回合后实测未自动排空）。启用主脑 `codex-queue` push 前请确认桌面运行、目标线程已加载且队列无历史积压；不满足前置或不接受该边界时选 `manual-pending` 过渡（详见 `docs/protocol.md` §5 与 `docs/coordinator-push-design.md` §1.3）。
+
 ## [0.7.1] - 2027-01-02
 
 > 泛化主动推送后端与主脑探测选层：push 由 Codex 专属泛化为驱动白名单注册表（新增受控白名单驱动 `command-argv`，`codex-queue` 向后兼容不变），并新增只读选层探测 `probe-wake` 与显式绑定/换层 `bind-wake`；`status`/`pending` 默认 JSON 不变，`doctor --json` 的 push `wake` 摘要只增 `targetCheck`/`targetVerified`。设计见 `docs/wake-backend-generalization-design.md`。
@@ -293,6 +317,7 @@
   设计文档默认外置（`roadmap.designDir`，默认 `../design`）
 - `init` 开箱即用：名册/信箱骨架/框架随仓分发/AGENTS 注入/设计目录惰性模板
 
+[0.8.0]: https://github.com/Zehee/agentTeamWork/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/Zehee/agentTeamWork/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/Zehee/agentTeamWork/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/Zehee/agentTeamWork/compare/v0.5.0...v0.6.0

@@ -37,7 +37,8 @@
 //     "governanceProfile": "default" | "review-strict", // 可选；省略保持既有配置
 //     "extraGovernanceRules": ["单行短规则", ...],   // 可选；显式 [] 清空，生成独立治理扩展段
 //     "commitAuthorized": true | false,            // 默认 true；只影响 nextActions 计划
-//     "createWorktrees": true | false              // 默认 false；只影响 worktrees/nextActions 计划
+//     "createWorktrees": true | false,             // 默认 false；只影响 worktrees/nextActions 计划
+//     "wake": { "<本机coordinator或固定executor>": { /* 同 agent.wake */ } | null } // 可选；整对象替换 / null 清除
 //   }
 // init 自身绝不执行 git commit/add/push，也不自动 git worktree add；只产出精确计划。
 import { spawnSync } from 'node:child_process';
@@ -57,6 +58,7 @@ import {
   isMainModule,
   machinesOf,
   mailboxScopeDir,
+  resolveWakeKind,
   stripBom,
   validateTeamworkConfig,
   WAKE_KIND_META,
@@ -64,7 +66,7 @@ import {
 import { resolveRoadmapPaths } from './lib/roadmap.mjs';
 
 export const FRAMEWORK_NAME = 'agentTeamWork';
-export const FRAMEWORK_VERSION = '0.7.1';
+export const FRAMEWORK_VERSION = '0.8.0';
 
 const scriptsSrc = path.dirname(fileURLToPath(import.meta.url));
 const frameworkRoot = path.resolve(scriptsSrc, '..');
@@ -717,7 +719,7 @@ export function agentsSection(answers, scriptRel, scopeRel, machineId, roadmap, 
 - **分层布防**：\`${run('mailbox-watch.mjs')} ensure\` 幂等起 worker(不唤醒)。\`session-wait\`(默认)闭环=worker+受跟踪 wait：通知 ensure → 读批存计划 → ack → 按 nextAfterSequence 重挂 wait(刚 ack 用返回值)；交报告/结束回合前查 alive wait；wait 单租约。
 - **push/manual 不挂 wait**：会话内 wait 被拒 WATCH_WAIT_NOT_EXPECTED。push 收 \`[agentTeamWork 新任务推送]\` → \`pending --brief\`(或 pending) → 读任务书 → 存计划 → \`ack --notification <完整id>\` → 施工 → 原子报告 report/ → 结束回合；manual 手动 pending → 计划 → ack 轮询。
 - **ack**：already_acknowledged 已确认；superseded 读 supersededBy 显式 ack 新 id；伪造/未知 id 报 WATCH_ACK_MISMATCH。
-- **身份与命令**：执行树 \`${run('identity.mjs')} init --agent <花名>\`；跨树用主仓脚本与 --state-dir；执行者 --agent 优先、主脑禁传，主仓 cwd 传 --agent/--work-root。
+- **身份与命令**：执行树 \`${run('identity.mjs')} init --agent <花名>\`；跨树用主仓脚本与 --state-dir；执行者 --agent 优先、主脑禁传，主仓 cwd 传 --agent/--work-root；主脑 wake 为 push：不挂 wait，收推送主树 pending --mode report（无 --agent）→ 存计划→ack→复审合入归档→结束回合；补推主树 wake --mode report。
 - **成员 watcher 异常（主脑兜底）**：先 doctor/status/pending 查因，按成员 armed 闭环：缺 wait 仅 session-wait 恢复、push/manual 不催挂；无 blocker 缺 worker 先 ensure；push wake-blocked 修配置、push-failed 用 \`wake --agent <花名>\` 补推(只认 status==='pushed')；manual 提醒轮询。配置/身份/锁/状态损坏停恢复留现场上报、不盲重试。CU 桌面操作须用户单独授权(默认不含)：核花名/焦点/工作树后仅输入目标对话区，禁非目标 shell/编辑器；约 2 分钟或 3 次无进展退恢复卡；已提醒≠已恢复。`
     : `### 监控布防
 - **自动模式（默认）闭环 = 常驻 worker（ensure）+ 当前会话受跟踪 wait。** 启动 \`${run('mailbox-watch.mjs')} ensure\`（游离不唤醒）。
@@ -1711,7 +1713,7 @@ function buildInspectOutput(base) {
 const ANSWER_KEYS = new Set([
   'coordinator', 'executors', 'machine', 'host', 'remoteExecutors', 'subagents',
   'roadmap', 'transport', 'governanceProfile', 'extraGovernanceRules',
-  'commitAuthorized', 'createWorktrees',
+  'commitAuthorized', 'createWorktrees', 'wake',
 ]);
 
 function badAnswers(message) {
@@ -1869,6 +1871,17 @@ export function normalizeAnswers(raw, source = 'answers', options = {}) {
     }
     extraGovernanceRules = raw.extraGovernanceRules.map((item) => item.trim());
   }
+  const wake = {};
+  if (raw.wake !== undefined) {
+    if (!isPlainObject(raw.wake)) badAnswers('wake 必须是对象');
+    for (const [key, value] of Object.entries(raw.wake)) {
+      if (!AGENT_ID_RE.test(key)) badAnswers(`wake 含非法成员 key：${key}`);
+      if (value !== null && !isPlainObject(value)) {
+        badAnswers(`wake.${key} 必须是 wake 配置对象或 null`);
+      }
+      wake[key] = value === null ? null : cloneRaw(value);
+    }
+  }
   if (machine !== null && !MACHINE_ID_RE.test(machine)) {
     fail('INIT_BAD_MACHINE', `--machine ${machine} 不合法（${MACHINE_ID_RE}）`);
   }
@@ -1889,6 +1902,7 @@ export function normalizeAnswers(raw, source = 'answers', options = {}) {
     createWorktrees,
     governanceProfile,
     extraGovernanceRules,
+    wake,
     mode: options.mode ?? 'answers',
     explicit,
   };
@@ -1932,6 +1946,7 @@ function publicAnswers(answers) {
       ? { governanceProfile: answers.governanceProfile } : {}),
     ...(answers.extraGovernanceRules !== null && answers.extraGovernanceRules !== undefined
       ? { extraGovernanceRules: [...answers.extraGovernanceRules] } : {}),
+    ...(Object.keys(answers.wake ?? {}).length > 0 ? { wake: cloneRaw(answers.wake) } : {}),
   };
 }
 
@@ -2922,12 +2937,65 @@ function buildPlanInternal(base, answers, options = {}) {
     }
   }
 
+  const wakeOverrides = answers.wake ?? {};
+  const wakeTargetSegment = Array.isArray(nextRaw.agents)
+    ? null
+    : (Array.isArray(nextRaw.machines)
+      ? nextRaw.machines.find((m) => m && m.id === finalMachineId)
+      : null);
+  const localAgents = wakeTargetSegment
+    ? wakeTargetSegment.agents
+    : (Array.isArray(nextRaw.agents) ? nextRaw.agents : undefined);
+  const localSegmentHost = wakeTargetSegment ? wakeTargetSegment.host : (flatCoordinatorHost ?? answers.host);
+  const isLocalWakeTarget = (entry) => Boolean(entry) && (
+    entry.role === 'coordinator'
+    || (entry.role === 'executor'
+      && !(typeof entry.host === 'string' && hostKey(entry.host) !== hostKey(localSegmentHost)))
+  );
+  const backfillNormalizedWake = (targetRaw, validatedConfig) => {
+    const ids = Object.keys(wakeOverrides);
+    if (!ids.length || !targetRaw) return;
+    const validAgents = Array.isArray(validatedConfig.agents)
+      ? validatedConfig.agents
+      : (validatedConfig.machines ?? []).find((m) => m && m.id === finalMachineId)?.agents ?? [];
+    const rawList = Array.isArray(targetRaw.agents)
+      ? targetRaw.agents
+      : (targetRaw.machines ?? []).find((m) => m && m.id === finalMachineId)?.agents ?? [];
+    for (const id of ids) {
+      const rawEntry = rawList.find((e) => e && e.id === id);
+      if (!rawEntry) continue;
+      if (wakeOverrides[id] === null) {
+        delete rawEntry.wake;
+      } else {
+        const validEntry = validAgents.find((e) => e && e.id === id);
+        if (validEntry?.wake) rawEntry.wake = cloneRaw(validEntry.wake);
+      }
+    }
+  };
+  if (Object.keys(wakeOverrides).length > 0) {
+    if (!Array.isArray(localAgents)) badAnswers('wake 无法定位本机目标名册段');
+    const localAgentsBeforeWake = JSON.stringify(localAgents);
+    for (const [id, wakeVal] of Object.entries(wakeOverrides)) {
+      const entry = localAgents.find((e) => e && e.id === id);
+      if (!entry) badAnswers(`wake.${id} 不在本机目标名册段`);
+      if (!isLocalWakeTarget(entry)) {
+        badAnswers(`wake.${id} 只能配置本机 coordinator 或本机固定 executor`);
+      }
+      if (wakeVal === null) delete entry.wake;
+      else entry.wake = cloneRaw(wakeVal);
+    }
+    if (JSON.stringify(localAgents) !== localAgentsBeforeWake && rosterAction === 'kept') {
+      rosterAction = 'merged';
+    }
+  }
+
   let finalConfig = existingConfig;
   if (configInternal.status === 'missing') {
     try {
       finalConfig = validateTeamworkConfig(nextRaw, configInternal.path);
       prospectiveRaw = nextRaw;
       changed = true;
+      backfillNormalizedWake(prospectiveRaw, finalConfig);
     } catch (error) {
       addBlocker('INIT_CONFIG_INVALID', `待写入名册未通过校验，未修改任何文件：${error.message ?? error}`);
     }
@@ -2937,6 +3005,7 @@ function buildPlanInternal(base, answers, options = {}) {
       prospectiveRaw = nextRaw;
       changed = true;
       if (configAction === 'kept') configAction = force ? 'merged' : 'updated';
+      backfillNormalizedWake(prospectiveRaw, finalConfig);
     } catch (error) {
       addBlocker('INIT_CONFIG_INVALID', `待写入名册未通过校验，未修改任何文件：${error.message ?? error}`);
     }
@@ -3186,6 +3255,10 @@ function buildPlanInternal(base, answers, options = {}) {
     if (wakePlan.hasPush) wakeNotes.push('push（codex-queue / command-argv 等驱动）成员 ensure 后无需挂 wait，走队列推送唤醒：收到推送先跑 pending（或 pending --brief）取完整 id/任务书 → 读任务书全文 → 保存计划 → ack → 施工 → 原子报告 → 结束回合');
     if (wakePlan.hasManual) wakeNotes.push('manual-pending 成员 ensure 后不挂 wait，手动 pending → 保存计划 → ack 轮询');
     wakeNotes.push('session-wait 成员仍需在会话里挂受跟踪的 wait 才算布防完成');
+    const mainCoordinatorKind = resolveWakeKind(finalConfig, 'report', finalCoordinator);
+    if (WAKE_KIND_META[mainCoordinatorKind]?.category === 'push') {
+      wakeNotes.push('主脑自身为 push：不挂 wait，收到报告推送在主树 pending --mode report（不带 --agent）→ 存计划 → ack → 复审合入；失败补推主树 wake --mode report');
+    }
     nextActions.push(`主脑布防：node ${scriptsRel}/mailbox-watch.mjs ensure（幂等；事件退出自动继任）——${wakeNotes.join('；')}`);
   } else {
     nextActions.push(`主脑布防：node ${scriptsRel}/mailbox-watch.mjs ensure（幂等；事件退出自动继任）——ensure 只拉起常驻 worker，还需在会话里挂受跟踪的 wait 才算布防完成`);

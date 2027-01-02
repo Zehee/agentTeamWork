@@ -41,15 +41,16 @@
   输出并退出。收到通知后先 ensure，接住整批并保存计划/TODO，再 ack，随后以 ack 返回的 `nextAfterSequence` 重新 wait。
   人工 `pending` 轮询模式不挂 `wait`，按 pending → 保存计划 → ack 闭环，`worker-only` 属预期（未声明 `wake` 的旧约定）。
 - **唤醒通道分层（名册 agent 的 `wake.kind`，`WAKE_KIND_META` 单一事实源）**：省略 `wake` 等价 `session-wait`；
-  `codex-queue`（push，仅 `executor`，必填全仓唯一 `threadId`；可选 `binaryPath`（建议留空自动解析）/`extraArgs`（安全黑名单）/`timeoutMs`/`minIntervalMs`）；`command-argv`（push，受控 argv 模板，仅 `executor`，必填显式 `binaryPath`/`argvTemplate`/token `threadId`）；
+  `codex-queue`（push，`executor`（task）与 `coordinator`（report）可配，必填全仓唯一 `threadId`；可选 `binaryPath`（建议留空自动解析）/`extraArgs`（安全黑名单）/`timeoutMs`/`minIntervalMs`）；`command-argv`（push，受控 argv 模板，`executor`（task）与 `coordinator`（report）可配，必填显式 `binaryPath`/`argvTemplate`/token `threadId`）；
   `manual-pending`（只允许 `kind`；`executor`/`coordinator` 可声明）；`subagent` 禁配 `wake`，校验细则见 `docs/protocol.md` §5。
 - **push 与 manual-pending 成员不挂也不运行 `wait`**（该模式 `wait` 会被拒并返回 `WATCH_WAIT_NOT_EXPECTED`）：
   push 布防 = worker `ensure` + `doctor` 该成员 `push-armed`（`armed:true`、`waitExpected:false`），无需会话 `wait`；
   收到 `[agentTeamWork 新任务推送]` 后：先运行 `pending`（或 `pending --brief`）取完整批次 `id` 与任务书 `file`
   → 读任务书全文 → 保存计划 → 对已读批次 `ack --notification <完整id>` → 按任务书施工与 `gate-lock` 验收 → 原子 `os.replace` 交报告到主仓 `report/`
-  → 正常结束回合不挂 `wait`。推送只是叫醒铃（queued ≠ consumed，休眠/断网恢复后队列自消费）；改 `wake` 须按 `stop --agent` → 编辑名册
+  → 正常结束回合不挂 `wait`。主脑 report push 同规：收到 `[agentTeamWork 新报告推送]` → 在主树运行 `pending --mode report`（不带 `--agent`）→ 读报告全文 → 保存计划 → `ack --notification <完整id>` → 复审合入归档 → 结束回合不挂 `wait`。
+  推送只是叫醒铃（queued ≠ consumed，休眠/断网恢复后队列自消费）；改 `wake` 须按 `stop --mode report`（主脑）/`stop --agent <花名>`（执行者）→ 编辑名册
   → `init` → commit 配置与 AGENTS → `ensure` 顺序，否则旧文案会催挂 `wait`。`wake-blocked` 修配置/核对 `threadId`，
-  `push-failed` 用 `mailbox-watch.mjs wake --agent <花名>` 补推（只认 `status==='pushed'`，不盲轮询）；
+  `push-failed` 执行者用 `mailbox-watch.mjs wake --agent <花名>` 补推（主脑在主树运行 `mailbox-watch.mjs wake --mode report`，不带 `--agent`；只认 `status==='pushed'`，不盲轮询）；
   显式声明 `manual-pending` 后 `doctor` 报 `manual-armed`（不再 `worker-only`），按 pending → 保存计划 → ack 轮询，不挂 `wait`。
 - **自动模式（`session-wait`）结束回合 / 交报告前必检**：在本轮回复结束前，确认会话任务列表里有一条正在运行的
   `mailbox-watch.mjs wait --after-sequence <已处理序号>`；刚处理完通知时必须用刚 ack 批次返回的
@@ -69,8 +70,8 @@
 - **本机成员 watcher 异常兜底闭环（主脑负责）**：先用 `doctor --json` 与 `status`/`pending`
   按 `mode + agent` 诊断，各模式以 `doctor` 该成员 `armed` 为闭环判据；`session-wait` 缺 alive `wait` 才触发会话恢复，
   `push`/`manual` 缺 `wait` 不触发恢复也不催挂 `wait`（`push` 另有 `wake-blocked`/`push-failed` 通道告警，`manual` 看 pending 积压）。
-  无 blocker 的 worker 缺失先 `ensure`；`push` 通道 `wake-blocked` 修配置/核对 `threadId`，`push-failed` 用
-  `mailbox-watch.mjs wake --agent <花名>` 补推（判 `status==='pushed'`）；`manual` 积压提醒人工轮询。仅在用户单独明确授权
+  无 blocker 的 worker 缺失先 `ensure`；`push` 通道 `wake-blocked` 修配置/核对 `threadId`，`push-failed` 执行者用
+  `mailbox-watch.mjs wake --agent <花名>` 补推（主脑在主树 `mailbox-watch.mjs wake --mode report`，不带 `--agent`；判 `status==='pushed'`）；`manual` 积压提醒人工轮询。仅在用户单独明确授权
   桌面 GUI 自动化后（「全部默认」与初始化总授权均不包含），可用 Computer Use 或同等看屏+键鼠能力
   定位该成员已有会话，按模式提醒：自动模式（session-wait）`ensure` → 读取 pending 整批并保存计划后 `ack`
   → 以 ack 返回的 `nextAfterSequence` 重挂当前会话受跟踪 `wait`；人工模式 `ensure` → pending → 保存计划 → ack

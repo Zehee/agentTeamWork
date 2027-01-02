@@ -5,6 +5,8 @@
 > 前置事实：v0.7.0 已正式发版（tag `v0.7.0` @ commit `4d7c87fc0a6e85eb201fd3e468a3a2294d6fe1b4`，GitHub Release 已建，`test.yml` run `53166996141` 六矩阵含 `macos-15-intel` Node 18/24 全 `success`）。
 > 用户拍板顺序：先把 v0.7.0 收敛发版 → **另起独立文档做 v0.7.1 泛化设计收敛并派审** → 实现优化、代码评审闭合、四套件与 GitHub 六矩阵（含 macOS Node 18/24）CI 全绿后发版 `v0.7.1`。
 > 与既有文档关系：不修改 `docs/anti-accumulation-design.md` 与 `docs/wake-channels-design.md` 的历史定稿正文；本文件是 v0.7.1 的唯一设计事实源，落地后现行运行契约同步登记到 `docs/protocol.md` 并在 `docs/wake-channels-design.md` 以「顶部演进注记 + 文末 v0.7.1 注记节」方式标注。
+>
+> **v0.8.0 演进注记**：自 v0.8.0 起按 `docs/coordinator-push-design.md` 修订 §2「不放开主脑 push」的历史非目标——主脑 `coordinator`（`report` 域）在名册显式声明已注册 push 驱动时可配置 push 唤醒（缺省仍 `session-wait`）；`bind-wake`/`probe-wake` 在 v0.8.0 仍仅服务本机 `executor`（主脑换层按 `docs/protocol.md` §5 主脑换层 SOP）。下文历史正文保留不动，现行契约以 `docs/protocol.md` 与 `docs/coordinator-push-design.md` 为准。
 
 ---
 

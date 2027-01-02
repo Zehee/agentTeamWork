@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/badge/license-MIT-6366F1.svg?style=flat)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%E2%89%A518-22D3EE.svg?style=flat&logo=nodedotjs&logoColor=white)](#mechanisms)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-FBBF24.svg?style=flat)](#features)
-[![Tests](https://img.shields.io/badge/tests-513%20passed-22C55E.svg?style=flat)](#verification)
+[![Tests](https://img.shields.io/badge/tests-528%20passed-22C55E.svg?style=flat)](#verification)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-8E9BD0.svg?style=flat)](#)
 [![Tag](https://img.shields.io/github/v/tag/Zehee/agentTeamWork?label=tag&color=6366F1&style=flat)](https://github.com/Zehee/agentTeamWork/tags)
 
@@ -61,12 +61,13 @@ agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报
 
 **适合你，如果：** 你有多个 Agent 会话、多台机器要并行改同一个仓库；你要每一次派单、每一份报告、每一条命令证据都留在 Git 里可审计；你不接受「Agent 说它做完了」这种自述。
 
-> 从一个真实电商中台项目的多 Agent 协作实践中提炼而来。全部机制经 **513 项端到端测试**实测：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次、同名工作树，预期全部被显式拒绝。
+> 从一个真实电商中台项目的多 Agent 协作实践中提炼而来。全部机制经 **528 项端到端测试**实测：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次、同名工作树，预期全部被显式拒绝。
 
 <a id="whats-new"></a>
 
-## 🆕 当前版本：v0.7.1
+## 🆕 当前版本：v0.8.0
 
+- **v0.8.0 · 主脑 report push 与初始化提前选信道**：`coordinator` 在名册显式声明 push 驱动（`codex-queue`/`command-argv`）时，报告投递后自动推送 3 行短指针唤醒主脑（主树 `pending --mode report`，不带 `--agent`；纯归档等非动作新批次免 ack 不推）；`init --answers` 支持顶层 `wake` 映射，Runbook 写盘前一次定好主脑与成员信道并写入名册（分层 AGENTS 与布防提示同步主脑 push 规则）；新增主树手动补推 `wake --mode report` 与 `codex-queue --resume` 假成功的 `WAKE_RESUME_FAILED` 识别；`bind-wake`/`probe-wake` 仍仅面向本机执行者（主脑换层按协议 §5 主脑换层 SOP）。
 - **v0.7.1 · 泛化推送后端与主脑选层**：push 从 Codex 专属扩展为内置驱动白名单——保留 `codex-queue`，新增 `command-argv`（显式绝对 `binaryPath` + 受控 `argvTemplate`，始终 `shell:false`）接入其它支持 CLI 投递的智能体；新增严格只读探测 `probe-wake` 与显式绑定/换层 `bind-wake [--restart]`（成员自报端点、互锁校验、自动同步 AGENTS 受管段）。
 - **v0.7.0 · 长程抗信息堆积**：push 指针精简为批次 id/序号 + 一行 `pending` 命令；新增 `pending --brief` 三问视图与 `fresh` 变化标记、`ensure.nextAction`、`status.lastAck`；`chain-status` / `doctor` 默认紧凑行动文本（`--json` 全量不变）；新增运行态安全清理 `gc` 与热路径减负。
 - **v0.6.0 · 唤醒通道分层**：名册 `wake.kind` 支持 `session-wait`（默认，`worker` + 会话 `wait`）、`codex-queue`、`manual-pending`（v0.7.1 增 `command-argv`）；push / manual 成员不挂 `wait`，推送失败不自动降级挂 `wait`。
@@ -95,12 +96,12 @@ agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报
 <td>🗺️ <b>路线治理（可选）</b><br>三层路线模型（大事项/里程碑/事项）+ 任务坐标三行 + 双轴事项态 + open_questions 闸；机检可直接挂上门禁。</td>
 </tr>
 <tr>
-<td>🔔 <b>分层唤醒与选层</b><br>四种 <code>wake.kind</code>：<code>session-wait</code>（worker + <code>wait</code>）、<code>codex-queue</code> / <code>command-argv</code> 推送唤醒、<code>manual-pending</code> 手动轮询；<code>probe-wake</code> 只读建议，<code>bind-wake</code> 显式换层。</td>
+<td>🔔 <b>分层唤醒与选层</b><br>四种 <code>wake.kind</code>：<code>session-wait</code>（worker + <code>wait</code>）、<code>codex-queue</code> / <code>command-argv</code> 推送唤醒（执行者 task 与主脑 report 均可配，<code>subagent</code> 禁配；主脑报告推送后主树 <code>pending --mode report</code> 复审合入）、<code>manual-pending</code> 手动轮询；<code>probe-wake</code> 只读建议，<code>bind-wake</code> 仅本机执行者显式换层（主脑换层按协议 §5 SOP）。</td>
 <td>🪶 <b>长程抗信息堆积</b><br>最小推送指针 + <code>pending --brief</code> 三问视图 + <code>fresh</code> 变化标记；<code>chain-status</code> / <code>doctor</code> 默认紧凑行动视图，<code>gc</code> 安全清理运行态残留。</td>
 </tr>
 <tr>
 <td>⚙️ <b>零依赖开箱即用</b><br>仅 Node ≥ 18 内置模块 + git；<code>init</code> 一条命令接入目标仓库，运行所需框架副本随仓分发、仓内自洽。</td>
-<td>🧪 <b>测试即契约</b><br>513 项端到端测试：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次，预期全部显式拒绝。</td>
+<td>🧪 <b>测试即契约</b><br>528 项端到端测试：临时仓真跑（不是 mock）+ 故障注入——破坏身份、删锁文件、伪造轮次，预期全部显式拒绝。</td>
 </tr>
 </table>
 
@@ -156,7 +157,7 @@ agentTeamWork 把多 Agent 协作压缩成一句话：**任务书是文件，报
 | 主脑机器绑定 | 所有主脑入口 | 主脑只能是负责人机器上的那个 agent，强制核验 |
 | 本机身份 | `identity.mjs` | 跨机器布局用身份文件声明「这棵树是谁」 |
 | 版本化信箱 | `mailbox-watch.mjs` + `lib/task-protocol.mjs` | R/v/cancel + 非合同 notice；快照差分 + 综合列表 + 幂等 ack（返回 `nextAfterSequence`，`status`/`pending` 即时隐藏已落盘 ack 批次）+ 自动继任；`pending --brief` 紧凑三问视图、`ensure.nextAction`、`status.lastAck`；`task_appended` 显式 `schedulable` 与归档 `actionHint`；换代交接走显式状态机 |
-| 分层唤醒 | `lib/wake.mjs` + `lib/wake-drivers.mjs` + `mailbox-watch.mjs` | `wake.kind` 四种模式；push 内置白名单驱动、`shell:false`、先 confirm 落盘后推送、账本去重/限流/短锁与 `config_changed` 拒推；`probe-wake` 只读探测、`bind-wake` 加锁换层并同步 AGENTS、`wake --agent` 手动补推 |
+| 分层唤醒 | `lib/wake.mjs` + `lib/wake-drivers.mjs` + `mailbox-watch.mjs` | `wake.kind` 四种模式；push 内置白名单驱动、`shell:false`、先 confirm 落盘后推送、账本去重/限流/短锁与 `config_changed` 拒推；主脑 `report` 域显式配 push 后自动推 3 行报告指针（无 `--agent`），纯归档等非动作新批次免 ack 不推；`probe-wake` 只读探测、`bind-wake` 加锁换层并同步 AGENTS（均仅本机执行者）；补推执行者 `wake --agent`、主脑主树 `wake --mode report` |
 | 换基 | `worktree-sync.mjs` | 只接受 SHA；活跃任务/脏树/未合入/缺失或同名树一律阻塞；与链推导共用 `chain.blocking` 单一事实源 |
 | 门禁互斥 | `gate-lock.mjs` | 同机跨树一把锁；活性通道 + token 握手；`--wait` 等待预算与 `--max-hold-seconds` 自我超时杀整棵进程树；`script_sha` 与 `gate.history.jsonl` 旁路审计 |
 | 状态推导 | `chain-status.mjs` | 信箱即状态；`blocking` 显式导出活跃异常、同基名多执行者活跃收件人判阻断；默认紧凑文本折叠纯归档链（`--active` / `--compact-warnings` / `--json` 查全量明细），纯归档历史仅作审计 |
@@ -193,13 +194,13 @@ Git 边界由计划显式表达：`init` 只生成文件与计划，`commitPaths
 
 运行时的身份与布防也分层：执行树用 `.teamwork-identity.json` 声明「这棵树是谁」；`ensure` 维持常驻 worker，
 当前会话的受跟踪 `wait` 负责唤醒，两者齐全才是自动布防闭环。`worker-only` 对默认 `session-wait` 表示未完全布防（对 push / `manual-pending` 属预期，按各自 `armed` 判定），
-名册可选 `wake.kind` 分层唤醒通道：默认 `session-wait`（上述 worker + `wait`）；push 驱动（`codex-queue` 走 `codex queue` 队列推送、`command-argv` 走显式绝对 `binaryPath`+受控 `argvTemplate`，均仅执行者）由常驻 worker 投递确认后推送唤醒固定会话、成员侧不挂 `wait`，`manual-pending`（执行者/主脑）手动 `pending` → `ack` 轮询不挂 `wait`（两者会话内挂 `wait` 会被 `WATCH_WAIT_NOT_EXPECTED` 拒绝），闭环以 `doctor` 的 `push-armed`/`manual-armed`（`armed:true`）为准，推送失败可用 `mailbox-watch.mjs wake --agent <花名>` 补推（配置与预检见 `docs/protocol.md` §5），
+名册可选 `wake.kind` 分层唤醒通道：默认 `session-wait`（上述 worker + `wait`）；push 驱动（`codex-queue` 走 `codex queue` 队列推送、`command-argv` 走显式绝对 `binaryPath`+受控 `argvTemplate`；`executor`（task）与 `coordinator`（report）均可配，`subagent` 禁配）由常驻 worker 投递确认后推送唤醒固定会话、成员侧不挂 `wait`（主脑 report push 收推送后在主树 `pending --mode report` 复审合入；Codex 桌面版自动收报告还需桌面运行、线程已加载且队列无积压，未满足时选 `manual-pending` 过渡），`manual-pending`（执行者/主脑）手动 `pending` → `ack` 轮询不挂 `wait`（两者会话内挂 `wait` 会被 `WATCH_WAIT_NOT_EXPECTED` 拒绝），闭环以 `doctor` 的 `push-armed`/`manual-armed`（`armed:true`；`push-armed` 仅表示通道就绪）为准，推送失败可补推（执行者 `mailbox-watch.mjs wake --agent <花名>`、主脑主树 `mailbox-watch.mjs wake --mode report` 不带 `--agent`；配置与预检见 `docs/protocol.md` §5），
 `doctor` 的 `summary.ok` 仅在无行动 warning/error 时为 true（纯归档审计在 `auditNotes` / `auditNotesCount` 中透明保留，默认不影响退出码；`--audit` 可升级为告警）。
 默认 watcher 状态目录是 `<主仓>/<config.stateDir>/mailbox-watch`；执行者显式 `--agent` 优先于身份文件，主脑身份只能由主树/身份文件解析。
 
-主脑选层与显式换层走 `mailbox-watch.mjs probe-wake`（严格只读的选层探测：看本机可用 push 驱动、`advisory` 建议与 `switchPreview` 互锁 blockers，不发试推、不改名册）
+**本机执行者**的选层与显式换层走 `mailbox-watch.mjs probe-wake`（严格只读的选层探测：看本机可用 push 驱动、`advisory` 建议与 `switchPreview` 互锁 blockers，不发试推、不改名册，只列本机执行者不含主脑）
 → 成员在自己会话自报 `threadId`（不按最新文件猜）→ `mailbox-watch.mjs bind-wake --agent <花名> --kind <kind> [--thread-id <ID>] [--binary-path <绝对路径|auto>] [--argv-template '<JSON数组>'] [--extra-args '<JSON数组>'] [--restart]`
-（只改本机名册槽位，自动做预检/互锁并按需同步 `AGENTS.md`；涉及 push 且 worker 在跑须加 `--restart`，先停后写再启）。push 失败不自动降级挂 `wait`，worker 也不会自动升降层；
+（只改本机名册槽位，自动做预检/互锁并按需同步 `AGENTS.md`；涉及 push 且 worker 在跑须加 `--restart`，先停后写再启）。**主脑 `report` 域换层不用 `bind-wake`**，按 `docs/protocol.md` §5 主脑换层 SOP（停旧 `wait` → `stop --mode report` → 改 `wake` → 用仓内 `init.mjs --plan --answers` / `--yes --answers`（含本机 `host`）重跑同步 AGENTS → 路径限定 commit → `ensure --mode report` + `doctor` 验收）。push 失败不自动降级挂 `wait`，worker 也不会自动升降层；
 `status`/`pending` 默认 JSON 不变，`doctor --json` 的 push `wake` 摘要新增 `targetCheck`/`targetVerified`，以区分 `codex-queue` 文件系统精确预检与 `command-argv` 仅格式预检。
 
 下游项目治理规则无需再 patch `init.mjs`：`teamwork.config.json`（或 `--answers`）支持 `governanceProfile: "default" | "review-strict"`
@@ -308,14 +309,14 @@ POSIX 按独立进程组（含 SIGHUP/SIGQUIT 转发）、Windows 按进程树�
 |---|---|---|
 | `smoke.mjs` | 251 | 身份 / 监控 / 锁 / 换基 / 链状态 / init / roadmap / fail-closed |
 | `lifecycle.test.mjs` | 17 | 版本更新 / notice 生命周期 / 取消 / 归档 / 快照 / ack / 自动继任 / 异步收信 |
-| `watcher-review.test.mjs` | 161 | 通知可见性 / ack 游标 / 排队与撤回后报告分类 / `--work-root` 身份解耦 / 并发 wait 租约接管 / 扫描竞态 / presence / 交接状态机 / wake 决策与短锁互斥 / `probe-wake` / `bind-wake` 与紧凑视图契约 |
-| `integration-review.test.mjs` | 84 | roadmap / init（治理 profile 与标记安全）/ chain blocking / doctor 审计 / gate-lock 超时与历史 / mailbox-task 撤回归档 / 推送通道 doctor 与手动/自动 wake 端到端 / 驱动泛化与 `bind-wake` 端到端 / 发布一致性 |
+| `watcher-review.test.mjs` | 170 | 通知可见性 / ack 游标 / 排队与撤回后报告分类 / `--work-root` 身份解耦 / 并发 wait 租约接管 / 扫描竞态 / presence / 交接状态机 / wake 决策与短锁互斥 / `probe-wake` / `bind-wake` / report 主脑推送与免 ack 状态机 |
+| `integration-review.test.mjs` | 90 | roadmap / init（治理 profile、`answers.wake` 提前选层与标记安全）/ chain blocking / doctor 审计 / gate-lock 超时与历史 / mailbox-task 撤回归档 / 推送通道 doctor 与手动/自动 wake 端到端 / 驱动泛化、主脑 `wake --mode report` 与 `bind-wake` 端到端 / 发布一致性 |
 
 ```bash
 node scripts/test/smoke.mjs              # 251 例端到端冒烟
 node --test scripts/test/lifecycle.test.mjs        # 17 例生命周期
-node --test scripts/test/watcher-review.test.mjs   # 161 例 watcher 审查回归
-node --test scripts/test/integration-review.test.mjs   # 84 例集成审查回归
+node --test scripts/test/watcher-review.test.mjs   # 170 例 watcher 审查回归
+node --test scripts/test/integration-review.test.mjs   # 90 例集成审查回归
 ```
 
 临时仓真跑（不是 mock），含故障注入：破坏身份、删锁文件、伪造轮次、同名工作树等，
@@ -331,7 +332,7 @@ node --test scripts/test/integration-review.test.mjs   # 84 例集成审查回�
 |---|---|
 | [`docs/protocol.md`](docs/protocol.md) | 协作协议正文（规则唯一事实源；§5 含 `wake` schema、`probe-wake` / `bind-wake`、`gc` 完整契约） |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本变更记录（v0.7.1 / v0.7.0 / v0.6.0 等完整变更、兼容性与升级说明） |
-| [`docs/agent-onboarding.md`](docs/agent-onboarding.md) | 一次性初始化短手册（Runbook）：仅被任命为主脑的 AI 在首次接入时读取执行，覆盖 inspect → plan → apply → commitCommands 路径限定提交/结构化建树 → 布防（含主脑 `probe-wake` → `bind-wake` 选层）→ `doctor --json` 验收 |
+| [`docs/agent-onboarding.md`](docs/agent-onboarding.md) | 一次性初始化短手册（Runbook）：仅被任命为主脑的 AI 在首次接入时读取执行，覆盖 inspect → plan → apply → commitCommands 路径限定提交/结构化建树 → 布防（含执行者 `probe-wake` → `bind-wake` 选层与主脑换层 SOP）→ `doctor --json` 验收 |
 | [`.github/workflows/test.yml`](.github/workflows/test.yml) | CI：`pull_request` 与 `push main` 上三 OS × Node 18/24 矩阵运行四套测试，只读权限、无发布/提交步骤 |
 | [`docs/wake-backend-generalization-design.md`](docs/wake-backend-generalization-design.md) | v0.7.1 泛化 push 驱动白名单（`command-argv`）、`probe-wake` / `bind-wake` 与 `config_changed` 设计契约 |
 | [`docs/wake-channels-design.md`](docs/wake-channels-design.md) | 唤醒通道分层与 Codex 队列推送设计契约（含 v0.7.1 演进注记） |

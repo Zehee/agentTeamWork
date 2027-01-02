@@ -213,6 +213,39 @@ export function decideAutoWake({
   };
 }
 
+const REPORT_WAKE_WORK_ACTIONS = Object.freeze([
+  'new_report', 'report_appended', 'report_reopened', 'report_updated', 'report_rework',
+]);
+
+export function isReportActionableEvent(item) {
+  return Boolean(item && (
+    REPORT_WAKE_WORK_ACTIONS.includes(item.action)
+    || item.action === 'cancel_requested'
+    || item.abnormal === true
+  ));
+}
+
+export function isReportNonActionableDelivery(event) {
+  const fresh = Array.isArray(event?.freshEvents) ? event.freshEvents : [];
+  return Boolean(
+    event && typeof event === 'object'
+    && event.isRetry !== true
+    && !event.previousPending
+    && fresh.length > 0
+    && fresh.every((item) => !isReportActionableEvent(item)),
+  );
+}
+
+export function decideReportAutoWake({ event, previousHasRecord = true } = {}) {
+  const allEvents = Array.isArray(event?.events) ? event.events : [];
+  const freshEvents = Array.isArray(event?.freshEvents) ? event.freshEvents : [];
+  const srcEvents = (event?.previousPending && previousHasRecord === true) ? freshEvents : allEvents;
+  const shouldPush = srcEvents.some(isReportActionableEvent);
+  return shouldPush
+    ? { decision: 'push', reason: 'report_work', targetFiles: [], nextSuppressionEntries: [] }
+    : { decision: 'skip', reason: 'report_no_actionable_event', targetFiles: [], nextSuppressionEntries: [] };
+}
+
 /** 记录 `lastSpawnAt` 传递不变量：收集所有有限候选时间戳取最大值。 */
 export function mergeLastSpawnAt(prevRecord, newSpawnAt) {
   const candidates = [];
@@ -758,8 +791,13 @@ export function completePushAttempt({
           currentStatus: record?.status ?? null,
         };
       }
-      const ok = outcome.rc === 0 && !outcome.timedOut && !outcome.spawnError;
-      const errorCode = outcome.timedOut ? 'WAKE_TIMEOUT' : (!ok ? 'WAKE_SPAWN_FAILED' : null);
+      const resumeRejected = outcome.rc === 0 && !outcome.timedOut && !outcome.spawnError
+        && typeof outcome.stderrTail === 'string'
+        && outcome.stderrTail.includes('could not resume thread');
+      const ok = outcome.rc === 0 && !outcome.timedOut && !outcome.spawnError && !resumeRejected;
+      const errorCode = resumeRejected
+        ? 'WAKE_RESUME_FAILED'
+        : (outcome.timedOut ? 'WAKE_TIMEOUT' : (!ok ? 'WAKE_SPAWN_FAILED' : null));
       const nextRecord = {
         ...record,
         status: ok ? 'ok' : 'failed',
@@ -1371,7 +1409,7 @@ export function createDefaultRunner(options = {}) {
 export function buildPointerText({
   agentId, watchScriptAbsPosix, watchStateDirPosix, workRootPosix,
   passthroughText = '', targetFiles = [], directory = '', notificationId = '',
-  totalTargetCount = null, sequence = null,
+  totalTargetCount = null, sequence = null, mode = 'task',
 } = {}) {
   const passthrough = typeof passthroughText === 'string' && passthroughText !== ''
     ? ` ${passthroughText}`
@@ -1381,6 +1419,12 @@ export function buildPointerText({
   const workRoot = toPosixPath(workRootPosix);
   const seq = Number.isInteger(sequence) ? sequence : '-';
   const lines = [];
+  if (mode === 'report') {
+    lines.push(`[agentTeamWork 新报告推送] id=${notificationId || '-'} seq=${seq}`);
+    lines.push(`node "${script}" pending --mode report --state-dir "${stateDirPosix}" --work-root "${workRoot}"${passthrough}`);
+    lines.push('以 pending 输出为准，按 AGENTS 流程 ack 后复审合入。');
+    return lines.join('\n');
+  }
   lines.push(`[agentTeamWork 新任务推送] id=${notificationId || '-'} seq=${seq}`);
   lines.push(`node "${script}" pending --mode task --agent ${agentId} --state-dir "${stateDirPosix}" --work-root "${workRoot}"${passthrough}`);
   lines.push('以 pending 输出为准，按 AGENTS 流程 ack 后施工交报告。');
@@ -1432,9 +1476,9 @@ async function runWakeHookInner(options) {
   const agentRecord = (options.agent && typeof options.agent === 'object')
     ? options.agent
     : (config ? agentById(config, agentId) : null);
-  const wake = agentRecord?.wake ?? null;
-  const kind = wake?.kind ?? 'session-wait';
-  if (mode !== 'task' || WAKE_KIND_META[kind]?.category !== 'push') {
+  const wake = (agentRecord?.wake ?? (config ? agentById(config, agentId)?.wake : null)) ?? {};
+  const kind = config ? resolveWakeKind(config, mode, agentId) : (wake.kind || 'session-wait');
+  if (WAKE_KIND_META[kind]?.category !== 'push') {
     return { result: 'ignored', reason: 'not_push' };
   }
   const driver = getWakeDriverForKind(kind);
@@ -1466,9 +1510,17 @@ async function runWakeHookInner(options) {
     return { result: 'skipped', reason: 'stop_requested' };
   }
 
-  // 2. 压制表
-  const suppression = readSuppressionEntries(watchStateDir, mode, agentId, { fsImpl });
+  // 2. 压制表（report 主脑不使用压制表，不读不写文件）
+  const suppression = mode === 'task'
+    ? readSuppressionEntries(watchStateDir, mode, agentId, { fsImpl })
+    : { entries: [], corrupt: false };
   const oldSuppression = suppression.entries;
+  const persistSuppression = (replace, nextList) => {
+    if (mode !== 'task') return true;
+    return replace
+      ? saveReplace(watchStateDir, mode, agentId, nextList, { fsImpl })
+      : saveMergeKeep(watchStateDir, mode, agentId, oldSuppression, nextList, { fsImpl });
+  };
   if (suppression.corrupt) {
     try {
       console.error(`wake_warning=WAKE_SUPPRESSION_CORRUPT:${toPosixPath(wakeSuppressionPathFor(watchStateDir, mode, agentId))}`);
@@ -1498,9 +1550,9 @@ async function runWakeHookInner(options) {
   }
 
   // 4. 纯函数决策
-  const decision = decideAutoWake({
-    event, suppressionEntries: oldSuppression, now, previousHasRecord,
-  });
+  const decision = mode === 'report'
+    ? decideReportAutoWake({ event, previousHasRecord })
+    : decideAutoWake({ event, suppressionEntries: oldSuppression, now, previousHasRecord });
   const triggerReason = event.isRetry ? 'retry_unrecorded' : decision.reason;
   const detailFallback = suppression.corrupt ? 'suppression_corrupt' : null;
   const auditBase = {
@@ -1530,7 +1582,7 @@ async function runWakeHookInner(options) {
     let outcome;
     try {
       outcome = (() => {
-        let okSup = saveReplace(watchStateDir, mode, agentId, decision.nextSuppressionEntries, { fsImpl });
+        let okSup = persistSuppression(true, decision.nextSuppressionEntries);
         let errorCode = null;
         if (okSup) {
           try {
@@ -1603,7 +1655,7 @@ async function runWakeHookInner(options) {
 
   const lockRes = acquirePushMutex(watchStateDir, mode, agentId, { maxWaitMs: 0, fsImpl, hooks });
   if (!lockRes.ok) {
-    saveMergeKeep(watchStateDir, mode, agentId, oldSuppression, decision.nextSuppressionEntries, { fsImpl });
+    persistSuppression(false, decision.nextSuppressionEntries);
     appendWakeAudit({
       watchStateDir,
       entry: {
@@ -1725,7 +1777,7 @@ async function runWakeHookInner(options) {
     return { action: 'abort_config_changed', result: 'ignored', reason: 'config_changed' };
   }
   if (action.type === 'throttled') {
-    saveMergeKeep(watchStateDir, mode, agentId, oldSuppression, decision.nextSuppressionEntries, { fsImpl });
+    persistSuppression(false, decision.nextSuppressionEntries);
     appendWakeAudit({
       watchStateDir,
       entry: {
@@ -1745,7 +1797,7 @@ async function runWakeHookInner(options) {
     };
   }
   if (action.type === 'write_failed') {
-    saveMergeKeep(watchStateDir, mode, agentId, oldSuppression, decision.nextSuppressionEntries, { fsImpl });
+    persistSuppression(false, decision.nextSuppressionEntries);
     appendWakeAudit({
       watchStateDir,
       entry: {
@@ -1759,7 +1811,7 @@ async function runWakeHookInner(options) {
     return { action: 'write_failed', result: 'failed', reason: decision.reason, errorCode: action.code };
   }
   if (action.type === 'precheck_failed') {
-    saveMergeKeep(watchStateDir, mode, agentId, oldSuppression, decision.nextSuppressionEntries, { fsImpl });
+    persistSuppression(false, decision.nextSuppressionEntries);
     appendWakeAudit({
       watchStateDir,
       entry: {
@@ -1781,13 +1833,14 @@ async function runWakeHookInner(options) {
     agentId,
     watchScriptAbsPosix,
     watchStateDirPosix: toPosixPath(watchStateDir),
-    workRootPosix: toPosixPath(workRoot ?? mainRoot ?? ''),
+    workRootPosix: toPosixPath(mode === 'report' ? (mainRoot || workRoot) : (workRoot ?? mainRoot ?? '')),
     passthroughText: passthroughTextFor(passthrough),
     targetFiles,
     directory,
     notificationId,
     totalTargetCount: targetFiles.length,
     sequence: Number.isFinite(event.sequence) ? event.sequence : null,
+    mode,
   });
   const messagePreview = pointerText.slice(0, 300);
   const argv = driver.buildArgv({ ...wake, threadId, extraArgs }, pointerText);
@@ -1801,6 +1854,7 @@ async function runWakeHookInner(options) {
       timedOut: result?.timedOut === true,
       spawnError: result?.spawnError ?? null,
       durationMs: Number.isFinite(result?.durationMs) ? result.durationMs : Date.now() - spawnStartedAt,
+      stderrTail: typeof result?.stderrTail === 'string' ? result.stderrTail : '',
     };
   } catch (error) {
     outcome = {
@@ -1808,6 +1862,7 @@ async function runWakeHookInner(options) {
       timedOut: false,
       spawnError: error?.code || String(error?.message ?? error),
       durationMs: Date.now() - spawnStartedAt,
+      stderrTail: '',
     };
   }
   let res;
@@ -1828,7 +1883,7 @@ async function runWakeHookInner(options) {
     res = { committed: false, reason: 'commit_error', code: error?.code ?? 'WAKE_FAILED' };
   }
   if (res.committed && res.ok) {
-    saveReplace(watchStateDir, mode, agentId, decision.nextSuppressionEntries, { fsImpl });
+    persistSuppression(true, decision.nextSuppressionEntries);
     appendWakeAudit({
       watchStateDir,
       entry: {
@@ -1845,7 +1900,7 @@ async function runWakeHookInner(options) {
     return { action: 'spawn', result: 'pushed', reason: decision.reason, targetFiles };
   }
   if (res.committed && !res.ok) {
-    saveMergeKeep(watchStateDir, mode, agentId, oldSuppression, decision.nextSuppressionEntries, { fsImpl });
+    persistSuppression(false, decision.nextSuppressionEntries);
     appendWakeAudit({
       watchStateDir,
       entry: {
@@ -1863,7 +1918,7 @@ async function runWakeHookInner(options) {
       action: 'spawn', result: 'failed', reason: decision.reason, errorCode: res.errorCode ?? 'WAKE_SPAWN_FAILED',
     };
   }
-  saveMergeKeep(watchStateDir, mode, agentId, oldSuppression, decision.nextSuppressionEntries, { fsImpl });
+  persistSuppression(false, decision.nextSuppressionEntries);
   const deferredResult = res.reason === 'attempt_superseded' ? 'superseded' : 'commit_deferred';
   appendWakeAudit({
     watchStateDir,
@@ -1968,8 +2023,8 @@ async function executeManualWakeInner(options) {
   const agentRecord = (options.agent && typeof options.agent === 'object')
     ? options.agent
     : (config ? agentById(config, agentId) : null);
-  const wake = agentRecord?.wake ?? null;
-  const kind = wake?.kind ?? 'session-wait';
+  const wake = (agentRecord?.wake ?? (config ? agentById(config, agentId)?.wake : null)) ?? {};
+  const kind = config ? resolveWakeKind(config, mode, agentId) : (wake.kind || 'session-wait');
   const triggerReason = force ? 'manual_force' : 'manual';
 
   const makeAuditEntry = (overrides = {}) => ({
@@ -1997,12 +2052,12 @@ async function executeManualWakeInner(options) {
     return {
       exitCode: 1,
       stdoutObj: { status: 'failed', code: 'WAKE_NOT_CONFIGURED' },
-      stderrMessage: 'watch_error=WAKE_NOT_CONFIGURED: 该身份未配置可推送的 wake 通道（需要 task 模式 executor 且 wake.kind 为已注册 push 驱动（codex-queue / command-argv））',
+      stderrMessage: 'watch_error=WAKE_NOT_CONFIGURED: 该身份未配置可推送的 wake 通道（需要 task 执行者或 report 主脑配置 push 驱动（codex-queue / command-argv））',
       auditResult: 'failed',
     };
   };
 
-  if (mode !== 'task' || WAKE_KIND_META[kind]?.category !== 'push' || typeof agentId !== 'string') {
+  if (WAKE_KIND_META[kind]?.category !== 'push' || typeof agentId !== 'string') {
     return notConfiguredResult();
   }
   const driver = getWakeDriverForKind(kind);
@@ -2286,19 +2341,20 @@ async function executeManualWakeInner(options) {
   const pendingSnapshot = critical.pendingSnapshot;
   const targetFiles = manualTargetFiles(pendingSnapshot);
   const directory = mailboxRoot
-    ? path.join(mailboxRoot, 'task')
-    : path.join(mainRoot ?? '', config?.mailboxDir ?? 'agentTeamWork', 'task');
+    ? path.join(mailboxRoot, mode === 'report' ? 'report' : 'task')
+    : path.join(mainRoot ?? '', config?.mailboxDir ?? 'agentTeamWork', mode === 'report' ? 'report' : 'task');
   const pointerText = buildPointerText({
     agentId,
     watchScriptAbsPosix,
     watchStateDirPosix: toPosixPath(watchStateDir),
-    workRootPosix: toPosixPath(workRoot ?? mainRoot ?? ''),
+    workRootPosix: toPosixPath(mode === 'report' ? (mainRoot || workRoot) : (workRoot ?? mainRoot ?? '')),
     passthroughText: passthroughTextFor(passthrough),
     targetFiles,
     directory,
     notificationId,
     totalTargetCount: targetFiles.length,
     sequence: Number.isInteger(pendingSnapshot?.sequence) ? pendingSnapshot.sequence : null,
+    mode,
   });
   const messagePreview = pointerText.slice(0, 300);
   const argv = driver.buildArgv({ ...wake, threadId, extraArgs }, pointerText);
@@ -2312,6 +2368,7 @@ async function executeManualWakeInner(options) {
       timedOut: result?.timedOut === true,
       spawnError: result?.spawnError ?? null,
       durationMs: Number.isFinite(result?.durationMs) ? result.durationMs : Date.now() - spawnStartedAt,
+      stderrTail: typeof result?.stderrTail === 'string' ? result.stderrTail : '',
     };
   } catch (error) {
     outcome = {
@@ -2319,6 +2376,7 @@ async function executeManualWakeInner(options) {
       timedOut: false,
       spawnError: error?.code || String(error?.message ?? error),
       durationMs: Date.now() - spawnStartedAt,
+      stderrTail: '',
     };
   }
 
@@ -2380,7 +2438,9 @@ async function executeManualWakeInner(options) {
     return {
       exitCode: 1,
       stdoutObj: { status: 'failed', code, notificationId, rc: outcome.rc ?? null },
-      stderrMessage: `watch_error=${code}: ${code}`,
+      stderrMessage: `watch_error=${code}: ${code === 'WAKE_RESUME_FAILED'
+        ? 'codex queue --resume 未能恢复线程（消息仅入队未消费）'
+        : code}`,
       auditResult: 'failed',
     };
   };

@@ -429,7 +429,7 @@ export function decideReportAutoWake({ event, previousHasRecord = true } = {}) {
 1. **停旧会话 `wait`**（若主脑当前为 `session-wait`）：结束当前会话受跟踪 `wait`，跑 `status --mode report` 确认 `waitPresences` 中本主脑 `mode:'report'` 且无 alive 项。
 2. **停 report worker**：在主树 cwd 执行 `node <scripts>/mailbox-watch.mjs stop --mode report`（**不带 `--agent`**），确认 `doctor` 该主脑 worker `running:false` 或 `status.running:false`。
 3. **改配置**：编辑 `teamwork.config.json` 本机段主脑条目的 `wake`（或重跑带 `answers.wake` 的 `init`）。
-4. **同步 AGENTS**：用当前生效框架的 `scripts/init.mjs` 在主树执行 `init --dir <REPO>` 同步受管 `AGENTS.md`/配置：**常规换层直接使用仓内副本 `<ATW_SCRIPTS>/init.mjs`**（安装副本按 `skip-self` 跳过框架自复制、但仍正常更新 `AGENTS.md`/配置，见 `docs/agent-onboarding.md:111` 与 `integration-review.test.mjs:3690-3763`，与 Runbook「首次成功落盘后一律使用 `<ATW_SCRIPTS>`」一致；`--plan` 先确认 `blockers` 为空）；**仅当同时要把 `scripts/agentTeamWork/` 升级到新版框架时**，才改用新框架源根目录的 `scripts/init.mjs` 重跑 `init` 刷新仓内副本。
+4. **同步 AGENTS**（代码评审 C3 勘误：裸 `init --dir <REPO>` 在非 TTY 会报 `INIT_BAD_ARGS`、遇自定义 `host` 名册不带 `--host` 会误判 `join`，已同步修订本步与 `protocol.md`/Runbook/README）：必须带 `--plan --answers "<ANSWERS>"` → `--yes --answers "<ANSWERS>" --dir "<REPO>"`（`<ANSWERS>` 含 `coordinator` 与本机段真实 `host`），或等价 `--plan --coordinator <花名> [--host <名册host>]` 与 `--yes` 命令；**常规换层直接用仓内 `<ATW_SCRIPTS>/init.mjs`**（`skip-self` 正常更新 AGENTS/配置）；**仅升级框架副本时**才改用新框架源根目录的 `scripts/init.mjs` 重跑。
 5. **提交**：主脑按路径限定提交 `teamwork.config.json` 与 `AGENTS.md`（不含用户无关改动）。
 6. **重新拉起与验收**：主树执行 `ensure --mode report`（不带 `--agent`）拉起 report worker；跑 `doctor --json` 按目标模式验收（push → `push-armed` 且 `waitExpected:false`，并人工确认 Codex 桌面已打开主脑线程且队列无积压；`session-wait` → 挂受跟踪 `wait` 后 `armed:true`；`manual-pending` → `manual-armed`）。
 

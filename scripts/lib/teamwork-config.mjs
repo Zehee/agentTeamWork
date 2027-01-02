@@ -590,7 +590,7 @@ export function agentById(config, id) {
   return allAgentsOf(config).find((agent) => agent.id === id) ?? null;
 }
 
-/** 解析身份实际生效的 wake kind：task 查 executor 的 wake.kind；report 仅显式 manual-pending 生效。 */
+/** 解析身份实际生效的 wake kind：task 查 executor 的 wake.kind；report 主脑可显式 manual-pending 或已注册 push 驱动，其余为 session-wait。 */
 export function resolveWakeKind(config, mode, agentId) {
   const agents = config ? allAgentsOf(config) : [];
   const record = typeof agentId === 'string'
@@ -604,7 +604,10 @@ export function resolveWakeKind(config, mode, agentId) {
   }
   if (mode === 'report') {
     if (record.role !== 'coordinator') return 'session-wait';
-    return record.wake?.kind === 'manual-pending' ? 'manual-pending' : 'session-wait';
+    const kind = record.wake?.kind;
+    if (kind === 'manual-pending') return 'manual-pending';
+    if (typeof kind === 'string' && WAKE_KIND_META[kind]?.category === 'push') return kind;
+    return 'session-wait';
   }
   return 'session-wait';
 }

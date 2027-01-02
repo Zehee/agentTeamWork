@@ -12,6 +12,8 @@
 >
 > **v0.7.1 演进注记**：push 后端由 Codex 专属泛化为驱动白名单注册表（新增受控白名单驱动 `command-argv`，保留 `codex-queue` 向后兼容），并新增主脑只读选层探测 `probe-wake` 与显式绑定/换层 `bind-wake`（flat + 联邦本机机器段、切换互锁、`--restart` 先停后写再启、与 `init` 同源同步 AGENTS）；§1.1 的 `WAKE_KIND_META.backend` 自 v0.7.1 起成为驱动注册表查找事实源，§6「不做 `command-argv` 通用占位符后端」在强约束受控白名单驱动下解除开放。现行契约以 `docs/protocol.md` 与 `docs/wake-backend-generalization-design.md` 为准；下文历史正文保留不动。
 >
+> **v0.8.0 演进注记**：自 v0.8.0 起按 `docs/coordinator-push-design.md` 放开主脑 `coordinator` `report` 域 push 与 `answers.wake` 初始化提前选信道；`bind-wake`/`probe-wake` 在 v0.8.0 仍仅服务本机 `executor`。上文 v0.7.1 注记与 §6 历史裁剪原文保留备查，现行契约以 `docs/protocol.md` 与 `docs/coordinator-push-design.md` 为准。
+>
 > **版本沿革**
 > - v1（草案）→ v2（第一轮闭合）：确立 `WAKE_KIND_META`、三模式 `doctor` 矩阵、`confirm` 后推送、按文件名与注解
 >   `schedulable` 触发、压制表接棒、`WAKE_KIND_META` 驱动 AGENTS/护栏方向。第一轮评审的字段误用、WindowsApps 路径、

@@ -988,7 +988,8 @@ function collectWatchers(mainRoot, configInfo, configPath, machine, addIssue) {
         armed = false;
         const errorCode = staleInflight ? 'WAKE_CLAIM_STALE_INFLIGHT' : (record.errorCode ?? 'WAKE_SPAWN_FAILED');
         addIssue('warning', 'WAKE_PUSH_FAILED',
-          `${mode}/${agent}：最近推送失败（${errorCode}）批次 ${pendingJson.id} rc=${record.rc ?? 'null'} durationMs=${record.durationMs ?? 'null'}`, source);
+          `${mode}/${agent}：最近推送失败（${errorCode}）批次 ${pendingJson.id} rc=${record.rc ?? 'null'} durationMs=${record.durationMs ?? 'null'}`
+          + (mode === 'report' ? '；补推：主树执行 mailbox-watch.mjs wake --mode report' : ''), source);
       } else {
         status = 'push-armed';
         armed = true;
@@ -1004,7 +1005,9 @@ function collectWatchers(mainRoot, configInfo, configPath, machine, addIssue) {
           : (Number.isFinite(record.at) ? record.at : null);
         if (ageBase !== null && Date.now() - ageBase > 600_000) {
           addIssue('info', 'WAKE_UNCONSUMED',
-            `${mode}/${agent}：批次 ${pendingJson.id} 已入队超过 10 分钟仍未被消费（可执行 wake --agent ${agent} 补推或核查成员会话）`, source);
+            mode === 'report'
+              ? `${mode}/${agent}：批次 ${pendingJson.id} 已入队超过 10 分钟仍未被消费（queued ≠ consumed；可在主树目录执行 mailbox-watch.mjs wake --mode report 补推）`
+              : `${mode}/${agent}：批次 ${pendingJson.id} 已入队超过 10 分钟仍未被消费（可执行 wake --agent ${agent} 补推或核查成员会话）`, source);
         }
       }
     }
