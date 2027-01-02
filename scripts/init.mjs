@@ -716,11 +716,11 @@ export function agentsSection(answers, scriptRel, scopeRel, machineId, roadmap, 
   const layeredWake = Boolean(wakePlan?.hasPush || wakePlan?.hasManual);
   const monitoringSection = layeredWake
     ? `### 监控布防
-- **分层布防**：\`${run('mailbox-watch.mjs')} ensure\` 幂等起 worker(不唤醒)。\`session-wait\`(默认)闭环=worker+受跟踪 wait：通知 ensure → 读批存计划 → ack → 按 nextAfterSequence 重挂 wait(刚 ack 用返回值)；交报告/结束回合前查 alive wait；wait 单租约。
+- **分层布防**：\`${run('mailbox-watch.mjs')} ensure\` 幂等起 worker(不唤醒)。\`session-wait\`(默认)闭环=worker+受跟踪 wait：通知 ensure → 读批存计划 → ack → 按 nextAfterSequence 重挂 wait；交报告/结束回合前查 alive wait；wait 单租约。
 - **push/manual 不挂 wait**：会话内 wait 被拒 WATCH_WAIT_NOT_EXPECTED。push 收 \`[agentTeamWork 新任务推送]\` → \`pending --brief\`(或 pending) → 读任务书 → 存计划 → \`ack --notification <完整id>\` → 施工 → 原子报告 report/ → 结束回合；manual 手动 pending → 计划 → ack 轮询。
 - **ack**：already_acknowledged 已确认；superseded 读 supersededBy 显式 ack 新 id；伪造/未知 id 报 WATCH_ACK_MISMATCH。
-- **身份与命令**：执行树 \`${run('identity.mjs')} init --agent <花名>\`；跨树用主仓脚本与 --state-dir；执行者 --agent 优先、主脑禁传，主仓 cwd 传 --agent/--work-root；主脑 wake 为 push：不挂 wait，收推送主树 pending --mode report（无 --agent）→ 存计划→ack→复审合入归档→结束回合；补推主树 wake --mode report。
-- **成员 watcher 异常（主脑兜底）**：先 doctor/status/pending 查因，按成员 armed 闭环：缺 wait 仅 session-wait 恢复、push/manual 不催挂；无 blocker 缺 worker 先 ensure；push wake-blocked 修配置、push-failed 用 \`wake --agent <花名>\` 补推(只认 status==='pushed')；manual 提醒轮询。配置/身份/锁/状态损坏停恢复留现场上报、不盲重试。CU 桌面操作须用户单独授权(默认不含)：核花名/焦点/工作树后仅输入目标对话区，禁非目标 shell/编辑器；约 2 分钟或 3 次无进展退恢复卡；已提醒≠已恢复。`
+- **身份与命令**：执行树 \`${run('identity.mjs')} init --agent <花名>\`；跨树用主仓脚本与 --state-dir；执行者 --agent 优先、主脑禁传，主仓 cwd 传 --agent/--work-root；主脑 push：不挂 wait，主树 pending --mode report（无 --agent）→ ack→复审合入归档；补推 wake --mode report。
+- **成员 watcher 异常（主脑兜底）**：doctor/status/pending 查因，按成员 armed：缺 wait 仅 session-wait 恢复，push/manual 不催挂；缺 worker 先 ensure；push-failed 用 \`wake --agent <花名>\` 补推；manual 提醒轮询；损坏停恢复上报。CU 桌面操作须用户单独授权(默认不含)，细节见协议。`
     : `### 监控布防
 - **自动模式（默认）闭环 = 常驻 worker（ensure）+ 当前会话受跟踪 wait。** 启动 \`${run('mailbox-watch.mjs')} ensure\`（游离不唤醒）。
   通知：ensure → 读批存计划 → ack → 按 nextAfterSequence 重挂 wait；回合结束/交报告前查 alive wait。

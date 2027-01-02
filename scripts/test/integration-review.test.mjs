@@ -7916,6 +7916,12 @@ test('v0.7.1 bind-wake worker 门禁、--restart 先停后写再启、ensure 三
     const pendingId = stateAfterPush.pendingNotification?.id;
     w71iAssert.ok(pendingId, '自动 push 后应落盘 pendingNotification');
     w71iAssert.ok(argvRecord[1].includes(`id=${pendingId}`));
+    const recordReady = await w71iWaitFor(() => {
+      try {
+        return w71iReadJson(w71iWake.wakeRecordPathFor(stateDir, pendingId)).status === 'ok';
+      } catch { return false; }
+    }, 15_000, 100);
+    w71iAssert.equal(recordReady, true, '推送子进程日志落盘后，账本应在预算内从 inflight 更新为 ok');
     const record = w71iReadJson(w71iWake.wakeRecordPathFor(stateDir, pendingId));
     w71iAssert.equal(record.status, 'ok');
     w71iAssert.equal(record.rc, 0);
@@ -9400,7 +9406,7 @@ test('v0.8.0 I init --answers wake：fresh 联邦与既有 flat 落盘规范化�
   const freshAgentsText = fs.readFileSync(path.join(freshRepo, 'AGENTS.md'), 'utf8');
   const freshManaged = assertConciseAgentsSection(freshAgentsText);
   assert.ok(freshManaged.includes('pending --mode report'));
-  assert.ok(freshManaged.includes('主脑 wake 为 push'));
+  assert.ok(freshManaged.includes('主脑 push'));
   assert.ok(freshManaged.includes('push/manual 不挂 wait'));
 
   const flatRepo = ir80MakeInitRepo(root, 'flat-repo');
@@ -9583,15 +9589,16 @@ test('v0.8.0 I 文档与版本契约补充：AGENTS 主脑 push 句、protocol/r
   const end = layered.indexOf('<!-- agentTeamWork:END -->') + '<!-- agentTeamWork:END -->'.length;
   const managed = layered.slice(start, end);
   assert.ok(managed.includes('pending --mode report'));
-  assert.ok(managed.includes('主脑 wake 为 push'));
-  assert.ok(managed.includes('主脑 wake 为 push：不挂 wait'));
+  assert.ok(managed.includes('主脑 push'));
+  assert.ok(managed.includes('主脑 push：不挂 wait'));
   assert.ok(managed.includes('复审合入'));
   assert.ok(managed.includes('wake --mode report'));
   assert.ok(managed.split(/\r?\n/).length <= 38, `分层受管段应 <=38 行：${managed.split(/\r?\n/).length}`);
   assert.ok(Buffer.byteLength(managed, 'utf8') <= 4500, `分层受管段应 <=4500B：${Buffer.byteLength(managed, 'utf8')}`);
   const plain = agentsSection({ coordinator: 'boss', host: 'host-a' }, scriptRel, 'agentTeamWork/m1', 'm1', roadmap);
   assert.equal(plain.includes('pending --mode report'), false);
-  assert.equal(plain.includes('主脑 wake 为 push'), false);
+  assert.equal(plain.includes('主脑 push'), false);
+  assert.equal(plain.includes('主脑 push'), false);
   assert.ok(plain.includes('自动模式（默认）闭环'));
 
   const protocol = fs.readFileSync(path.join(repoRoot, 'docs', 'protocol.md'), 'utf8').replace(/\r\n/g, '\n');
